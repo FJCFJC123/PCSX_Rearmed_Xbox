@@ -1,0 +1,104 @@
+/*
+ * xbox_input.c - Xbox gamepad input for the Xbox build (PAD1_readPort callback).
+ *
+ * Counterpart to pc/pc_input.c. pad.c (the PS1 controller protocol) calls
+ * PAD*_readPort each poll; we report a standard digital pad on port 1 driven by
+ * the Xbox controller in port 0, and "no device" on port 2. buttonStatus is
+ * 16-bit ACTIVE-LOW (0 = pressed), one bit per DKEY_*.
+ *
+ * Xbox -> PS1: D-pad->D-pad, A->Cross, B->Circle, X->Square, Y->Triangle,
+ * White->L1, Black->R1, L-trig->L2, R-trig->R2, L/R-thumb->L3/R3, Start->Start,
+ * Back->Select. Devices are init'd + opened lazily (they take a couple frames to
+ * enumerate after XInitDevices).
+ */
+#include <xtl.h>
+
+#include "psxcommon.h"
+#include "plugins.h"          /* PadDataS, PSE_PAD_TYPE_STANDARD */
+#include "plugin_lib.h"       /* DKEY_* */
+
+#define ANALOG_THRESH 30      /* analog-button pressure -> "pressed" */
+
+static int    g_inited;
+static HANDLE g_pad;
+
+static void ensure_open(void)
+{
+	if (!g_inited) { XInitDevices(0, NULL); g_inited = 1; }
+	if (g_pad == NULL) {
+		DWORD present = XGetDevices(XDEVICE_TYPE_GAMEPAD);
+		if (present & XDEVICE_PORT0_MASK)
+			g_pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, XDEVICE_PORT0,
+			                   XDEVICE_NO_SLOT, NULL);
+	}
+}
+
+/* Xbox stick (SHORT -32768..32767) -> PS1 analog byte (0x00..0x80..0xFF). */
+static unsigned char stick(SHORT v, int invert)
+{
+	int b = ((invert ? -(int)v : (int)v) >> 8) + 0x80;
+	return (unsigned char)(b < 0 ? 0 : b > 255 ? 255 : b);
+}
+
+static void read_gamepad(struct PadDataS *pad)
+{
+	XINPUT_STATE st;
+	unsigned short b = 0xffff;            /* nothing pressed */
+	WORD w;
+	const BYTE *a;
+
+	pad->buttonStatus = 0xffff;
+	pad->leftJoyX = pad->leftJoyY = 0x80; /* centered */
+	pad->rightJoyX = pad->rightJoyY = 0x80;
+
+	ensure_open();
+	if (g_pad == NULL)
+		return;
+	if (XInputGetState(g_pad, &st) != ERROR_SUCCESS) {
+		XInputClose(g_pad);
+		g_pad = NULL;
+		return;
+	}
+
+	w = st.Gamepad.wButtons;
+	a = st.Gamepad.bAnalogButtons;
+#define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)
+#define ANA(idx, dkey)   do { if (a[idx] > ANALOG_THRESH) b &= ~(1u << (dkey)); } while (0)
+	DIG(XINPUT_GAMEPAD_DPAD_UP,    DKEY_UP);
+	DIG(XINPUT_GAMEPAD_DPAD_DOWN,  DKEY_DOWN);
+	DIG(XINPUT_GAMEPAD_DPAD_LEFT,  DKEY_LEFT);
+	DIG(XINPUT_GAMEPAD_DPAD_RIGHT, DKEY_RIGHT);
+	DIG(XINPUT_GAMEPAD_START,      DKEY_START);
+	DIG(XINPUT_GAMEPAD_BACK,       DKEY_SELECT);
+	DIG(XINPUT_GAMEPAD_LEFT_THUMB,  DKEY_L3);
+	DIG(XINPUT_GAMEPAD_RIGHT_THUMB, DKEY_R3);
+	ANA(XINPUT_GAMEPAD_A, DKEY_CROSS);
+	ANA(XINPUT_GAMEPAD_B, DKEY_CIRCLE);
+	ANA(XINPUT_GAMEPAD_X, DKEY_SQUARE);
+	ANA(XINPUT_GAMEPAD_Y, DKEY_TRIANGLE);
+	ANA(XINPUT_GAMEPAD_WHITE,         DKEY_L1);
+	ANA(XINPUT_GAMEPAD_BLACK,         DKEY_R1);
+	ANA(XINPUT_GAMEPAD_LEFT_TRIGGER,  DKEY_L2);
+	ANA(XINPUT_GAMEPAD_RIGHT_TRIGGER, DKEY_R2);
+#undef DIG
+#undef ANA
+	pad->buttonStatus = b;
+	pad->leftJoyX  = stick(st.Gamepad.sThumbLX, 0);
+	pad->leftJoyY  = stick(st.Gamepad.sThumbLY, 1);  /* Xbox up=+, PS1 up=0 */
+	pad->rightJoyX = stick(st.Gamepad.sThumbRX, 0);
+	pad->rightJoyY = stick(st.Gamepad.sThumbRY, 1);
+}
+
+void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
+{
+	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;   /* DualShock */
+	read_gamepad(pad);
+	if (is_multitap) *is_multitap = 0;
+}
+
+void PAD2_readPort(struct PadDataS *pad, int *is_multitap)
+{
+	pad->controllerType = 0;              /* no controller in port 2 */
+	pad->buttonStatus = 0xffff;
+	if (is_multitap) *is_multitap = 0;
+}

@@ -1,0 +1,229 @@
+/*
+ * pcsx_bios_render.c - boot the REAL PlayStation BIOS (no disc) and render it.
+ *
+ * With no CD inserted, SCPH1001.BIN draws the "Sony Computer Entertainment" /
+ * PlayStation logo intro and then the BIOS shell (memory card / CD player
+ * menu). That exercises the full emulation loop -> the BIOS's own GP0+DMA
+ * stream -> gpulib -> gpu_unai -> our DX8 vout, with present driven by the core
+ * at each vblank (psxcounters.c GPU_vBlank). Gateway to the eventual CD boot.
+ *
+ * BIOS load: the upstream psxMemReset() loader uses fopen("<dir>/<bios>"), which
+ * the RXDK CRT doesn't resolve on the Xbox disc. We instead read the packed
+ * D:\SCPH1001.BIN with Win32 and inject it into psxR ourselves, then run
+ * psxReset()'s non-HLE tail by hand (psxMemReset does the essential RAM/LUT
+ * setup; we just skip its broken fopen path and force Config.HLE = 0).
+ */
+#include <xtl.h>
+#include <string.h>
+#include <stddef.h>
+
+#include "psxcommon.h"
+#include "r3000a.h"
+#include "psxmem.h"
+#include "psxhw.h"
+#include "psxbios.h"
+#include "plugins.h"     /* padReset */
+#include "misc.h"        /* CheckCdrom, LoadCdrom (HLE fast-boot) */
+
+extern void xbox_gpu_wire(void);
+extern void xbox_spu_wire(void);  /* dfsound + Xbox DirectSound */
+extern int  cdra_init(void);   /* xbox_cdra.c */
+extern void SetIsoFile(const char *);  /* xbox_cdra.c */
+extern int  cdra_open(void);
+extern int  CheckCdrom(void);          /* misc.c */
+extern int  padToggleAnalog(unsigned int index);  /* pad.c */
+
+/* DIAG: Xbox loader investigation -- after open, exercise our read path */
+extern int   cdra_getTN(unsigned char *tn);
+extern int   cdra_readTrack(const unsigned char *time);
+extern void *cdra_getBuffer(void);
+unsigned int xbox_dbg_ntracks = 0xEE;   /* track count cdriso parsed */
+unsigned int xbox_dbg_readret = 0xEE;   /* cdra_readTrack(sector16) return */
+unsigned int xbox_dbg_s16[6] = {0,0,0,0,0,0};  /* first 24 bytes read back (look for "CD001" = 43 44 30 30 31) */
+unsigned int xbox_dbg_cdid[2] = {0xAA, 0xAA};   /* CdromId after CheckCdrom ("SCUS"=53554353 / 0=empty=unlicensed) */
+unsigned int xbox_dbg_cc_step = 0;  /* CheckCdrom progress: 1=enter 2=past-early-bail 3=read-rootdir 4=found-SYSTEM.CNF 5=reached-id */
+unsigned int xbox_dbg_cc_lic  = 0;  /* early-bail breakdown: 0x100=shell 0x010=cdda 0x00X=readTrack ret */
+unsigned int xbox_dbg_exe[4]  = {0,0,0,0};   /* parsed boot exename ("SCUS"=53554353) */
+unsigned int xbox_dbg_scnf[2] = {0,0};       /* SYSTEM.CNF content start ("BOOT"=544F4F42) */
+unsigned int xbox_dbg_sret = 0xBB;           /* sscanf return (1=parsed ok, 0/-1=sscanf broken) */
+unsigned int xbox_dbg_scus = 0xBB;           /* offset of "SCUS" in root-dir buffer (FFFFFFFF=not present) */
+unsigned int xbox_dbg_t1len  = 0xCC;         /* cdriso ti[1].length (data track sector count; tiny=miscomputed) */
+unsigned int xbox_dbg_hcount = 0xCC;         /* (numtracks<<8)|opened-audio-handles, e.g. 0E0D = 14 trk, 13 audio ok */
+unsigned int xbox_dbg_parse  = 0xDD;         /* which ISOopen parser won: 1=toc 2=ccd 3=mds 4=cue 0=none; |10=default-1track */
+
+static int load_bios_file(unsigned char *dst, unsigned int len)
+{
+	HANDLE h = CreateFileA("D:\\SCPH1001.BIN", GENERIC_READ, FILE_SHARE_READ,
+	                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	DWORD got = 0;
+	if (h == INVALID_HANDLE_VALUE)
+		return 0;
+	ReadFile(h, dst, len, &got, NULL);
+	CloseHandle(h);
+	return got == len;
+}
+
+/* CPU core select. Lightrec (dynarec) is fast but jumps psxRegs.cycle by up to
+ * ~1 frame between consecutive I/O reads, which breaks games that read a hardware
+ * counter twice for a glitch-free value (Ape Escape -> 8fps crater). The
+ * interpreter advances cycle ~1/op so those idioms work (Ape -> solid 30fps on
+ * the PC harness). Flip this to 1 to test whether the 733MHz Xbox can sustain the
+ * interpreter for these timing-sensitive titles. */
+#define PS1_USE_INTERPRETER 0
+#if PS1_USE_INTERPRETER
+#  define PS1_CPU CPU_INTERPRETER
+#else
+#  define PS1_CPU CPU_DYNAREC
+#endif
+
+int run_pcsx_bios_render(void)
+{
+	Config.Cpu = PS1_CPU;
+	Config.PsxType = PSX_TYPE_NTSC;
+	Config.PsxRegion = PSX_REGION_US;
+	Config.cycle_multiplier = 100;
+	Config.SlowBoot = 1;                  /* play the intro, don't bypass */
+	Config.HLE = 1;
+
+	if (psxInit() != 0)
+		return 0;
+
+	/* wire gpulib + gpu_unai + DX8 vout before the CPU issues GPU commands */
+	xbox_gpu_wire();
+	xbox_spu_wire();                     /* dfsound SPU + Xbox DirectSound */
+	cdra_init();                         /* CD disc-access layer (no disc yet) */
+
+	/* essential memory setup (RAM clear, mapRam, LUTs); also zeroes psxR and,
+	 * since its fopen fails, leaves Config.HLE = 1 -- we override below. */
+	psxMemReset();
+
+	if (!load_bios_file(psxRegs.ptrs.psxR, 0x80000)) {
+		SysPrintf("BIOS load FAILED: CreateFile D:\\SCPH1001.BIN\n");
+		return 0;
+	}
+	SysPrintf("Real BIOS loaded; booting...\n");
+	Config.HLE = 0;
+
+	/* psxReset()'s non-HLE tail, by hand (BIOS already in psxR) */
+	memset(&psxRegs, 0, offsetof(psxRegisters, ptrs));
+	psxRegs.pc = 0xbfc00000;              /* BIOS reset vector */
+	psxRegs.CP0.n.SR   = 0x10600000;
+	psxRegs.CP0.n.PRid = 0x00000002;
+	psxCpu->ApplyConfig();
+	psxCpu->Reset();
+	padReset();
+	psxHwReset();
+	psxBiosInit();                        /* no-op hooks while Config.HLE == 0 */
+
+	psxRegs.stop = 0;
+	psxCpu->Execute(&psxRegs);            /* runs forever; vblank presents frames */
+
+	return 1;
+}
+
+/*
+ * Boot a CD game (real BIOS, dynarec). Same Win32-inject + manual re-stage as
+ * the shell, but with a disc mounted: the real BIOS then boots the game itself
+ * (avoiding the lightrec+HLE exception crash). The disc image (.bin) is read by
+ * cdriso.c through xbox_file.c (Win32). iso_path is on D:\ (packed in the ISO).
+ */
+/* use_hle: 1 = HLE BIOS (skip the real-BIOS intro, fast-boot straight to the
+ * game EXE); 0 = run the real SCPH1001.BIN. Toggleable -- future GUI option. */
+int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
+{
+	Config.Cpu = PS1_CPU;
+	Config.PsxType = PSX_TYPE_NTSC;       /* USA disc + US BIOS */
+	Config.PsxRegion = PSX_REGION_US;
+	Config.cycle_multiplier = 100;
+	Config.SlowBoot = use_hle ? 0 : 1;    /* HLE skips the intro entirely */
+	Config.HLE = 1;
+	Config.hacks.dualshock_init_analog = 1;  /* DualShock analog from boot */
+
+	if (psxInit() != 0)
+		return 0;
+
+	xbox_gpu_wire();
+	xbox_spu_wire();
+	cdra_init();
+
+	SetIsoFile(iso_path);
+	/* DIAG: which file did find_rom hand us? (reuse t1len/hcount rows; parsecue overwrites them if it runs) */
+	{ size_t L = strlen(iso_path); size_t o = L > 8 ? L - 8 : 0;  /* last 8 chars = filename tail */
+	  xbox_dbg_t1len  = *(const unsigned int *)&iso_path[o];
+	  xbox_dbg_hcount = *(const unsigned int *)&iso_path[o + 4]; }
+	if (cdra_open() != 0) {
+		SysPrintf("cdra_open FAILED: %s\n", iso_path);
+		return 0;
+	}
+	SysPrintf("disc opened: %s\n", iso_path);
+
+	/* DIAG: does our Xbox read path return real sector data? read LBA 16 (PVD). */
+	{
+		unsigned char tn[3] = {1,1,0};
+		unsigned char tm[3];
+		const unsigned char *b;
+		int i;
+		cdra_getTN(tn); xbox_dbg_ntracks = tn[1];
+		tm[0] = 0; tm[1] = 2; tm[2] = 16;          /* MSF for LBA 16 (150+16) */
+		xbox_dbg_readret = (unsigned)cdra_readTrack(tm);
+		b = (const unsigned char *)cdra_getBuffer();
+		for (i = 0; i < 6; i++)
+			xbox_dbg_s16[i] = b ? *(const unsigned int *)(b + i * 4) : 0xDEAD0000u;
+	}
+
+	psxMemReset();
+	if (!use_hle) {
+		if (!load_bios_file(psxRegs.ptrs.psxR, 0x80000)) {
+			SysPrintf("BIOS load FAILED\n");
+			return 0;
+		}
+		Config.HLE = 0;
+	}
+
+	memset(&psxRegs, 0, offsetof(psxRegisters, ptrs));
+	psxRegs.pc = 0xbfc00000;
+	psxRegs.CP0.n.SR   = 0x10600000;       /* COP0 | BEV=1 (ROM vectors) | TS */
+	psxRegs.CP0.n.PRid = 0x00000002;
+	if (use_hle) {                         /* match psxReset()'s HLE setup */
+		psxRegs.CP0.n.SR |= 1u << 30;      /* COP2 (GTE) enabled */
+		psxRegs.CP0.n.SR &= ~(1u << 22);   /* BEV=0: exception vector in RAM */
+	}
+	psxCpu->ApplyConfig();
+	psxCpu->Reset();
+	padReset();
+	padToggleAnalog(0);                    /* force pad 1 into analog mode */
+	psxHwReset();
+	psxBiosInit();
+
+	/* persistent memory card (slot 1) on the title's T:\ save partition, +
+	 * slot 2 unplugged -- matches DuckStation; Test Drive Off-Road's boot
+	 * card scan needs a valid formatted card present. */
+	{ extern void xbox_mcd_init(const char *path); xbox_mcd_init("T:\\mcd1.mcd"); }
+
+	if (use_hle) {
+		/* set up the HLE kernel boot state (TCB/events/exception vectors) --
+		 * the piece our manual boot was missing, which crashed HLE before. */
+		psxBiosSetupBootState();
+		CheckCdrom();                     /* read TOC/SYSTEM.CNF, set CdromId */
+		LoadCdrom();                      /* load EXE; SetBootRegs -> game entry */
+		SysPrintf("HLE booting disc...\n");
+	} else {
+		CheckCdrom();
+		{ extern char CdromId[];   /* empty => GetID reports unlicensed => "insert CD-ROM" */
+		  xbox_dbg_cdid[0] = *(unsigned int *)&CdromId[0];
+		  xbox_dbg_cdid[1] = *(unsigned int *)&CdromId[4]; }
+		SysPrintf("real BIOS booting disc...\n");
+	}
+
+	psxRegs.stop = 0;
+	psxCpu->Execute(&psxRegs);
+	return 1;
+}
+
+/* back-compat entry: real BIOS is the working default. HLE fast-boot
+ * (run_pcsx_cd_boot_ex(path, 1)) still hangs early in xemu -- debug on the PC
+ * build where it's visible, then flip this / expose as a GUI toggle. */
+int run_pcsx_cd_boot(const char *iso_path)
+{
+	return run_pcsx_cd_boot_ex(iso_path, 0);
+}

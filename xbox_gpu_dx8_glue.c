@@ -1,0 +1,775 @@
+/*
+ * xbox_gpu_dx8_glue.c - gpulib renderer backend (DX8). Replaces gpu_unai.
+ *
+ * Implements the renderer_* interface gpu.c calls, parses the PS1 GP0 command
+ * stream (model: gpu_unai/gpulib_if.cpp), and drives the NV2A via xbox_dx8.cpp.
+ * Also provides the vout_* present path (-> xbox_dx8_present) and GPUopen.
+ *
+ * PHASE 1: untextured geometry (flat/gouraud polys+quads, mono sprites) + fill.
+ * Textured primitives are drawn FLAT (base color) for now; textures are Phase 2.
+ */
+#include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; renderer_*; PSX_GPU_STATUS_* */
+#include "xbox_dx8.h"
+#include <xtl.h>                  /* QueryPerformanceCounter (renderer time-share metric) */
+
+/* ---- PERF DIAGNOSTIC: texture-cache hits/misses per frame -> on-screen bars
+ * (the clean stock xemu doesn't surface guest OutputDebugStringA). Read the bar
+ * WIDTH in pixels:  GREEN = cache misses (1px each, capped 640),
+ *                   BLUE  = textured draws/4 (1px each).
+ * A green bar that fills the screen every frame == the cache is thrashing. */
+static int g_off_x, g_off_y;       /* GP0(E5) drawing offset */
+/* framebuffer -> 640x480 screen transform (updated from gpu.screen each frame) */
+static float g_sx = 2.0f, g_sy = 2.0f;   /* 640/w, 480/h  (default 320x240) */
+static int   g_ox = 0,    g_oy = 0;      /* visible-region origin in VRAM (display) */
+static int   g_crop = 0;                 /* overscan crop (screen-relative rows hidden top & bottom) */
+static int   g_draw_x = 0, g_draw_y = 0; /* GP0(E3) drawing-area top-left = the buffer
+                                          * being DRAWN. Geometry is positioned relative
+                                          * to this, not the display origin -- else
+                                          * double-buffered games shift geometry off-screen
+                                          * on alternate frames -> black-frame flicker. */
+static int   g_scr_w = 320, g_scr_h = 240; /* visible-region size (integer fill) */
+
+static int g_tc_hit, g_tc_miss, g_tex_draws;
+static int g_pal_miss;     /* palette-refill misses this frame (separate from index misses) */
+static int g_prim_count;   /* primitives drawn this frame (gates the VRAM-bg blit) */
+static int g_upl_count;    /* unified-feed upload->backbuffer blits this frame (diag) */
+/* renderer CPU time-share: ticks in renderer_do_cmd_list this frame vs wall time per
+ * frame -> "GPU" overlay row (% of frame in OUR renderer). High = renderer-bound
+ * (optimize transform/batch/cache); low = emulation-bound (Lightrec is the wall). */
+static LONGLONG g_qpf;       /* perf-counter frequency (0 until inited) */
+static LONGLONG g_rtime;     /* renderer ticks accumulated this frame */
+static LONGLONG g_frame_t0;  /* QPC at last frame boundary */
+/* DIAG (drawn by the present overlay) for the VRAM-bg/display path */
+unsigned int g_dbg_prims, g_dbg_sxsy, g_dbg_wh, g_dbg_bg, g_dbg_pix;
+
+/* Sticky display source: which surface holds the frame to show.
+ *  g_vram_display = 1 -> the picture lives in gpu.vram (a 2D image the game uploaded
+ *                        to the display area) -> blit it (VRAM-bg path).
+ *  g_vram_display = 0 -> the picture was drawn as geometry to the backbuffer (3D) ->
+ *                        keep the backbuffer.
+ * Set to 1 by renderer_update_caches when a VRAM write lands in the display area;
+ * cleared to 0 when a frame draws real geometry. This replaces the old per-frame
+ * "prims < 100" guess, which flickered stale gpu.vram into low-poly 3D frames
+ * (Spyro cutscenes flashing the Insomniac logo). */
+static int g_disp_x, g_disp_y, g_disp_w = 320, g_disp_h = 240;
+static int g_vram_display = 1;
+static float g_geo_miny = 1e9f, g_geo_maxy = -1e9f;  /* DIAG: 3D geometry screen-Y span */
+static void dbg_frame_counts(void)
+{
+	int mw = g_tc_miss;       if (mw > 640) mw = 640;
+	int dw = g_tex_draws / 4; if (dw > 640) dw = 640;
+	/* WHITE tick @ x=600: proves the diagnostic ran this frame */
+	xbox_dx8_clear_rect(600, 0, 30, 14, 0xffffffff);
+	/* YELLOW reference bar = 64px wide */
+	xbox_dx8_clear_rect(0, 16, 64, 14, 0xffffff00);
+	/* GREEN = misses (1px each) */
+	if (mw > 0) xbox_dx8_clear_rect(0, 0, mw, 14, 0xff00ff00);
+	/* BLUE = textured draws/4 */
+	if (dw > 0) xbox_dx8_clear_rect(0, 32, dw, 14, 0xff0080ff);
+
+	/* --- geometry vertical-span readout (compare widths to the 64px yellow) ---
+	 * CYAN  @ y=48: screen height value (g_scr_h px)
+	 * RED   @ y=64: top    of geometry span (min screen-Y) -- want ~0
+	 * PURPLE@ y=80: bottom of geometry span (max screen-Y) -- want ~480 */
+	{
+		int sh  = g_scr_h;                         if (sh  > 640) sh  = 640;
+		int top = (int)g_geo_miny; if (top < 0) top = 0; if (top > 640) top = 640;
+		int bot = (int)g_geo_maxy; if (bot < 0) bot = 0; if (bot > 640) bot = 640;
+		xbox_dx8_clear_rect(0, 48, sh,  14, 0xff00ffff);
+		xbox_dx8_clear_rect(0, 64, top + 1, 14, 0xffff0000);
+		xbox_dx8_clear_rect(0, 80, bot, 14, 0xffff00ff);
+		/* ORANGE @ y=96: texture-cache slots / 4 (64px==256 slots, 128px==512) */
+		xbox_dx8_clear_rect(0, 96, xbox_dx8_tex_slots() / 4, 14, 0xffff8000);
+		/* WHITE @ y=112: total RAM the kernel reports, in MB (64px==64MB, 128px==128MB) */
+		xbox_dx8_clear_rect(0, 112, xbox_dx8_ram_mb(), 14, 0xffffffff);
+		/* texture-pool physical-address range, in MB (compare to 64px yellow):
+		 * GREEN @ y=128 = lowest, RED @ y=144 = highest. <64==low bank, >64==upper. */
+		if (xbox_dx8_phys_lo_mb() >= 0) {
+			xbox_dx8_clear_rect(0, 128, xbox_dx8_phys_lo_mb(), 14, 0xff00ff00);
+			xbox_dx8_clear_rect(0, 144, xbox_dx8_phys_hi_mb(), 14, 0xffff0000);
+		}
+		/* PINK @ y=160: 100px wide if the kernel 128MB cap was lifted, else absent */
+		if (xbox_dx8_pfn_patched())
+			xbox_dx8_clear_rect(0, 160, 100, 14, 0xffff60c0);
+		/* GREY @ y=176: first byte of the resolved kernel code (0x55 prologue==85px) */
+		xbox_dx8_clear_rect(0, 176, xbox_dx8_kfn_b0(), 14, 0xff909090);
+		/* TEAL @ y=192: 40px if we followed an import thunk to reach kernel code */
+		if (xbox_dx8_kfn_thunk())
+			xbox_dx8_clear_rect(0, 192, 40, 14, 0xff00c0c0);
+		/* ORANGE2 @ y=208: (register index + 1) * 20px of the located cap mov
+		 * (eax=20 ecx=40 edx=60 ebx=80 ...); absent if no cap immediate found */
+		if (xbox_dx8_pfn_reg() >= 0)
+			xbox_dx8_clear_rect(0, 208, (xbox_dx8_pfn_reg() + 1) * 20, 14, 0xffffa000);
+		/* BRIGHT-GREEN @ y=224: 150px == the post-patch probe REACHED the upper bank
+		 * (the cap lift worked). Absent == still capped at 64MB. */
+		if (xbox_dx8_upper_ok())
+			xbox_dx8_clear_rect(0, 224, 150, 14, 0xff00ff40);
+	}
+	g_geo_miny = 1e9f; g_geo_maxy = -1e9f;
+	g_tc_hit = g_tc_miss = g_tex_draws = 0;
+}
+
+extern const unsigned char cmd_lengths[256];   /* gpulib */
+
+static int sext11(unsigned int v) { int x = (int)(v & 0x7ff); return (x & 0x400) ? x - 0x800 : x; }
+/* The GTE emits screen-relative vertex coords; the drawing offset (E5) just places
+ * them in the current VRAM buffer (= the buffer top), so offset and buffer-origin
+ * cancel and the screen position is simply the raw coordinate. This is identical to
+ * the old "coord + E5 - display" for single-buffered content (BIOS) AND maps BOTH
+ * pages on-screen for double-buffered content (Ape Escape). */
+static float vx(uint32_t w) { return (float)sext11(w) * g_sx; }
+
+/* The real PS1 GPU silently DROPS any primitive whose bbox exceeds 1023 wide or
+ * 511 tall. Games rely on it -- they fire garbage offscreen verts and trust the
+ * GPU to discard them. We must do the same or those rejects rasterize as giant
+ * fullscreen shards (Ape Escape's "explosions"). Size is offset-invariant, so
+ * the raw 11-bit coords suffice. */
+static int prim_too_big_3(uint32_t v0, uint32_t v1, uint32_t v2)
+{
+	int x0 = sext11(v0), x1 = sext11(v1), x2 = sext11(v2);
+	int y0 = sext11(v0 >> 16), y1 = sext11(v1 >> 16), y2 = sext11(v2 >> 16);
+	int xlo = x0, xhi = x0, ylo = y0, yhi = y0;
+	if (x1 < xlo) xlo = x1; if (x1 > xhi) xhi = x1;
+	if (x2 < xlo) xlo = x2; if (x2 > xhi) xhi = x2;
+	if (y1 < ylo) ylo = y1; if (y1 > yhi) yhi = y1;
+	if (y2 < ylo) ylo = y2; if (y2 > yhi) yhi = y2;
+	return (xhi - xlo) > 1023 || (yhi - ylo) > 511;
+}
+/* DIAG: track the vertical screen span the 3D geometry actually reaches */
+static float vy(uint32_t w)
+{
+	/* screen-relative coord, shifted up by the overscan crop then zoomed:
+	 * the visible band [crop, h-crop] maps to [0,480] (hides top+bottom overscan) */
+	float r = (float)(sext11(w >> 16) - g_crop) * g_sy;
+	if (r < g_geo_miny) g_geo_miny = r;
+	if (r > g_geo_maxy) g_geo_maxy = r;
+	return r;
+}
+static float tx(int fx) { return (float)fx * g_sx; }  /* sprite x */
+static float ty(int fy) { return (float)(fy - g_crop) * g_sy; }  /* sprite y */
+static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
+{ return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
+
+/* ----------------------------- textures -------------------------------- */
+static uint32_t g_texpage;          /* current GP0(E1) texpage (for sprites) */
+static int g_cur_blend;             /* semi-transparency of the primitive being drawn
+                                     * (0 opaque; 1-4 = PS1 ST mode+1). Set per-cmd. */
+
+/* ABE bit (cmd bit 25) + texpage ST mode (bits 5-6) -> blend code for the backend */
+static int blend_of(uint32_t cmd, uint32_t tpage)
+{
+	if (!(cmd & 0x02000000)) return 0;        /* opaque */
+	return (int)((tpage >> 5) & 3) + 1;       /* 1=avg 2=add 3=sub 4=quarter */
+}
+
+/* PS1 15-bit BGR555 texel -> D3D A1R5G5B5 (native, no expansion). 0 = transparent
+ * (alpha bit 0 -> alpha-test discards it). PS1: t = bbbbb ggggg rrrrr (b high). */
+static unsigned short conv15(unsigned short t)
+{
+	unsigned short r = t & 0x1f, g = (t >> 5) & 0x1f, b = (t >> 10) & 0x1f;
+	if (t == 0) return 0;
+	return (unsigned short)(0x8000u | (r << 10) | (g << 5) | b);
+}
+
+/* texture cache: index == pre-allocated DX8 pool slot (xbox_dx8_tex_update).
+ * round-robin eviction. Sized at runtime to however many texture slots the
+ * backend actually allocated (xbox_dx8_tex_slots) -- a 64-slot cache thrashed
+ * (128+ misses/frame in menus -> re-decoding every page every frame -> ~4fps). */
+/* Three caches, shared LRU clock:
+ *  g_tc   -> 16bpp expanded pool (xbox_dx8_tex_slots), key=(tpage,clut): mode-2/3
+ *            (15-bit direct) and, on 128MB / no P8 pool, ALL modes (fallback).
+ *  g_idxc -> P8 INDEX pool (xbox_dx8_idx_slots), key=TEXPAGE: 4/8-bit index data.
+ *  g_palc -> CLUT PALETTE pool (xbox_dx8_pal_slots), key=CLUT: shared across indexes.
+ * Decoupling index (texpage) from palette (clut) means one index texture serves many
+ * CLUTs -> far fewer unique decodes, and palettes (the scarce resource) stay few.
+ * get_texture packs paletted results as TEX_PALETTED | idxslot | (palslot<<10);
+ * 16bpp results are just the slot. -1 = no texture. */
+#define TCACHE_MAX   512
+#define ICACHE_MAX   384
+#define PCACHE_MAX   192
+#define TEX_PALETTED 0x40000000
+static struct { uint32_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];
+static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
+static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
+static unsigned g_lru_clock;
+static unsigned g_frame_lru0;   /* g_lru_clock at the start of the current frame */
+
+/* 16bpp expansion: decode the 256x256 texpage (4/8/15-bit + CLUT) into a pool slot. */
+static int get_texture_16(uint32_t tpage, uint32_t clut, uint32_t key, int mode)
+{
+	static unsigned short rgba[256 * 256];   /* A1R5G5B5 texels */
+	unsigned short pal[256];
+	const unsigned short *vram = gpu.vram;
+	int i, texX, texY, clutX, clutY, tu, tv, slot = -1, freeslot = -1;
+	unsigned best = 0xffffffffu;
+	int ncache = xbox_dx8_tex_slots();
+	if (ncache > TCACHE_MAX) ncache = TCACHE_MAX;
+	if (ncache <= 0) return -1;
+	for (i = 0; i < ncache; i++) {
+		if (g_tc[i].valid && g_tc[i].key == key) { g_tc_hit++; g_tc[i].lru = ++g_lru_clock; return i; }
+		if (!g_tc[i].valid) { if (freeslot < 0) freeslot = i; }
+		else if (g_tc[i].lru < best) { best = g_tc[i].lru; slot = i; }
+	}
+	/* in-frame eviction guard (see get_pal_slot): never overwrite a slot already used
+	 * this frame -- it may be referenced by an in-flight draw -> NV2A deadlock. Pool
+	 * full of this-frame entries -> skip the prim this frame (transient, self-corrects). */
+	if (freeslot >= 0) slot = freeslot;
+	else if (slot < 0 || g_tc[slot].lru > g_frame_lru0) return -1;
+	g_tc_miss++;
+	g_tc[slot].key = key; g_tc[slot].valid = 1; g_tc[slot].lru = ++g_lru_clock;
+	texX = (tpage & 0xf) * 64; texY = ((tpage >> 4) & 1) * 256;
+	clutX = (clut & 0x3f) * 16; clutY = (clut >> 6) & 0x1ff;
+	if (mode == 0) for (i = 0; i < 16;  i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
+	else if (mode == 1) for (i = 0; i < 256; i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
+	for (tv = 0; tv < 256; tv++) {
+		int row = ((texY + tv) & 511) * 1024;
+		unsigned short *out = rgba + tv * 256;
+		if (mode == 0)        for (tu = 0; tu < 256; tu++) out[tu] = pal[(vram[row + ((texX + (tu >> 2)) & 1023)] >> ((tu & 3) * 4)) & 0xf];
+		else if (mode == 1)   for (tu = 0; tu < 256; tu++) out[tu] = pal[(vram[row + ((texX + (tu >> 1)) & 1023)] >> ((tu & 1) * 8)) & 0xff];
+		else                  for (tu = 0; tu < 256; tu++) out[tu] = conv15(vram[row + ((texX + tu) & 1023)]);
+	}
+	xbox_dx8_tex_update(slot, rgba);
+	return slot;
+}
+
+/* get (or decode) the P8 INDEX texture for a texpage. Index data depends ONLY on the
+ * texpage (base + bit depth), so it's shared across all CLUTs. */
+static int get_idx_slot(uint32_t tpage, int mode)
+{
+	static unsigned char idx[256 * 256];
+	const unsigned short *vram = gpu.vram;
+	uint32_t key = tpage & 0x1ff;
+	int i, texX, texY, tu, tv, slot = -1, freeslot = -1;
+	unsigned best = 0xffffffffu;
+	int n = xbox_dx8_idx_slots();
+	if (n > ICACHE_MAX) n = ICACHE_MAX;
+	if (n <= 0) return -1;
+	for (i = 0; i < n; i++) {
+		if (g_idxc[i].valid && g_idxc[i].key == key) { g_tc_hit++; g_idxc[i].lru = ++g_lru_clock; return i; }
+		if (!g_idxc[i].valid) { if (freeslot < 0) freeslot = i; }
+		else if (g_idxc[i].lru < best) { best = g_idxc[i].lru; slot = i; }
+	}
+	if (freeslot >= 0) slot = freeslot;           /* in-frame eviction guard (see get_pal_slot) */
+	else if (slot < 0 || g_idxc[slot].lru > g_frame_lru0) return -1;
+	g_tc_miss++;
+	g_idxc[slot].key = key; g_idxc[slot].valid = 1; g_idxc[slot].lru = ++g_lru_clock;
+	texX = (tpage & 0xf) * 64; texY = ((tpage >> 4) & 1) * 256;
+	for (tv = 0; tv < 256; tv++) {
+		int row = ((texY + tv) & 511) * 1024;
+		unsigned char *o = idx + tv * 256;
+		if (mode == 0) for (tu = 0; tu < 256; tu++) o[tu] = (unsigned char)((vram[row + ((texX + (tu >> 2)) & 1023)] >> ((tu & 3) * 4)) & 0xf);
+		else           for (tu = 0; tu < 256; tu++) o[tu] = (unsigned char)((vram[row + ((texX + (tu >> 1)) & 1023)] >> ((tu & 1) * 8)) & 0xff);
+	}
+	xbox_dx8_idx_update(slot, idx);
+	return slot;
+}
+
+/* get (or build) the hardware palette for a CLUT. Always 256 entries (4-bit textures
+ * only sample 0..15). BGR555 -> ARGB8888; CLUT entry 0x0000 = transparent. */
+/* convert ncol CLUT entries (BGR555) to ARGB8888; entry 0x0000 = transparent. */
+static void fill_pal(unsigned int *dst, uint32_t clut, int ncol)
+{
+	const unsigned short *vram = gpu.vram;
+	int clutX = (clut & 0x3f) * 16, clutY = (clut >> 6) & 0x1ff, i;
+	for (i = 0; i < ncol; i++) {
+		unsigned short t = vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)];
+		unsigned R = t & 0x1f, G = (t >> 5) & 0x1f, B = (t >> 10) & 0x1f;
+		dst[i] = t ? (0xff000000u | ((R << 3) << 16) | ((G << 3) << 8) | (B << 3)) : 0u;
+	}
+}
+
+static int get_pal_slot(uint32_t clut, int mode)
+{
+	static unsigned int palargb[256];
+	uint32_t key = clut & 0xffff;
+	int i, slot = -1, freeslot = -1, ncol = (mode == 0) ? 16 : 256;  /* 4-bit needs 16; 8-bit needs 256 */
+	unsigned best = 0xffffffffu;
+	int n = xbox_dx8_pal_slots();
+	if (n > PCACHE_MAX) n = PCACHE_MAX;
+	if (n <= 0) return -1;
+	for (i = 0; i < n; i++) {
+		if (g_palc[i].valid && g_palc[i].key == key) {            /* hit */
+			g_palc[i].lru = ++g_lru_clock;
+			if (ncol > g_palc[i].fill) {                          /* cached as 16 but an 8-bit tex needs 256 -> upgrade */
+				fill_pal(palargb, clut, ncol);
+				xbox_dx8_pal_update(i, palargb, ncol);
+				g_palc[i].fill = ncol;
+			}
+			return i;
+		}
+		if (!g_palc[i].valid) { if (freeslot < 0) freeslot = i; }
+		else if (g_palc[i].lru < best) { best = g_palc[i].lru; slot = i; }   /* LRU victim */
+	}
+	/* miss. Prefer a free slot; else evict the LRU victim -- but ONLY if it wasn't used
+	 * THIS frame. If every palette is already bound this frame, evicting one would
+	 * corrupt an in-flight draw (and binding a 193rd distinct palette is what froze the
+	 * NV2A), so bail to -1 -> the caller falls back to a 16bpp (CLUT-baked) texture. */
+	if (freeslot >= 0) slot = freeslot;
+	else if (slot < 0 || g_palc[slot].lru > g_frame_lru0) return -1;
+	g_pal_miss++;   /* separate from index misses so the overlay distinguishes them */
+	g_palc[slot].key = key; g_palc[slot].valid = 1; g_palc[slot].lru = ++g_lru_clock; g_palc[slot].fill = ncol;
+	fill_pal(palargb, clut, ncol);
+	xbox_dx8_pal_update(slot, palargb, ncol);
+	return slot;
+}
+
+static int g_pal_enable = 1;   /* paletted rendering on */
+
+/* dispatch: 4/8-bit -> decoupled index+palette pools (64MB); else 16bpp expansion. */
+static int get_texture(uint32_t tpage, uint32_t clut)
+{
+	int mode = (tpage >> 7) & 3;
+	g_tex_draws++;
+	if (!gpu.vram) return -1;
+	if (g_pal_enable && mode < 2 && xbox_dx8_idx_slots() > 0 && xbox_dx8_pal_slots() > 0) {
+		int ps = get_pal_slot(clut, mode);    /* palette first: -1 = pool full this frame -> 16bpp */
+		if (ps >= 0) {
+			int is = get_idx_slot(tpage, mode);
+			if (is >= 0)
+				return TEX_PALETTED | (is & 0x3ff) | ((ps & 0xff) << 10);   /* idx:10 bits, pal:8 bits */
+		}
+	}
+	{ uint32_t key = ((tpage & 0x1ff) << 16) | (clut & 0xffff);   /* 15-bit direct, or paletted overflow */
+	  return get_texture_16(tpage, clut, key, mode); }
+}
+
+#define UVU(w) ((int)((w) & 0xff))
+#define UVV(w) ((int)(((w) >> 8) & 0xff))
+
+/* DIAGNOSTIC: draw textured prims as FLAT MAGENTA (decode/upload still runs via
+ * get_texture in the caller). If we sail past the SCE text, the hang is the
+ * textured DRAW; if it still freezes, it's the decode/LockRect. */
+#define DX8_TEX_DIAG 0   /* normal textured rendering (E5-applied test) */
+
+/* c0/c1/c2 = PS1 per-vertex modulation colors (flat prims pass the same color 3x).
+ * The texture stage does MODULATE2X (texel * diffuse * 2), so a PS1 color of 0x80
+ * per channel is neutral (1.0x) and 0xff doubles -- matching texel*color/128. */
+static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
+                    uint32_t c1, uint32_t v1, int u1, int t1,
+                    uint32_t c2, uint32_t v2, int u2, int t2)
+{
+	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
+	g_prim_count++;
+#if DX8_TEX_DIAG
+	dx8_vert t[3];
+	(void)tex; (void)u0; (void)t0; (void)u1; (void)t1; (void)u2; (void)t2;
+	(void)c0; (void)c1; (void)c2;
+	t[0].x = vx(v0); t[0].y = vy(v0); t[0].color = 0xffff00ff;
+	t[1].x = vx(v1); t[1].y = vy(v1); t[1].color = 0xffff00ff;
+	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = 0xffff00ff;
+	xbox_dx8_draw_tris(t, 1, g_cur_blend);
+#else
+	dx8_tvert t[3];
+	int paletted, slot, palslot; float sc;
+	if (tex < 0) return;
+	paletted = (tex & TEX_PALETTED) ? 1 : 0;          /* swizzled P8 -> normalized UVs */
+	slot   = paletted ? (tex & 0x3ff) : tex;
+	palslot = (tex >> 10) & 0xff;
+	sc = paletted ? (1.0f / 256.0f) : 1.0f;
+	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
+	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
+	t[0].x = vx(v0); t[0].y = vy(v0); t[0].color = col(c0); t[0].u = (u0 + 0.5f) * sc; t[0].v = (t0 + 0.5f) * sc;
+	t[1].x = vx(v1); t[1].y = vy(v1); t[1].color = col(c1); t[1].u = (u1 + 0.5f) * sc; t[1].v = (t1 + 0.5f) * sc;
+	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = col(c2); t[2].u = (u2 + 0.5f) * sc; t[2].v = (t2 + 0.5f) * sc;
+	if (paletted) xbox_dx8_draw_tris_pal(t, 1, slot, palslot, g_cur_blend);
+	else          xbox_dx8_draw_tris_tex(t, 1, slot, g_cur_blend);
+#endif
+}
+
+static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, int v)
+{
+	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
+	unsigned long d = col(mc);   /* PS1 modulation color -> diffuse (MODULATE2X) */
+	g_prim_count++;
+#if DX8_TEX_DIAG
+	dx8_vert q[6];
+	(void)tex; (void)u; (void)v; (void)d;
+	q[0].x = x0; q[0].y = y0; q[0].color = 0xffff00ff;
+	q[1].x = x1; q[1].y = y0; q[1].color = 0xffff00ff;
+	q[2].x = x1; q[2].y = y1; q[2].color = 0xffff00ff;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x0; q[5].y = y1; q[5].color = 0xffff00ff;
+	xbox_dx8_draw_tris(q, 2, g_cur_blend);
+#else
+	dx8_tvert q[6];
+	int paletted, slot, palslot; float sc, u0, v0, u1, v1;
+	if (tex < 0) return;
+	paletted = (tex & TEX_PALETTED) ? 1 : 0;
+	slot   = paletted ? (tex & 0x3ff) : tex;
+	palslot = (tex >> 10) & 0xff;
+	sc = paletted ? (1.0f / 256.0f) : 1.0f;
+	/* +0.5 / -0.5 texel: sample first/last texel CENTERS (avoid edge atlas bleed) */
+	u0 = (u + 0.5f) * sc; v0 = (v + 0.5f) * sc; u1 = (u + w - 0.5f) * sc; v1 = (v + h - 0.5f) * sc;
+	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d;
+	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d;
+	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d;
+	if (paletted) xbox_dx8_draw_tris_pal(q, 2, slot, palslot, g_cur_blend);
+	else          xbox_dx8_draw_tris_tex(q, 2, slot, g_cur_blend);
+#endif
+}
+
+/* ------------------------------- renderer API --------------------------- */
+
+int  renderer_init(void)    { return xbox_dx8_init(); }
+void renderer_finish(void)  { xbox_dx8_finish(); }
+void renderer_notify_screen_change(const struct psx_gpu_screen *s) { (void)s; }
+void renderer_sync_ecmds(uint32_t *ecmds) { (void)ecmds; }
+/* gpulib calls this when the game writes VRAM (image upload / VRAM-to-VRAM copy).
+ * REGION-BASED invalidation: drop only cached textures whose source texpage/CLUT
+ * overlaps the written rect, so the next get_texture re-decodes the new pixels.
+ * (A blanket clear-every-write thrashed -- re-decoded everything each frame. This
+ * only touches overlapping slots, and re-decode is lazy, so a loading screen that
+ * uploads one image invalidates just those slots once.) Fixes 2D loaders showing a
+ * stale earlier texture (e.g. Spyro cutscene loads stuck on the Insomniac logo). */
+void renderer_update_caches(int x, int y, int w, int h, int sc)
+{
+	int i, x2 = x + w, y2 = y + h;
+	(void)sc;
+	/* UNIFIED FEED SPIKE: an upload/blit that lands in the display region is 2D image
+	 * content the game wants to show -> draw it STRAIGHT onto the backbuffer (the same
+	 * surface 3D geometry uses), at its mapped screen position. Uploads to off-screen
+	 * VRAM (texture pages/CLUTs) don't intersect the display -> skipped here, they stay
+	 * as texture-cache source. This is a GEOMETRIC routing (does the write touch the
+	 * scanout rect?), not a 2D-vs-3D guess -> no feed switch, no stale-VRAM bleed. */
+	if (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
+	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
+	    y < g_disp_y + g_disp_h && y2 > g_disp_y) {
+		static unsigned short bg2[1024 * 512];
+		const unsigned short *vram = gpu.vram;
+		int ix0 = x  > g_disp_x ? x  : g_disp_x;
+		int iy0 = y  > g_disp_y ? y  : g_disp_y;
+		int ix1 = x2 < g_disp_x + g_disp_w ? x2 : g_disp_x + g_disp_w;
+		int iy1 = y2 < g_disp_y + g_disp_h ? y2 : g_disp_y + g_disp_h;
+		int sw = ix1 - ix0, sh = iy1 - iy0, row, col;
+		if (sw > 0 && sh > 0) {
+			int dx  = (ix0 - g_ox) * 640 / g_scr_w;   /* VRAM -> screen (geometry's map) */
+			int dy  = (iy0 - g_oy) * 480 / g_scr_h;
+			int dx2 = (ix1 - g_ox) * 640 / g_scr_w;
+			int dy2 = (iy1 - g_oy) * 480 / g_scr_h;
+			if (sw > 1024) sw = 1024;
+			if (sh > 512)  sh = 512;
+			for (row = 0; row < sh; row++) {
+				const unsigned short *s = vram + ((iy0 + row) & 511) * 1024;
+				unsigned short *d = bg2 + row * sw;
+				for (col = 0; col < sw; col++) {
+					unsigned short t = s[(ix0 + col) & 1023];   /* PS1 BGR555 */
+					d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10)
+					                                 | (t & 0x3e0)
+					                                 | ((t >> 10) & 0x1f));  /* -> A1R5G5B5 */
+				}
+			}
+			{ extern void xbox_dx8_blit_vram_rect(const unsigned short *, int, int, int, int, int, int);
+			  xbox_dx8_blit_vram_rect(bg2, sw, sh, dx, dy, dx2 - dx, dy2 - dy); }
+			g_upl_count++;
+		}
+	}
+	for (i = 0; i < TCACHE_MAX; i++) {
+		uint32_t key, tpage, clut;
+		int tX, tY, cX, cY;
+		if (!g_tc[i].valid) continue;
+		key = g_tc[i].key;
+		tpage = (key >> 16) & 0x1ff;
+		clut  = key & 0xffff;
+		tX = (int)(tpage & 0xf) * 64;  tY = (int)((tpage >> 4) & 1) * 256;
+		cX = (int)(clut & 0x3f) * 16;  cY = (int)((clut >> 6) & 0x1ff);
+		/* texpage region (256x256 overestimate) or the CLUT row overlaps the write? */
+		if ((x < tX + 256 && x2 > tX && y < tY + 256 && y2 > tY) ||
+		    (x < cX + 256 && x2 > cX && y <= cY && y2 > cY))
+			g_tc[i].valid = 0;   /* force re-decode on next use */
+	}
+	for (i = 0; i < ICACHE_MAX; i++) {   /* index pool: invalidate if the texpage region was written */
+		uint32_t tpage; int tX, tY;
+		if (!g_idxc[i].valid) continue;
+		tpage = g_idxc[i].key & 0x1ff;
+		tX = (int)(tpage & 0xf) * 64;  tY = (int)((tpage >> 4) & 1) * 256;
+		if (x < tX + 256 && x2 > tX && y < tY + 256 && y2 > tY)
+			g_idxc[i].valid = 0;
+	}
+	for (i = 0; i < PCACHE_MAX; i++) {   /* palette pool: invalidate if the CLUT row was written */
+		uint32_t clut; int cX, cY;
+		if (!g_palc[i].valid) continue;
+		clut = g_palc[i].key & 0xffff;
+		cX = (int)(clut & 0x3f) * 16;  cY = (int)((clut >> 6) & 0x1ff);
+		if (x < cX + 256 && x2 > cX && y <= cY && y2 > cY)
+			g_palc[i].valid = 0;
+	}
+}
+void renderer_flush_queues(void) { }
+void renderer_set_interlace(int e, int o) { (void)e; (void)o; }
+void renderer_set_config(const struct rearmed_cbs *cbs) { (void)cbs; }
+
+static void tri(uint32_t c0, uint32_t v0, uint32_t c1, uint32_t v1, uint32_t c2, uint32_t v2)
+{
+	dx8_vert t[3];
+	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
+	g_prim_count++;
+	t[0].x = vx(v0); t[0].y = vy(v0); t[0].color = col(c0);
+	t[1].x = vx(v1); t[1].y = vy(v1); t[1].color = col(c1);
+	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = col(c2);
+	xbox_dx8_draw_tris(t, 1, g_cur_blend);
+}
+
+static void quad_rect(int x, int y, int w, int h, unsigned long argb)
+{
+	dx8_vert q[6];
+	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
+	g_prim_count++;
+	q[0].x = x0; q[0].y = y0; q[0].color = argb;
+	q[1].x = x1; q[1].y = y0; q[1].color = argb;
+	q[2].x = x1; q[2].y = y1; q[2].color = argb;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x0; q[5].y = y1; q[5].color = argb;
+	xbox_dx8_draw_tris(q, 2, g_cur_blend);
+}
+
+int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
+                         int *cycles_sum, int *cycles_last, int *last_cmd)
+{
+	uint32_t *p = list, *end = list + list_len;
+	uint32_t cmd = 0, len, c;
+	LARGE_INTEGER _t0, _t1;
+	(void)cycles_sum; (void)cycles_last;
+	QueryPerformanceCounter(&_t0);
+
+	for (; p < end; p += 1 + len) {
+		c = p[0];
+		cmd = c >> 24;
+		len = cmd_lengths[cmd];
+		if (p + 1 + len > end) { cmd = -1; break; }
+
+		/* default semi-transparency from ABE bit + current texpage ST mode;
+		 * textured polys override below with their own texpage word. */
+		g_cur_blend = blend_of(c, g_texpage);
+
+		switch (cmd) {
+		case 0x02: {  /* fill rect: color, xy, wh (raw VRAM coords) -> screen */
+			int fx = p[1] & 0xffff, fy = (p[1] >> 16) & 0x1ff;
+			int fw = p[2] & 0xffff, fh = (p[2] >> 16) & 0x1ff;
+			xbox_dx8_clear_rect((fx - g_ox) * 640 / g_scr_w,   /* integer math: */
+			                    (fy - g_oy) * 480 / g_scr_h,   /* no float->int  */
+			                    fw * 640 / g_scr_w, fh * 480 / g_scr_h, col(c));
+		} break;
+
+		/* flat poly (3pt). textured (0x24-0x27) drawn flat for now. */
+		case 0x20: case 0x21: case 0x22: case 0x23:
+			tri(c, p[1], c, p[2], c, p[3]);
+			break;
+		case 0x24: case 0x25: case 0x26: case 0x27: {  /* textured 3pt */
+			int tex = get_texture(p[4] >> 16, p[2] >> 16);
+			g_cur_blend = blend_of(c, p[4] >> 16);
+			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]),
+			             c, p[3], UVU(p[4]), UVV(p[4]),
+			             c, p[5], UVU(p[6]), UVV(p[6]));
+		} break;
+		/* flat quad (4pt) */
+		case 0x28: case 0x29: case 0x2a: case 0x2b:
+			tri(c, p[1], c, p[2], c, p[3]);
+			tri(c, p[2], c, p[3], c, p[4]);
+			break;
+		case 0x2c: case 0x2d: case 0x2e: case 0x2f: {  /* textured quad */
+			int tex = get_texture(p[4] >> 16, p[2] >> 16);
+			g_cur_blend = blend_of(c, p[4] >> 16);
+			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]));
+			tri_tex(tex, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]), c, p[7], UVU(p[8]), UVV(p[8]));
+		} break;
+
+		/* gouraud poly (3pt): c0,v0, c1,v1, c2,v2 */
+		case 0x30: case 0x31: case 0x32: case 0x33:
+			tri(p[0], p[1], p[2], p[3], p[4], p[5]);
+			break;
+		case 0x34: case 0x35: case 0x36: case 0x37: {  /* gouraud-textured 3pt */
+			int tex = get_texture(p[5] >> 16, p[2] >> 16);
+			g_cur_blend = blend_of(c, p[5] >> 16);
+			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]));
+		} break;
+		/* gouraud quad (4pt): c0,v0,c1,v1,c2,v2,c3,v3 */
+		case 0x38: case 0x39: case 0x3a: case 0x3b:
+			tri(p[0], p[1], p[2], p[3], p[4], p[5]);
+			tri(p[2], p[3], p[4], p[5], p[6], p[7]);
+			break;
+		case 0x3c: case 0x3d: case 0x3e: case 0x3f: {  /* gouraud-textured quad */
+			int tex = get_texture(p[5] >> 16, p[2] >> 16);
+			g_cur_blend = blend_of(c, p[5] >> 16);
+			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]));
+			tri_tex(tex, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]));
+		} break;
+
+		/* polylines (0x48-0x4f mono, 0x58-0x5f gouraud): VARIABLE length, ended by
+		 * a 0x50005000 vertex. We don't draw lines, but we MUST advance the correct
+		 * length or the rest of the GP0 stream desyncs -> garbage coords (exploding
+		 * meshes). Ape Escape uses these; Spyro doesn't, which is why only it broke. */
+		case 0x48: case 0x49: case 0x4a: case 0x4b:
+		case 0x4c: case 0x4d: case 0x4e: case 0x4f: {
+			int nv;
+			for (nv = 2; ; nv++) {
+				if (p + nv + 1 >= end) { cmd = -1; goto done; }
+				if ((p[nv + 1] & 0xf000f000) == 0x50005000) break;
+			}
+			len += (nv - 2);
+		} break;
+		case 0x58: case 0x59: case 0x5a: case 0x5b:
+		case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
+			int nv;
+			for (nv = 2; ; nv++) {
+				if (p + nv * 2 >= end) { cmd = -1; goto done; }
+				if ((p[nv * 2] & 0xf000f000) == 0x50005000) break;
+			}
+			len += (nv - 2) * 2;
+		} break;
+
+		/* mono rectangles (flat color) */
+		case 0x60: case 0x61: case 0x62: case 0x63:  /* variable */
+			quad_rect(sext11(p[1]), sext11(p[1] >> 16), p[2] & 0xffff, (p[2] >> 16) & 0xffff, col(c));
+			break;
+		case 0x68: case 0x69: case 0x6a: case 0x6b:  /* 1x1 */
+			quad_rect(sext11(p[1]), sext11(p[1] >> 16), 1, 1, col(c));
+			break;
+		case 0x70: case 0x71: case 0x72: case 0x73:  /* 8x8 */
+			quad_rect(sext11(p[1]), sext11(p[1] >> 16), 8, 8, col(c));
+			break;
+		case 0x78: case 0x79: case 0x7a: case 0x7b:  /* 16x16 */
+			quad_rect(sext11(p[1]), sext11(p[1] >> 16), 16, 16, col(c));
+			break;
+		/* textured rectangles: pos p[1], clut+uv p[2], (size p[3] if variable) */
+		case 0x64: case 0x65: case 0x66: case 0x67:  /* variable */
+			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			           p[3] & 0xffff, (p[3] >> 16) & 0xffff, UVU(p[2]), UVV(p[2]));
+			break;
+		case 0x6c: case 0x6d: case 0x6e: case 0x6f:  /* 1x1 */
+			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			           1, 1, UVU(p[2]), UVV(p[2]));
+			break;
+		case 0x74: case 0x75: case 0x76: case 0x77:  /* 8x8 */
+			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			           8, 8, UVU(p[2]), UVV(p[2]));
+			break;
+		case 0x7c: case 0x7d: case 0x7e: case 0x7f:  /* 16x16 */
+			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			           16, 16, UVU(p[2]), UVV(p[2]));
+			break;
+
+		case 0xe5:  /* drawing offset (signed 11-bit x, y) */
+			g_off_x = sext11(c);
+			g_off_y = sext11(c >> 11);
+			ex_regs[5] = c;
+			break;
+		case 0xe1:  /* texpage (used by textured sprites) */
+			g_texpage = c & 0xffff;
+			ex_regs[1] = c;
+			break;
+		case 0xe3:  /* drawing-area top-left: X bits 0-9, Y bits 10-18. This is the
+		             * origin of the buffer the game is currently drawing into. */
+			g_draw_x = c & 0x3ff;
+			g_draw_y = (c >> 10) & 0x1ff;
+			ex_regs[3] = c;
+			break;
+		case 0xe2: case 0xe4: case 0xe6:
+			ex_regs[(c >> 24) & 7] = c;   /* tex-window/clip = later phases */
+			break;
+
+		default:
+			if (cmd >= 0x80 && cmd <= 0xdf)   /* VRAM transfers: gpulib handles */
+				goto done;
+			break;   /* lines (0x40-0x5f) etc.: skipped in phase 1 */
+		}
+	}
+done:
+	QueryPerformanceCounter(&_t1);
+	g_rtime += _t1.QuadPart - _t0.QuadPart;   /* accumulate renderer CPU ticks this frame */
+	*last_cmd = cmd;
+	return p - list;
+}
+
+/* --------------------------------- vout --------------------------------- */
+
+int  vout_init(void)   { return 0; }
+int  vout_finish(void) { xbox_dx8_finish(); return 0; }
+void vout_set_config(const struct rearmed_cbs *cbs) { (void)cbs; }
+
+/* an image-only frame (loading screen / logo): the game uploaded an image to
+ * VRAM but drew (almost) no geometry. Below this many prims we present VRAM. */
+#define VRAM_BG_PRIM_MAX 100
+
+/* Spyro (like most PS1 games) culls whole sky/ground polys in the CRT overscan
+ * margin -- rows a TV hid. Showing the full framebuffer razor-sharp exposes that
+ * culling seam as polys popping at the top/bottom edge. Crop the overscan margin
+ * (zoom the picture slightly) to push the seam off-screen, like a CRT did. */
+#define OVERSCAN_CROP_DIV 18   /* crop h/18 lines top & bottom (~13 of 240) */
+/* 2D loaders leave the old Insomniac credits in the bottom of the reused front
+ * buffer; clear that bottom band (h/N) directly so it can't bleed through. Tune:
+ * smaller divisor = clear MORE (if www still peeks), larger = clear LESS (if it
+ * eats the loader's own caption text). */
+#define VRAM_STALE_CLEAR_DIV 10   /* clear bottom h/10 (~24 of 240) of the front buffer */
+
+int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
+{
+	int w = gpu->screen.w, h = gpu->screen.h;
+	int prims, crop;
+	/* (RT alias removed: gpu.vram is plain cached heap now; geometry draws straight to
+	 * the backbuffer and uploaded 2D images are blitted onto it -- no NV2A alias.) */
+	if (gpu->status & PSX_GPU_STATUS_RGB24) return 0;
+	if (w <= 0 || h <= 0) return 0;
+	/* Defer the flip while a SLOW-walked GPU DMA chain is still mid-frame: our single
+	 * persistent backbuffer would otherwise present a just-cleared / half-drawn frame
+	 * (extreme flicker). Wait for the chain to finish so we only flip complete frames.
+	 * Returning 0 leaves fb_dirty set so gpulib retries next vblank. Safety cap stops a
+	 * perpetually-busy chain from freezing the display. Only ever set for slow-list games. */
+	{ extern int gpu_chain_busy; static int defer_skips;
+	  if (gpu_chain_busy && defer_skips < 16) { defer_skips++; return 0; }   /* wait out long chains; only ever set for slow-list games */
+	  defer_skips = 0; }
+
+	/* present every call: the persistent framebuffer (CopyRects save/restore in the
+	 * backend) keeps stale double-buffer flips from showing black. */
+	prims = g_prim_count; g_prim_count = 0;   /* poly load for the frame being presented */
+	crop = h / OVERSCAN_CROP_DIV;
+	if (crop * 2 >= h) crop = 0;
+	g_crop = crop;                                            /* vy() shifts geometry up by this */
+	g_sx = 640.0f / w; g_sy = 480.0f / (float)(h - 2 * crop);  /* zoom past the seam */
+	g_ox = src_x; g_oy = src_y + crop;
+	g_scr_w = w; g_scr_h = h - 2 * crop;
+	/* publish the display area (renderer_update_caches uses it to detect 2D writes) */
+	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
+	/* UNIFIED FEED SPIKE: no display heuristic, no per-frame VRAM-bg blit. Uploaded 2D
+	 * images were already drawn onto the backbuffer at upload time (renderer_update_caches),
+	 * geometry draws on the same backbuffer, and it persists -> just present it. */
+	(void)prims;
+	g_dbg_prims = (unsigned)prims;
+	g_dbg_sxsy  = ((unsigned)src_x << 16) | (src_y & 0xffff);
+	g_dbg_wh    = ((unsigned)w << 16) | (h & 0xffff);
+	g_dbg_bg    = (unsigned)g_vram_display;
+	g_dbg_pix   = gpu->vram ? ((const unsigned short *)gpu->vram)[((src_y & 511) * 1024 + (src_x & 1023))] : 0;
+	/* renderer time-share = renderer ticks / wall ticks this frame, as a percent */
+	{
+		LARGE_INTEGER now;
+		int gpu_pct = 0;
+		if (g_qpf == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpf = f.QuadPart; }
+		QueryPerformanceCounter(&now);
+		if (g_frame_t0 != 0) {
+			LONGLONG frame = now.QuadPart - g_frame_t0;
+			if (frame > 0) gpu_pct = (int)((g_rtime * 100) / frame);
+			if (gpu_pct > 999) gpu_pct = 999;
+		}
+		g_frame_t0 = now.QuadPart;
+		g_rtime = 0;
+		/* hand the per-frame counters to the backend overlay, then reset for next frame */
+		{ extern void xbox_dx8_set_diag(int, int, int, int, int, int, int);
+		  xbox_dx8_set_diag(prims, g_tex_draws, g_tc_hit, g_tc_miss, g_upl_count, gpu_pct, g_pal_miss); }
+	}
+	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = 0;
+	g_frame_lru0 = g_lru_clock;   /* next frame's palettes get lru > this -> in-frame eviction guard */
+	xbox_dx8_present(src_x, src_y, w, h);   /* present this frame, open the next */
+	return 1;
+}
+
+void vout_blank(struct psx_gpu *gpu) { (void)gpu; }
+
+long GPUopen(unsigned long *disp, char *cap, char *cfg)
+{
+	(void)disp; (void)cap; (void)cfg;
+	gpu.frameskip.active = 0;
+	gpu.frameskip.frame_ready = 1;
+	return 0;
+}
+long GPUclose(void) { return 0; }
