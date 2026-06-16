@@ -1,0 +1,860 @@
+//-----------------------------------------------------------------------------
+// xbox_gpu_dx8.cpp - DX8 hardware-rendering backend (NV2A side).
+//
+// PHASE 1 (robust path): render PS1 geometry DIRECTLY to the back buffer (no
+// separate render target -- the Xbox render-target path was hanging the NV2A).
+// The glue (xbox_gpu_dx8_glue.c) transforms PS1 framebuffer coords -> 640x480
+// screen coords before calling in here, so we just draw pre-transformed verts.
+// Frame model: clear -> [game draws] -> present -> clear next.
+//
+// PERF: the PS1 GP0 stream issues thousands of tiny primitives/frame. Issuing
+// one DrawPrimitiveUP per primitive crushed the FPS (~4). We now BATCH: verts
+// accumulate into a big buffer and only flush a DrawPrimitiveUP when the draw
+// mode (flat<->textured) or the bound texture changes (or at present). Long
+// runs of same-texture / flat geometry collapse to a single GPU kick.
+//-----------------------------------------------------------------------------
+
+#include <xtl.h>
+#include <xgraphics.h>   /* XGSetTextureHeader */
+
+#include "xbox_dx8.h"
+
+/* kernel imports (linked from xboxkrnl, not declared in the RXDK headers) */
+extern "C" PVOID WINAPI MmAllocateContiguousMemoryEx(ULONG Bytes, ULONG Lowest,
+                        ULONG Highest, ULONG Alignment, ULONG Protect);
+extern "C" PVOID WINAPI MmGetPhysicalAddress(PVOID Base);
+extern "C" VOID  WINAPI MmFreeContiguousMemory(PVOID Base);
+
+static int g_pfn_patched;                 /* DIAG: cap immediate located (DRY RUN: not written) */
+static int g_pfn_reg = -1;                /* DIAG: which reg the mov targets (0=eax..7=edi) */
+static int g_kfn_b0, g_kfn_thunk;         /* DIAG: resolved-code first byte / thunk-followed */
+
+/* grimdoomer's Halo 2 HD trick: MmAllocateContiguousMemoryEx clamps physical
+ * allocations to MAX_USABLE_PFN (64MB-128KB) via a hardcoded "mov reg, 0x3FDF"
+ * immediate -- which is why upper-bank allocations return NULL even on a 128MB
+ * console. We run ring-0, so rewrite that immediate to 0x7FCF (128MB-128KB).
+ * Pattern-matched + bounded, so on an unrecognized kernel it simply no-ops. */
+static void patch_kernel_128mb(void)
+{
+	unsigned char *p = (unsigned char *)MmAllocateContiguousMemoryEx;
+	int i;
+	if (p[0] == 0xFF && p[1] == 0x25) {          /* jmp dword ptr [IAT slot] */
+		unsigned int slot = *(unsigned int *)(p + 2);   /* absolute slot address */
+		p = *(unsigned char **)slot;             /* slot holds real kernel addr */
+		g_kfn_thunk = 1;
+	}
+	g_kfn_b0 = p[0];                             /* DIAG: should be a prologue byte */
+	/* grimdoomer's exact method: within the first 0x80 bytes of the function the
+	 * 64MB PFN cap appears as the raw immediate 0x00003FDF. Rewrite it to
+	 * 0x00007FCF (128MB). Kernel .text is write-protected even in ring 0, so clear
+	 * CR0.WP around the write or it faults (which is what hung us before). */
+	for (i = 0; i < 0x80; i++) {
+		if (*(unsigned int *)(p + i) == 0x00003FDFu) {
+			unsigned int *target = (unsigned int *)(p + i);
+			__asm {
+				mov eax, cr0
+				and eax, 0FFFEFFFFh        /* clear WP (bit 16) */
+				mov cr0, eax
+			}
+			*target = 0x00007FCFu;
+			__asm {
+				mov eax, cr0
+				or  eax, 00010000h         /* restore WP */
+				mov cr0, eax
+			}
+			g_pfn_patched = 1;
+			break;
+		}
+	}
+}
+
+static IDirect3DDevice8 *g_dev;
+static int g_scene;
+
+
+/* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
+ * frustum clipping. Pre-transformed XYZRHW only gets guard-band clipping, which
+ * DROPS whole primitives whose verts are far off-screen (big floor/wall polys
+ * when the camera is close) -> missing chunks. */
+struct DXV  { float x, y, z; DWORD color; };
+struct DXVT { float x, y, z; DWORD color; float u, v; };
+#define FVF_GEOM (D3DFVF_XYZ | D3DFVF_DIFFUSE)
+#define FVF_TEX  (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+
+/* map screen pixels [0,640]x[0,480] -> clip space; identity world/view */
+static void set_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/640.0f, 0, 0, 0,
+	                   0, -2.0f/480.0f, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* Texture cache slots. 16-bit textures are 128KB each:
+ *   256 slots = 32MB (fits a stock 64MB console alongside everything else)
+ *   512 slots = 64MB (only on a 128MB-modded console + 128MB-aware BIOS)
+ * The actual count is chosen at runtime from the RAM the kernel reports. */
+#define TEX_POOL_N 512
+static IDirect3DTexture8 *g_texpool[TEX_POOL_N];
+static int g_texpool_n;
+/* 128MB path: texture headers + their pixel buffers live in the UPPER 64MB */
+static IDirect3DTexture8 g_texobj[TEX_POOL_N];   /* header storage (we own these) */
+static void *g_texmem[TEX_POOL_N];               /* upper-RAM pixel buffers */
+static int g_tex_upper;                          /* 1 = cache is in the upper 64MB */
+static int g_ram_mb;                             /* DIAG: total physical RAM the kernel reports */
+static int g_upper_ok;                           /* DIAG: a probe alloc reached the upper bank */
+static int g_phys_lo_mb = -1, g_phys_hi_mb = -1; /* DIAG: physaddr range of the texture pool */
+
+/* PALETTED pool (64MB path): PS1 4/8-bit texpages stored as swizzled D3DFMT_P8
+ * INDEX textures (64KB = half of 16bpp) + one hardware palette per slot built from
+ * the CLUT. 2x more textures fit in the same RAM -> far less cache thrash on a
+ * stock 64MB console (where the 16bpp pool was evicting 40-90 texpages/frame).
+ * Only created on 64MB; on 128MB g_idxpool_n stays 0 and everything uses 16bpp. */
+#define IDX_POOL_N 192   /* working set is ~30-60 texpages; 192 is ample + frees ~8MB for the JIT */
+static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
+static int g_idxpool_n;
+/* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
+ * they're a SEPARATE small pool keyed on CLUT and shared across every index texture
+ * that uses that CLUT -- decoupled from the index pool. */
+#define PAL_POOL_N 192   /* SAFE MAX: 192 survives mass texture shifts; 256 froze (per-frame
+                          * distinct-palette ceiling). Heaviest scenes (~250 CLUTs) still PMS-thrash. */
+static D3DPalette *g_palpool[PAL_POOL_N];
+static int g_palpool_n;
+
+/* the displayed VRAM region, shown as the frame background for image-only frames
+ * (loading screens / logos the game uploads to VRAM but never draws as polys). */
+static IDirect3DTexture8 *g_vram_tex;   /* 1024x512 A1R5G5B5 = 1MB */
+
+// --------------------------- batching state --------------------------------
+#define BATCH_VTX 8190                 /* divisible by 6 (quads) and 3 (tris) */
+static DXV  g_bflat[BATCH_VTX];
+static DXVT g_btex[BATCH_VTX];
+static int  g_bn   = 0;                /* verts queued in current batch */
+static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
+static int  g_btexkind = 0;           /* textured batch: 0 = 16bpp (g_texpool), 1 = paletted (g_idxpool) */
+static int  g_bslot = -1;             /* texture slot of current tex batch (index slot if paletted) */
+static int  g_bpal = -1;              /* palette slot of current paletted batch */
+static int  g_bblend = 0;             /* blend mode of current batch (0=opaque) */
+static int  g_flush_count = 0;        /* DIAG: actual DrawPrimitiveUP calls/frame */
+
+static void create_tex_pool(void);    /* defined below */
+
+static void set_states(void)
+{
+	g_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	/* invariant texture-stage states (set ONCE/frame; COLOROP toggled per mode) */
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);   /* for MODULATE2X (PS1 texel*color/128) */
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+	g_dev->SetRenderState(D3DRS_ALPHAREF, 0);
+	g_dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+	g_dev->SetTexture(0, NULL);
+}
+
+/* redundant-state cache: which mode/blend/texture D3D is currently configured for,
+ * so flush_batch only re-issues a state when it actually changes (the batch shatters
+ * ~4 prims/draw under painter's order, so most flushes share state with the last). */
+static int g_applied_mode  = -1;   /* -1 none, 0 flat-config, 1 textured-config */
+static int g_applied_blend = -1;
+static IDirect3DTexture8 *g_applied_tex = NULL;
+static D3DPalette        *g_applied_pal = NULL;
+static void invalidate_state_cache(void)   /* after any direct state poke (begin_frame/blits/overlay) */
+{ g_applied_mode = -1; g_applied_blend = -1; g_applied_tex = NULL; g_applied_pal = NULL; }
+
+/* PS1 semi-transparency -> NV2A blend states. b: 0 opaque, 1 avg(.5B+.5F),
+ * 2 add(B+F), 3 sub(B-F), 4 quarter(B+.25F). */
+static void apply_blend(int b)
+{
+	if (b == g_applied_blend) return;   /* already configured for this blend */
+	g_applied_blend = b;
+	if (b == 0) { g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE); return; }
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	switch (b) {
+	case 1:  /* 0.5*B + 0.5*F */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_BLENDCOLOR, 0x80808080);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_CONSTANTCOLOR);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVCONSTANTCOLOR);
+		break;
+	case 2:  /* B + F (additive: fire, glow) */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	case 3:  /* B - F (subtractive) */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_REVSUBTRACT);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	case 4:  /* B + 0.25*F */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_BLENDCOLOR, 0x40404040);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_CONSTANTCOLOR);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	}
+}
+
+/* emit the queued batch as ONE DrawPrimitiveUP, applying the mode states once */
+static void flush_batch(void)
+{
+	int mode = g_bmode;
+	if (g_bn <= 0) { g_bmode = -1; return; }
+	g_flush_count++;
+	apply_blend(g_bblend);                       /* cached: no-op if blend unchanged */
+	if (mode != g_applied_mode) {                /* flat<->textured config: set once per run */
+		if (mode == 0) {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);   /* -> diffuse */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetVertexShader(FVF_GEOM);
+		} else {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 = PS1 texel*color/128 */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			g_dev->SetVertexShader(FVF_TEX);
+		}
+		g_applied_mode = mode;
+	}
+	if (mode == 0) {
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
+	} else if (g_btexkind == 0) {                /* 16bpp expanded texture */
+		IDirect3DTexture8 *t = g_texpool[g_bslot];
+		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }  /* slot usually changes */
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+	} else {                                     /* paletted: P8 index texture + CLUT palette */
+		IDirect3DTexture8 *t = g_idxpool[g_bslot];
+		D3DPalette *pal = g_palpool[g_bpal];
+		if (pal != g_applied_pal) { g_dev->SetPalette(0, pal); g_applied_pal = pal; }
+		if (t != g_applied_tex)   { g_dev->SetTexture(0, t);  g_applied_tex = t; }
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+	}
+	g_bn = 0; g_bmode = -1;
+}
+
+extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* (reverted; kept for link compat) */
+
+static void begin_frame(void)
+{
+	/* persistent framebuffer via D3DSWAPEFFECT_COPY (set at device create): Present
+	 * preserves the backbuffer, so we DON'T clear -- a PS1 double-buffer flip that
+	 * re-shows an already-presented page keeps its pixels (no black flicker). The
+	 * game's own fill-rects clear where it intends a fresh frame. */
+	g_dev->BeginScene();
+	g_scene = 1;
+	set_states();
+	invalidate_state_cache();   /* set_states re-poked stage/texture state */
+	g_bn = 0; g_bmode = -1; g_btexkind = 0; g_bslot = -1; g_bpal = -1; g_bblend = 0;
+}
+
+extern "C" void xbox_dx8_set_device(void *dev) { g_dev = (IDirect3DDevice8 *)dev; }
+
+/* allocate the texture pool EARLY (before the emulator boots its audio), so on a
+ * 128MB console the cache fills the upper bank top-down and the DirectSound buffer
+ * is forced into the low 64MB the audio DMA can actually reach. */
+extern "C" void xbox_dx8_prealloc(void) { if (g_dev) create_tex_pool(); }
+
+extern "C" int xbox_dx8_init(void)
+{
+	if (!g_dev) return -1;
+	create_tex_pool();   /* allocate the texture slots ONCE, outside any scene */
+	set_ortho();         /* screen-pixel -> clip space (proper HW clipping) */
+	begin_frame();
+	return 0;
+}
+
+extern "C" void xbox_dx8_finish(void) { }
+extern "C" void xbox_dx8_frame_begin(void) { }   /* scene handled by init/present */
+
+extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 0 || g_bblend != blend) flush_batch();   /* mode/blend change */
+	if (g_bn + nv > BATCH_VTX) flush_batch();        /* batch full */
+	g_bmode = 0; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXV *o = &g_bflat[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->color = v[i].color;
+	}
+}
+
+static void create_low_pool(int n)   /* normal D3D textures (low RAM) */
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		if (FAILED(g_dev->CreateTexture(256, 256, 1, 0, D3DFMT_LIN_A1R5G5B5,
+		                                D3DPOOL_DEFAULT, &g_texpool[i])))
+			break;   /* graceful: if the heap can't fit them all, use what we got */
+		g_texpool_n = i + 1;
+	}
+}
+
+/* 64MB paletted: swizzled P8 INDEX textures (64KB each), keyed on texpage. */
+static void create_idx_pool(int n)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		if (FAILED(g_dev->CreateTexture(256, 256, 1, 0, D3DFMT_P8,
+		                                D3DPOOL_DEFAULT, &g_idxpool[i]))) break;
+		g_idxpool_n = i + 1;
+	}
+}
+
+/* separate small palette pool (the scarce resource), keyed on CLUT. */
+static void create_pal_pool(int n)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		if (FAILED(g_dev->CreatePalette(D3DPALETTE_256, &g_palpool[i]))) break;
+		g_palpool_n = i + 1;
+	}
+}
+
+static int g_pool_done;   /* create_tex_pool runs exactly once (may be pre-called) */
+
+static void create_tex_pool(void)   /* once, OUTSIDE any scene */
+{
+	MEMORYSTATUS ms;
+	int i;
+	if (g_pool_done) return;
+	g_pool_done = 1;
+	/* On a 128MB console we lift the kernel's 64MB contiguous-alloc cap, then put
+	 * the WHOLE cache in the upper bank (NV2A samples it fine) so the low 64MB --
+	 * the audio DMA's only reach -- stays free. Stock console: 256 D3D textures. */
+	GlobalMemoryStatus(&ms);
+	g_ram_mb = (int)(ms.dwTotalPhys >> 20);
+	if (ms.dwTotalPhys > (80u << 20)) {
+		patch_kernel_128mb();   /* lift the 64MB contiguous-alloc cap (CR0.WP-safe) */
+		g_tex_upper = 1;
+		/* 128MB now ALSO uses the paletted cache (same decoupled index+palette as 64MB).
+		 * The 16bpp pool is just the 15-bit-direct + paletted-OVERFLOW fallback. 128MB has
+		 * masses of free upper bank, so we give it a generous 296 slots (37MB) for ~zero
+		 * fallback miss; the P8 index + palettes go in low RAM. Cuts the 16bpp (texpage,clut)
+		 * re-decode thrash the old all-16bpp 128MB path suffered (MIS ~40 -> ~5). */
+		for (i = 0; i < 296; i++) {
+			ULONG pa;
+			/* upper-restricted: confined to the free upper bank, off the low 64MB
+			 * the audio DMA needs. Write-combine for coherent GPU texture reads. */
+			void *m = MmAllocateContiguousMemoryEx(256 * 256 * 2,
+				0x04000000, 0x07FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE);
+			if (!m) break;
+			pa = (ULONG)MmGetPhysicalAddress(m);
+			if (g_phys_lo_mb < 0 || (int)(pa >> 20) < g_phys_lo_mb) g_phys_lo_mb = (int)(pa >> 20);
+			if ((int)(pa >> 20) > g_phys_hi_mb) g_phys_hi_mb = (int)(pa >> 20);
+			g_texmem[i] = m;
+			XGSetTextureHeader(256, 256, 1, 0, D3DFMT_LIN_A1R5G5B5, D3DPOOL_DEFAULT,
+				&g_texobj[i], (UINT)pa, 256 * 2);
+			g_texpool[i] = &g_texobj[i];
+			g_texpool_n = i + 1;
+		}
+		if (g_texpool_n < 64) {   /* unexpected: fall back to the safe low pool, no paletted */
+			g_tex_upper = 0; g_texpool_n = 0;
+			create_low_pool(256);
+		} else {
+			g_upper_ok = 1;
+			create_idx_pool(IDX_POOL_N);   /* P8 index (texpage-keyed) + CLUT palettes, low RAM */
+			create_pal_pool(PAL_POOL_N);
+		}
+	} else {
+		/* 64MB (memory-tight). Pools sized to leave ~8MB headroom for the Lightrec JIT on
+		 * area loads (OOM at 63/64MB used was the freeze). 104*128KB (16bpp fallback) +
+		 * 192*64KB (index) + 192 palettes = ~26MB. The 16bpp pool is the paletted-overflow
+		 * sink, so it gets the extra 5MB to absorb heavy-CLUT scenes (PMS 400+ stress).
+		 * The eviction guard keeps any remaining overflow safe (skip prim, never freeze). */
+		create_low_pool(104);
+		create_idx_pool(IDX_POOL_N);
+		create_pal_pool(PAL_POOL_N);
+	}
+	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_LIN_A1R5G5B5,
+	                     D3DPOOL_DEFAULT, &g_vram_tex);   /* VRAM background (1MB, low) */
+}
+
+/* upload the displayed VRAM region (already A1R5G5B5) and draw it as a full-screen
+ * background quad. Called at the start of a frame for image-only screens. */
+extern "C" void xbox_dx8_blit_vram_bg(const unsigned short *src, int w, int h)
+{
+	D3DLOCKED_RECT lr;
+	int y, i;
+	DXVT q[6];
+	if (!g_dev || !g_scene || !g_vram_tex || w <= 0 || h <= 0) return;
+	if (w > 1024) w = 1024;
+	if (h > 512) h = 512;
+	flush_batch();
+	if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < h; y++)
+			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * w, w * 2);
+		g_vram_tex->UnlockRect(0);
+	}
+	/* full-screen quad; LIN textures use texel (not normalized) UVs on the NV2A */
+	q[0].x = 0.0f;    q[0].y = 0.0f;    q[0].u = 0;        q[0].v = 0;
+	q[1].x = 640.0f;  q[1].y = 0.0f;    q[1].u = (float)w; q[1].v = 0;
+	q[2].x = 640.0f;  q[2].y = 480.0f;  q[2].u = (float)w; q[2].v = (float)h;
+	q[3] = q[0];      q[4] = q[2];
+	q[5].x = 0.0f;    q[5].y = 480.0f;  q[5].u = 0;        q[5].v = (float)h;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	/* force the next geometry batch to re-apply mode/texture states */
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;
+	invalidate_state_cache();
+}
+
+/* UNIFIED FEED SPIKE: draw a VRAM sub-rect (already BGR->A1R5G5B5 swapped by the
+ * caller) onto the backbuffer at screen rect [dx,dy,dw,dh]. Same surface geometry
+ * draws into, so uploaded 2D images composite with 3D -- no separate display feed,
+ * no per-frame full-screen copy. Called mid-frame from renderer_update_caches when
+ * an upload lands in the display area; persists because the backbuffer isn't cleared. */
+extern "C" void xbox_dx8_blit_vram_rect(const unsigned short *src, int sw, int sh,
+                                        int dx, int dy, int dw, int dh)
+{
+	D3DLOCKED_RECT lr;
+	int y, i;
+	DXVT q[6];
+	float fx0, fy0, fx1, fy1;
+	if (!g_dev || !g_scene || !g_vram_tex) return;
+	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+	if (sw > 1024) sw = 1024;
+	if (sh > 512)  sh = 512;
+	flush_batch();   /* preserve ordering: pending geometry draws before this blit */
+	if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < sh; y++)
+			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * sw, sw * 2);
+		g_vram_tex->UnlockRect(0);
+	}
+	fx0 = (float)dx; fy0 = (float)dy; fx1 = (float)(dx + dw); fy1 = (float)(dy + dh);
+	/* LIN texture -> texel (not normalized) UVs on the NV2A */
+	q[0].x = fx0; q[0].y = fy0; q[0].u = 0;         q[0].v = 0;
+	q[1].x = fx1; q[1].y = fy0; q[1].u = (float)sw; q[1].v = 0;
+	q[2].x = fx1; q[2].y = fy1; q[2].u = (float)sw; q[2].v = (float)sh;
+	q[3] = q[0];  q[4] = q[2];
+	q[5].x = fx0; q[5].y = fy1; q[5].u = 0;         q[5].v = (float)sh;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next geom batch to re-apply states */
+	invalidate_state_cache();
+}
+
+extern "C" int xbox_dx8_tex_slots(void) { return g_texpool_n; }
+extern "C" int xbox_dx8_ram_mb(void) { return g_ram_mb; }   /* DIAG */
+extern "C" int xbox_dx8_phys_lo_mb(void) { return g_phys_lo_mb; }   /* DIAG */
+extern "C" int xbox_dx8_phys_hi_mb(void) { return g_phys_hi_mb; }   /* DIAG */
+extern "C" int xbox_dx8_pfn_patched(void) { return g_pfn_patched; } /* DIAG */
+extern "C" int xbox_dx8_kfn_b0(void) { return g_kfn_b0; }           /* DIAG */
+extern "C" int xbox_dx8_kfn_thunk(void) { return g_kfn_thunk; }     /* DIAG */
+extern "C" int xbox_dx8_pfn_reg(void) { return g_pfn_reg; }         /* DIAG */
+extern "C" int xbox_dx8_upper_ok(void) { return g_upper_ok; }       /* DIAG */
+
+extern "C" int xbox_dx8_take_flush_count(void)   /* DIAG: read+reset draw calls */
+{
+	int n = g_flush_count; g_flush_count = 0; return n;
+}
+
+extern "C" void xbox_dx8_tex_update(int slot, const unsigned short *texels)
+{
+	D3DLOCKED_RECT lr;
+	int y;
+	if (slot < 0 || slot >= g_texpool_n) return;
+	/* a draw may have this slot queued; flush so we don't overwrite in-flight texels */
+	if (g_bmode == 1 && g_bslot == slot) flush_batch();
+	if (g_tex_upper) {
+		/* we own the buffer (pitch == width*2, fully contiguous) -> one memcpy */
+		memcpy(g_texmem[slot], texels, 256 * 256 * 2);
+	} else if (SUCCEEDED(g_texpool[slot]->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < 256; y++)
+			memcpy((char *)lr.pBits + y * lr.Pitch, texels + y * 256, 256 * 2);
+		g_texpool[slot]->UnlockRect(0);
+	}
+}
+
+extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || slot < 0 || slot >= g_texpool_n) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 1 || g_btexkind != 0 || g_bslot != slot || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();             /* batch full */
+	g_bmode = 1; g_btexkind = 0; g_bslot = slot; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->color = v[i].color;
+		o->u = v[i].u; o->v = v[i].v;
+	}
+}
+
+extern "C" int xbox_dx8_idx_slots(void) { return g_idxpool_n; }
+extern "C" int xbox_dx8_pal_slots(void) { return g_palpool_n; }
+
+/* swizzle a 256x256 8-bit INDEX map into a P8 index slot (keyed on texpage). */
+extern "C" void xbox_dx8_idx_update(int slot, const unsigned char *idx)
+{
+	D3DLOCKED_RECT lr;
+	if (slot < 0 || slot >= g_idxpool_n) return;
+	if (g_bmode == 1 && g_btexkind == 1 && g_bslot == slot) flush_batch();  /* slot in flight */
+	if (SUCCEEDED(g_idxpool[slot]->LockRect(0, &lr, NULL, 0))) {
+		XGSwizzleRect(idx, 256, NULL, lr.pBits, 256, 256, NULL, 1);   /* linear -> swizzled, 1 byte/texel */
+		g_idxpool[slot]->UnlockRect(0);
+	}
+}
+
+/* fill a palette slot (keyed on CLUT) from the ARGB-converted CLUT colors. */
+extern "C" void xbox_dx8_pal_update(int palslot, const unsigned int *pal_argb, int ncol)
+{
+	D3DCOLOR *pe;
+	int i;
+	if (palslot < 0 || palslot >= g_palpool_n) return;
+	if (g_bmode == 1 && g_btexkind == 1 && g_bpal == palslot) flush_batch();  /* palette in flight */
+	if (SUCCEEDED(g_palpool[palslot]->Lock(&pe, 0))) {
+		for (i = 0; i < ncol; i++) pe[i] = pal_argb[i];
+		g_palpool[palslot]->Unlock();
+	}
+}
+
+extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslot, int palslot, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0) return;
+	if (idxslot < 0 || idxslot >= g_idxpool_n || palslot < 0 || palslot >= g_palpool_n) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 1 || g_btexkind != 1 || g_bslot != idxslot || g_bpal != palslot || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 1; g_btexkind = 1; g_bslot = idxslot; g_bpal = palslot; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->color = v[i].color;
+		o->u = v[i].u; o->v = v[i].v;
+	}
+}
+
+extern "C" void xbox_dx8_clear_rect(int x, int y, int w, int h, unsigned long argb)
+{
+	D3DRECT r;
+	if (!g_dev || w <= 0 || h <= 0) return;
+	flush_batch();   /* preserve ordering: pending geometry draws before the clear */
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > 640) w = 640 - x;
+	if (y + h > 480) h = 480 - y;
+	if (w <= 0 || h <= 0) return;
+	r.x1 = x; r.y1 = y; r.x2 = x + w; r.y2 = y + h;
+	g_dev->Clear(1, &r, D3DCLEAR_TARGET, argb, 1.0f, 0);
+}
+
+/* DIAG: Xbox loader investigation (pcsx_bios_render.c) */
+extern "C" unsigned int g_dbg_prims, g_dbg_sxsy, g_dbg_wh, g_dbg_bg, g_dbg_pix;
+extern "C" unsigned int xbox_dbg_ntracks;
+extern "C" unsigned int xbox_dbg_readret;
+extern "C" unsigned int xbox_dbg_s16[6];
+extern "C" unsigned int xbox_dbg_cdid[2];
+extern "C" unsigned int xbox_dbg_cc_step;
+extern "C" unsigned int xbox_dbg_cc_lic;
+extern "C" unsigned int xbox_dbg_exe[4];
+extern "C" unsigned int xbox_dbg_scnf[2];
+extern "C" unsigned int xbox_dbg_sret;
+extern "C" unsigned int xbox_dbg_scus;
+extern "C" unsigned int xbox_dbg_t1len;
+extern "C" unsigned int xbox_dbg_hcount;
+extern "C" unsigned int xbox_dbg_parse;
+
+/* draw a 32-bit value as 8 hex digits using a 3x5 dot font (2px dots) */
+static void draw_hex32(unsigned int v, int x0, int y0)
+{
+	static const unsigned char f[16][5] = {
+		{7,5,5,5,7},{2,3,2,2,7},{7,4,7,1,7},{7,4,7,4,7},
+		{5,5,7,4,4},{7,1,7,4,7},{7,1,7,5,7},{7,4,4,4,4},
+		{7,5,7,5,7},{7,5,7,4,7},{7,5,7,5,5},{3,5,3,5,3},
+		{7,1,1,1,7},{3,5,5,5,3},{7,1,7,1,7},{7,1,7,1,1}
+	};
+	int d, row, col;
+	for (d = 0; d < 8; d++) {
+		unsigned nib = (v >> ((7 - d) * 4)) & 0xF;
+		int dx = x0 + d * 8;
+		for (row = 0; row < 5; row++)
+			for (col = 0; col < 3; col++)
+				if (f[nib][row] & (1 << col))
+					xbox_dx8_clear_rect(dx + col * 2, y0 + row * 2, 2, 2, 0xffffffff);
+	}
+}
+
+/* ============== Method 1: aliased VRAM render target (Phase 1) ==============
+ * gpu.vram is now physically-contiguous WC memory (xbox_vram_alloc, called from
+ * gpulib's map_vram). We wrap gpu.vram's phys addr in an X1R5G5B5 render target,
+ * so the SAME 1MB is gpu.vram + framebuffer + texture source (proven in the RTT
+ * spike, see ps1-dx8-rtt-spike). xbox_dx8_vram_attach is called by the glue once
+ * gpu.vram exists. Phase 1 stands it up; Phase 2 redirects geometry/display. */
+extern "C" void *xbox_vram_alloc(unsigned int size)
+{
+	/* contiguous + write-combined. MUST zero it: gpulib's old calloc path zeroed
+	 * VRAM, so unwritten regions were black; MmAllocateContiguousMemoryEx returns
+	 * UNINITIALIZED memory -> 2D screens that don't fully paint the framebuffer
+	 * showed that garbage (texture-noise bands on load screens). */
+	void *p = MmAllocateContiguousMemoryEx(size, 0x00001000, 0x07FFFFFF, 0x1000,
+	                                       PAGE_READWRITE | PAGE_WRITECOMBINE);
+	if (p) ZeroMemory(p, size);
+	return p;
+}
+
+static IDirect3DTexture8   g_vram_rt;        /* header storage (we own it) */
+static IDirect3DSurface8  *g_vram_rt_surf;   /* RT surface == the gpu.vram region */
+static unsigned int g_vram_rt_phys;          /* phys addr of gpu.vram (0 = not attached) */
+
+/* wrap gpu.vram's (post-guard/align) phys address in an X1R5G5B5 render target +
+ * texture, so the GPU can render into and sample the very bytes gpulib uses. */
+extern "C" void xbox_dx8_vram_attach(void *vram_ptr)
+{
+	if (g_vram_rt_surf || !vram_ptr) return;
+	g_vram_rt_phys = (unsigned)MmGetPhysicalAddress(vram_ptr);
+	XGSetTextureHeader(1024, 512, 1, 0, D3DFMT_LIN_X1R5G5B5, D3DPOOL_DEFAULT,
+	                   &g_vram_rt, (UINT)g_vram_rt_phys, 1024 * 2);
+	g_vram_rt.GetSurfaceLevel(0, &g_vram_rt_surf);
+}
+extern "C" unsigned int xbox_dx8_vram_rt_phys(void) { return g_vram_rt_phys; }  /* DIAG */
+
+/* Phase-1 sanity: blit the aliased RT (= gpu.vram) into a bottom-right corner so
+ * we can SEE that the alias holds the game's uploaded VRAM. Colors are R/B-swapped
+ * here (RT samples as Xbox ARGB-order, gpu.vram is PS1 BGR) -- fixed in Phase 2. */
+extern "C" void xbox_dx8_vram_preview(void)
+{
+	DXVT q[6];
+	int i;
+	float L = 0, T = 0, R = 640, B = 320;   /* DIAG: full VRAM (1024x512) across the top */
+	if (!g_vram_rt_surf) return;
+	q[0].x=L; q[0].y=T; q[0].u=0;    q[0].v=0;
+	q[1].x=R; q[1].y=T; q[1].u=1024; q[1].v=0;
+	q[2].x=R; q[2].y=B; q[2].u=1024; q[2].v=512;
+	q[3]=q[0]; q[4]=q[2];
+	q[5].x=L; q[5].y=B; q[5].u=0;    q[5].v=512;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, &g_vram_rt);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+}
+
+/* ============================ DIAGNOSTIC OVERLAY ============================
+ * A batched on-screen panel of per-frame counters for tuning the fast path. All
+ * dots accumulate into one vertex buffer -> ONE DrawPrimitiveUP (so the overlay
+ * itself costs ~1 draw call, not hundreds of Clears, and barely perturbs the FPS
+ * it reports). Per-frame glue stats arrive via xbox_dx8_set_diag(); FPS, draw-call
+ * count and limiter spin are measured here. */
+extern "C" unsigned int xbox_fl_spin_ms;   /* cumulative busy-spin ms (xbox_frametime.c) */
+
+static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag_gpu, g_diag_pms;
+extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
+{ g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
+
+static int g_overlay_on = 1;
+extern "C" void xbox_dx8_overlay(int on) { g_overlay_on = on; }
+
+static unsigned int g_fps_frames, g_fps_t0, g_fps_value;
+
+/* 3x5 dot font. bit0=left column, bit1=mid, bit2=right; 5 rows top->bottom. */
+static const char DFONT_CHARS[] = "0123456789FPSRMTEXHIDWULNCAO:/%";
+static const unsigned char DFONT[][5] = {
+	{7,5,5,5,7},{2,3,2,2,7},{7,4,7,1,7},{7,4,7,4,7},{5,5,7,4,4}, /* 0-4 */
+	{7,1,7,4,7},{7,1,7,5,7},{7,4,4,4,4},{7,5,7,5,7},{7,5,7,4,7}, /* 5-9 */
+	{7,1,7,1,1}, /* F */ {7,5,7,1,1}, /* P */ {7,1,7,4,7}, /* S */
+	{7,5,7,3,5}, /* R */ {5,7,5,5,5}, /* M */ {7,2,2,2,2}, /* T */
+	{7,1,7,1,7}, /* E */ {5,5,2,5,5}, /* X */ {5,5,7,5,5}, /* H */
+	{7,2,2,2,7}, /* I */ {3,5,5,5,3}, /* D */ {5,5,5,7,5}, /* W */
+	{5,5,5,5,7}, /* U */ {1,1,1,1,7}, /* L */ {5,7,7,7,5}, /* N */
+	{7,1,1,1,7}, /* C */ {7,5,7,5,5}, /* A */ {7,5,5,5,7}, /* O */
+	{0,2,0,2,0}, /* : */ {4,4,2,1,1}, /* / */ {5,4,2,1,5}  /* % */
+};
+
+static DXV  g_ov[8192];
+static int  g_ov_n;
+static void ov_rect(float x, float y, float w, float h, DWORD c)
+{
+	DXV *q;
+	if (g_ov_n + 6 > 8192) return;
+	q = &g_ov[g_ov_n];
+	q[0].x = x;     q[0].y = y;     q[0].z = 0; q[0].color = c;
+	q[1].x = x + w; q[1].y = y;     q[1].z = 0; q[1].color = c;
+	q[2].x = x + w; q[2].y = y + h; q[2].z = 0; q[2].color = c;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x;     q[5].y = y + h; q[5].z = 0; q[5].color = c;
+	g_ov_n += 6;
+}
+static void ov_text(int x, int y, const char *s, DWORD c)
+{
+	int i, j, row, col;
+	for (i = 0; s[i]; i++) {
+		int gi = (int)(sizeof(DFONT_CHARS) - 1);   /* default: past end -> blank */
+		for (j = 0; DFONT_CHARS[j]; j++) if (DFONT_CHARS[j] == s[i]) { gi = j; break; }
+		if (s[i] == ' ' || gi >= (int)(sizeof(DFONT_CHARS) - 1)) continue;
+		for (row = 0; row < 5; row++)
+			for (col = 0; col < 3; col++)
+				if (DFONT[gi][row] & (1 << col))
+					ov_rect((float)(x + i*8 + col*2), (float)(y + row*2), 2.0f, 2.0f, c);
+	}
+}
+static void ov_u2s(unsigned v, char *out)
+{
+	char tmp[12]; int n = 0, i;
+	if (v == 0) { out[0] = '0'; out[1] = 0; return; }
+	while (v && n < 11) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+	for (i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+	out[n] = 0;
+}
+static void ov_row(int x, int y, const char *label, unsigned val, DWORD c)
+{
+	char num[12];
+	ov_text(x, y, label, 0xffb0b0b0);
+	ov_u2s(val, num);
+	ov_text(x + 4*8, y, num, c);
+}
+static void ov_flush(void)   /* emit the accumulated overlay quads as one draw call */
+{
+	if (g_ov_n <= 0) return;
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetVertexShader(FVF_GEOM);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_ov_n / 3, g_ov, sizeof(DXV));
+	g_ov_n = 0;
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next batch to re-apply states */
+	invalidate_state_cache();
+}
+
+/* PERMANENT (not part of the toggle-able debug panel): FPS + total RAM used (MB),
+ * top-right. Always drawn. */
+static void draw_corner(void)
+{
+	MEMORYSTATUS ms;
+	char num[12];
+	const int x = 552;
+	unsigned usedmb;
+	GlobalMemoryStatus(&ms);
+	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
+	g_ov_n = 0;
+	ov_rect((float)(x - 6), 3.0f, 92.0f, 27.0f, 0xff101018);
+	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);   /* MB in use */
+	ov_flush();
+}
+static void draw_overlay(int flush_count, unsigned spin_ms)
+{
+	const int x = 8, y = 8, dy = 12;
+	g_ov_n = 0;
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(11*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(x, y + 1*dy, "GPU", (unsigned)g_diag_gpu,   g_diag_gpu >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame */
+	ov_row(x, y + 2*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
+	ov_row(x, y + 3*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
+	ov_row(x, y + 4*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
+	ov_row(x, y + 5*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);   /* index/decode misses */
+	ov_row(x, y + 6*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);   /* palette-refill misses */
+	ov_row(x, y + 7*dy, "DRW", (unsigned)flush_count,  0xffffff00);   /* GPU draw calls/frame */
+	ov_row(x, y + 8*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
+	ov_row(x, y + 9*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
+	ov_row(x, y +10*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
+	ov_flush();
+}
+
+/* ===================== P8 + PALETTE MECHANISM SPIKE =====================
+ * Validate swizzled D3DFMT_P8 + hardware palette + normalized UVs in isolation
+ * before reworking the texture cache. Draws a 16x16 grid of distinct palette
+ * colors (256 indices) as a quad on the right. Correct ordered grid = swizzle +
+ * palette + UVs all work. Scrambled cells = swizzle wrong. Wrong colors = palette
+ * format wrong. Toggle with g_p8_spike. */
+static int g_p8_spike = 0;   /* validated -> off (real paletted cache below) */
+static IDirect3DTexture8 *g_p8tex;
+static D3DPalette        *g_p8pal;
+static void p8_spike_init(void)
+{
+	D3DLOCKED_RECT lr; D3DCOLOR *pe; int x, y, i;
+	static unsigned char lin[256 * 256];
+	if (g_p8tex || !g_dev) return;
+	if (FAILED(g_dev->CreateTexture(256, 256, 1, 0, D3DFMT_P8, D3DPOOL_DEFAULT, &g_p8tex))) { g_p8tex = 0; return; }
+	if (FAILED(g_dev->CreatePalette(D3DPALETTE_256, &g_p8pal))) { g_p8pal = 0; return; }
+	if (SUCCEEDED(g_p8pal->Lock(&pe, 0))) {
+		for (i = 0; i < 256; i++)
+			pe[i] = 0xff000000u | ((unsigned)((i & 15) * 17) << 16) | ((unsigned)((i >> 4) * 17) << 8) | 0x80u;
+		g_p8pal->Unlock();
+	}
+	for (y = 0; y < 256; y++)
+		for (x = 0; x < 256; x++)
+			lin[y * 256 + x] = (unsigned char)(((x >> 4) & 15) | (((y >> 4) & 15) << 4));   /* 16x16 cells, index 0..255 */
+	if (SUCCEEDED(g_p8tex->LockRect(0, &lr, NULL, 0))) {
+		XGSwizzleRect(lin, 256, NULL, lr.pBits, 256, 256, NULL, 1);   /* linear -> swizzled, 1 byte/texel */
+		g_p8tex->UnlockRect(0);
+	}
+}
+static void p8_spike_draw(void)
+{
+	DXVT q[6]; int i;
+	float L = 400, T = 40, R = 620, B = 260;
+	if (!g_p8tex) p8_spike_init();
+	if (!g_p8tex || !g_p8pal) return;
+	q[0].x=L; q[0].y=T; q[0].u=0; q[0].v=0;          /* swizzled -> NORMALIZED UVs */
+	q[1].x=R; q[1].y=T; q[1].u=1; q[1].v=0;
+	q[2].x=R; q[2].y=B; q[2].u=1; q[2].v=1;
+	q[3]=q[0]; q[4]=q[2];
+	q[5].x=L; q[5].y=B; q[5].u=0; q[5].v=1;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetPalette(0, g_p8pal);
+	g_dev->SetTexture(0, g_p8tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetPalette(0, NULL);
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
+extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
+{
+	int flush;
+	unsigned spin_d;
+	static unsigned last_spin;
+	(void)src_x; (void)src_y; (void)w; (void)h;
+	if (!g_dev) return;
+	flush_batch();   /* drain any queued geometry before closing the scene */
+	flush = g_flush_count; g_flush_count = 0;       /* draw calls this frame */
+	spin_d = xbox_fl_spin_ms - last_spin; last_spin = xbox_fl_spin_ms;  /* spin ms this frame */
+
+	/* FPS over ~500ms windows (steady readout) */
+	g_fps_frames++;
+	{ unsigned int tnow = GetTickCount();
+	  if (g_fps_t0 == 0) g_fps_t0 = tnow;
+	  else if (tnow - g_fps_t0 >= 500) {
+	      g_fps_value = (g_fps_frames * 1000u) / (tnow - g_fps_t0);
+	      g_fps_frames = 0; g_fps_t0 = tnow; } }
+
+	if (g_p8_spike) p8_spike_draw();          /* SPIKE: validate P8+palette+swizzle */
+	if (g_overlay_on) draw_overlay(flush, spin_d);
+	draw_corner();                            /* PERMANENT: FPS + RAM (top-right) */
+
+	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
+	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
+	begin_frame();   /* open scene for the next frame (no clear) */
+}

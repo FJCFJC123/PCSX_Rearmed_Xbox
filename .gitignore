@@ -1,0 +1,70 @@
+# ---- Build output ----
+/Release/
+/Debug/
+/x64/
+/PS1 Emu/
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.map
+*.res
+*.tlog
+*.iobj
+*.ipdb
+*.xbe
+*.iso
+*.log
+
+# ---- Disc images, BIOS, big binaries (copyrighted and/or huge) ----
+*.bin
+*.BIN
+*.cue
+*.img
+*.iso
+*.7z
+*.rar
+*.zip
+*.chd
+*.ecm
+*.staged
+*.bak
+/Media/
+/Ape Escape*/
+/Armored Core*/
+/Crash Bash*/
+/Test Drive*/
+
+# ---- Disc-staging + snapshot dirs (huge duplicates of the tree) ----
+/_snapshot_*/
+/_ablation/
+/_ape_stage/
+/_crash_stage/
+/_spyro_stage/
+/_td_stage/
+/_td1_stage/
+
+# ---- Per-run debug dumps ----
+ape_*.txt
+ac_*.txt
+gp0*.txt
+*_console.txt
+*_err.txt
+biostrace*.txt
+
+# ---- Visual Studio / Windows junk ----
+.vs/
+*.user
+*.VC.db
+*.VC.opendb
+*.aps
+*.suo
+*.ncb
+*.sdf
+*.opensdf
+Thumbs.db
+desktop.ini

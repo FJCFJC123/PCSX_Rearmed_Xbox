@@ -1,0 +1,48 @@
+@echo off
+REM Native Windows (x86) debug build of the PS1 core + GDI frontend.
+REM Same core as the Xbox build; only the present + glue differ. 32-bit because
+REM the lightrec/lightning JIT backend targets x86-32.
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" >nul
+
+set ROOT=H:\OG XBOX Port\SSB\PS1 Emu
+set PR=%ROOT%\third_party\pcsx_rearmed
+set OUT=%TEMP%\pcobj
+if not exist "%OUT%" mkdir "%OUT%"
+del /q "%OUT%\*.obj" >nul 2>&1
+
+set INC=/I "%PR%\libpcsxcore" /I "%PR%\libpcsxcore\new_dynarec" /I "%PR%\include" /I "%PR%" /I "%PR%\plugins\gpulib" /I "%PR%\plugins\gpu_unai" /I "%PR%\plugins\dfsound" /I "%PR%\frontend" /I "%ROOT%\third_party\lightning\include" /I "%ROOT%\third_party\lightrec" /I "%ROOT%\third_party\lightrec\tlsf" /I "%ROOT%\third_party\xbox_shim"
+set DEFS=-DNDEBUG -DPS1_DEBUG -DP_HAVE_MMAP=0 -DP_HAVE_POSIX_MEMALIGN=0 -DLIGHTREC -DLIGHTREC_STATIC -DLIGHTREC_CUSTOM_MAP=0 -DLIGHTREC_CODE_INV=1 -DLIGHTREC_ENABLE_THREADED_COMPILER=0 -DLIGHTREC_ENABLE_DISASSEMBLER=0 -DLIGHTREC_NO_DEBUG=1
+set GPUDEFS=-DGPU_UNAI -DREARMED -DUSE_GPULIB=1 -DGPU_UNAI_NO_OLD
+set FI=/FI "%ROOT%\third_party\lightning_compat\xbox_lightning_compat.h"
+set CC=cl /nologo /c /arch:SSE /Zi /O2 /D_CRT_SECURE_NO_WARNINGS %DEFS% %FI% %INC% /Fo"%OUT%\\"
+
+echo === lightning ===
+for %%f in (lightning jit_memory jit_note jit_print jit_size jit_disasm) do %CC% /TC "%ROOT%\third_party\lightning\lib\%%f.c" || goto :err
+echo === lightrec ===
+for %%f in (blockcache constprop emitter interpreter lightrec memmanager optimizer regcache) do %CC% /TC "%ROOT%\third_party\lightrec\%%f.c" || goto :err
+%CC% /TC "%ROOT%\third_party\lightrec\tlsf\tlsf.c" || goto :err
+echo === pcsx core ===
+for %%f in (gte gte_divider r3000a psxmem psxhw psxdma psxcounters psxevents mdec psxbios psxinterpreter misc cdrom sio decode_xa pad cdriso ppf) do %CC% /TC "%PR%\libpcsxcore\%%f.c" || goto :err
+%CC% /TC "%PR%\libpcsxcore\lightrec\plugin.c" || goto :err
+%CC% /TC "%PR%\libpcsxcore\new_dynarec\emu_if.c" || goto :err
+echo === gpu (gpulib + gpu_unai) ===
+%CC% %GPUDEFS% /TC "%PR%\plugins\gpulib\gpu.c" || goto :err
+%CC% %GPUDEFS% /TC "%PR%\plugins\gpulib\prim.c" || goto :err
+%CC% %GPUDEFS% /TP "%PR%\plugins\gpu_unai\gpulib_if.cpp" || goto :err
+echo === dfsound (software SPU) ===
+for %%f in (spu dma freeze registers) do %CC% /TC "%PR%\plugins\dfsound\%%f.c" || goto :err
+echo === portable glue (shared with Xbox) ===
+for %%f in (pcsx_stubs xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
+echo === PC frontend + host glue + sound ===
+%CC% %GPUDEFS% /TC "%ROOT%\pc\pc_frontend.c" || goto :err
+%CC% /TC "%ROOT%\pc\pc_sound.c" || goto :err
+%CC% /TC "%ROOT%\pc\pc_input.c" || goto :err
+%CC% /TC "%ROOT%\pcsx_glue.c" || goto :err
+
+echo === link ===
+cl /nologo /Zi /Fe"%ROOT%\PS1emu_pc.exe" "%OUT%\*.obj" user32.lib gdi32.lib dsound.lib XInput9_1_0.lib /link /SUBSYSTEM:CONSOLE || goto :err
+echo BUILD OK: %ROOT%\PS1emu_pc.exe
+exit /b 0
+:err
+echo BUILD FAILED
+exit /b 1
