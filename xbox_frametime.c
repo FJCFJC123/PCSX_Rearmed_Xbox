@@ -33,10 +33,14 @@
 static unsigned int g_interval_us;   /* wall-time microseconds per emulated frame */
 static ULONGLONG    g_expect_us;     /* accumulated wall-time deadline (us) */
 static int          g_primed;        /* g_expect_us seeded yet? */
-static int          g_enabled = 0;   /* DISABLED: audio feed (xbox_sound.c) is the master
-                                      * clock now. This per-vsync spin starved the audio
-                                      * buffer and cratered Ape Escape gameplay to 8fps.
-                                      * Left in place (set_enabled) for A/B only. */
+static int          g_enabled = 1;   /* wall-clock master clock (the "real clock"): paces
+                                      * one emulated vsync per real frame so emulation and
+                                      * present stay in lockstep. Audio (xbox_sound.c) is a
+                                      * pure jitter buffer under this. NOTE: this regresses
+                                      * Ape Escape gameplay to ~8fps (lightrec counter idiom)
+                                      * but keeps Spyro/Crash correct + the paletted texture
+                                      * cache in lockstep (sound-clock burst-rendering floods
+                                      * the NV2A palette ceiling -> extra misses). */
 
 /* DIAG: rate instrumentation, read by the present path for on-screen bars */
 unsigned int xbox_fl_calls;     /* xbox_frame_limit invocations */

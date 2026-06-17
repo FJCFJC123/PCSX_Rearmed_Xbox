@@ -80,7 +80,6 @@ static int xdsound_busy(void)
 static void xdsound_feed(void *data, int bytes)
 {
 	void *p1, *p2; DWORD b1, b2, play;
-	int spin;
 	if (!g_buf || bytes <= 0)
 		return;
 	if (bytes > BUF_BYTES)
@@ -90,16 +89,14 @@ static void xdsound_feed(void *data, int bytes)
 
 	DirectSoundDoWork();                    /* advance the Xbox mixer */
 
-	/* throttle: audio = master clock (also the frame limiter) */
-	for (spin = 0; g_started && spin < 1000; spin++) {
-		DWORD buffered;
-		if (FAILED(IDirectSoundBuffer_GetCurrentPosition(g_buf, &play, NULL)))
-			break;
-		buffered = (g_write - play + BUF_BYTES) % BUF_BYTES;
-		if ((int)buffered + bytes <= BUF_BYTES - FRAME_BYTES)
-			break;
-		DirectSoundDoWork();
-		Sleep(1);
+	/* Audio is NOT the master clock -- xbox_frametime.c paces the emulator to
+	 * realtime per vsync, so this buffer just absorbs jitter. If we drift ahead of
+	 * the play cursor (buffer would overflow), drop this chunk rather than blocking;
+	 * blocking would fight the wall-clock limiter. Underruns in slow scenes glitch. */
+	if (g_started && SUCCEEDED(IDirectSoundBuffer_GetCurrentPosition(g_buf, &play, NULL))) {
+		DWORD buffered = (g_write - play + BUF_BYTES) % BUF_BYTES;
+		if ((int)buffered + bytes > BUF_BYTES - FRAME_BYTES)
+			return;                         /* buffer full: skip, don't stall */
 	}
 
 	if (SUCCEEDED(IDirectSoundBuffer_Lock(g_buf, g_write, bytes,
