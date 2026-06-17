@@ -33,7 +33,9 @@
 *.ecm
 *.staged
 *.bak
-/Media/
+# ship GUI art (textures + SFX) in the repo; the BIOS in Media/ stays ignored
+/Media/*
+!/Media/gui/
 /Ape Escape*/
 /Armored Core*/
 /Crash Bash*/
