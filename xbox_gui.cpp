@@ -24,8 +24,17 @@
  */
 #include <xtl.h>
 #include <xfont.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "xbox_gui_settings.h"
+#include "xbox_paths.h"
 
 extern "C" const char *xbox_gui_run(void *device);
+
+/* settings the boot path / audio wire read; defaults match the old hardcoded config */
+extern "C" { xbox_gui_settings_t g_gui_settings =
+	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*clock*/0, /*diag*/1, /*chd_live*/0 }; }
 
 /* ---- theme (ARGB) ---- */
 #define COL_BG        0xff141a26   /* screen background */
@@ -50,6 +59,12 @@ static XFONT            *g_font;
 static int               g_w = 640, g_h = 480;
 static HANDLE            g_pad;
 static int               g_pad_inited;
+
+/* GUI textures (Xbox "blade" art): whole-element bitmaps; frames are hollow
+ * (transparent center). Loaded from D:\gui\*.dds; flat-quad fallback if absent. */
+struct guitex { IDirect3DTexture8 *t; int w, h; };
+static guitex g_tx_outer, g_tx_filter, g_tx_cover, g_tx_dir, g_tx_title, g_tx_btn[3];
+static int    g_tex_loaded;
 
 /* focusable elements on the main screen */
 #define N_BTN   5
@@ -81,6 +96,7 @@ static const char *interp_v[] = { "None", "Simple", "Gaussian", "Cubic" };
 static const char *mem_v[]    = { "64 MB", "128 MB" };
 static const char *clock_v[]  = { "Wall-clock", "Audio-driven" };
 static const char *sort_v[]   = { "Name", "Recent" };
+static const char *chd_v[]    = { "Preload", "Live" };
 
 static setrow sys_rows[] = {
 	{ "CPU Core",   ROW_CHOICE, cpu_v,    2, 0, 0 },
@@ -96,50 +112,40 @@ static setrow vid_rows[] = {
 	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },
 };
 static setrow aud_rows[] = {
-	{ "Volume",        ROW_SLIDER, 0, 0, 80, 0 },
+	{ "Volume",        ROW_SLIDER, 0, 0, 100, 0 },
 	{ "Reverb",        ROW_CHOICE, onoff_v, 2, 1, 0 },
-	{ "Interpolation", ROW_CHOICE, interp_v, 4, 2, 0 },
+	{ "Interpolation", ROW_CHOICE, interp_v, 4, 1, 0 },
 	{ "XA Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "CD Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "XA Pitch",      ROW_CHOICE, onoff_v, 2, 0, 0 },
 };
 static setrow xbox_rows[] = {
-	{ "Memory Mode",    ROW_CHOICE, mem_v,   2, 1, 0 },
-	{ "Master Clock",   ROW_CHOICE, clock_v, 2, 0, 0 },
-	{ "Paletted Cache", ROW_CHOICE, onoff_v, 2, 1, 0 },
-	{ "Diag Overlay",   ROW_CHOICE, onoff_v, 2, 0, 0 },
-	{ "Overscan X",     ROW_SLIDER, 0, 0, 50, 0 },
-	{ "Overscan Y",     ROW_SLIDER, 0, 0, 50, 0 },
+	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
+	{ "Diag Overlay", ROW_CHOICE, onoff_v, 2, 1, 0 },
+	{ "CHD Mode",     ROW_CHOICE, chd_v,   2, 0, 0 },
 };
 static setrow dir_rows[] = {
-	{ "Game Folder",    ROW_ACTION, 0, 0, 0, "D:\\Games" },
-	{ "BIOS File",      ROW_ACTION, 0, 0, 0, "SCPH1001.BIN" },
+	{ "Game Folder",    ROW_ACTION, 0, 0, 0, "D:" },
+	{ "Cover Folder",   ROW_ACTION, 0, 0, 0, "D:\\covers" },
+	{ "BIOS File",      ROW_ACTION, 0, 0, 0, "D:\\SCPH1001.BIN" },
 	{ "Rescan Library", ROW_ACTION, 0, 0, 0, "Press A" },
-	{ "Sort By",        ROW_CHOICE, sort_v, 2, 0, 0 },
 };
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
 	{ "Video Settings",  vid_rows,  5 },
 	{ "Audio Settings",  aud_rows,  6 },
-	{ "Xbox Settings",   xbox_rows, 6 },
+	{ "Xbox Settings",   xbox_rows, 3 },
 	{ "Directory Setup", dir_rows,  4 },
 };
 
-/* ---- game library (placeholder until the directory-scan pass) ---- */
-static const char *g_games[] = {
-	"Ape Escape", "Castlevania: SOTN", "Crash Bandicoot", "Crash Bandicoot 2",
-	"Crash Bash", "Crash Team Racing", "Destruction Derby", "Driver",
-	"Final Fantasy VII", "Final Fantasy IX", "Gran Turismo", "Gran Turismo 2",
-	"Medievil", "Metal Gear Solid", "Need for Speed III", "Oddworld: Abe",
-	"Parappa the Rapper", "Resident Evil 2", "Ridge Racer", "Silent Hill",
-	"Spyro the Dragon", "Spyro 2: Ripto", "Tekken 3", "Test Drive Off-Road",
-	"Tomb Raider", "Twisted Metal 2", "Vagrant Story", "Wipeout", "Wipeout XL",
-	"Xenogears",
-};
-static const int g_ngames = (int)(sizeof(g_games) / sizeof(g_games[0]));
+/* ---- game library (scanned from the configured ROM folder) ---- */
+#define MAX_GAMES 512
+static char g_game_name[MAX_GAMES][48];   /* display title (filename, no extension) */
+static char g_game_path[MAX_GAMES][160];  /* full path passed to the boot path */
+static int  g_ngames;
 
-static int g_view[64];           /* filtered indices into g_games */
+static int g_view[MAX_GAMES];    /* filtered indices into g_game_name */
 static int g_nview;
 static int g_active_filter;      /* 0=All, 1=0-9, 2..27 = A..Z */
 static int g_sel, g_top;         /* list selection + scroll window top */
@@ -151,6 +157,14 @@ static int g_gutter, g_gut_sel, g_gut_top;
 
 /* settings overlay */
 static int g_overlay, g_ov_cat, g_ov_sel, g_ov_top;
+
+/* folder/file picker (opened from Directory Setup rows) */
+#define PICK_MAX 64
+static int  g_pick, g_pick_target, g_pick_file;   /* target: 0 roms,1 covers,2 bios */
+static char g_pick_dir[128];                        /* "" = drive-root list */
+static char g_pick_names[PICK_MAX][40];
+static int  g_pick_isdir[PICK_MAX];
+static int  g_pick_n, g_pick_sel, g_pick_top;
 
 /* ---- small helpers ---- */
 static rect_t R(int x, int y, int w, int h) { rect_t r; r.x = x; r.y = y; r.w = w; r.h = h; return r; }
@@ -180,8 +194,8 @@ static void rebuild_view(void)
 {
 	int i;
 	g_nview = 0;
-	for (i = 0; i < g_ngames && g_nview < (int)(sizeof(g_view)/sizeof(g_view[0])); i++) {
-		char c = up1(g_games[i][0]);
+	for (i = 0; i < g_ngames && g_nview < MAX_GAMES; i++) {
+		char c = up1(g_game_name[i][0]);
 		int keep;
 		if (g_active_filter == 0)      keep = 1;
 		else if (g_active_filter == 1) keep = (c >= '0' && c <= '9');
@@ -190,6 +204,119 @@ static void rebuild_view(void)
 	}
 	if (g_sel >= g_nview) g_sel = g_nview > 0 ? g_nview - 1 : 0;
 	if (g_top > g_sel)    g_top = g_sel;
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* seed the option rows from persisted config (g_gui_settings) + show live paths */
+static void gui_load_settings(void)
+{
+	sys_rows[0].val = clampi(g_gui_settings.cpu_interp, 0, 1);
+	sys_rows[1].val = clampi(g_gui_settings.use_hle,    0, 1);
+	sys_rows[2].val = clampi(g_gui_settings.region,     0, 2);
+	sys_rows[3].val = clampi(g_gui_settings.fast_boot,  0, 1);
+	aud_rows[0].val = clampi(g_gui_settings.volume,     0, 100);
+	aud_rows[1].val = clampi(g_gui_settings.reverb,     0, 1);
+	aud_rows[2].val = clampi(g_gui_settings.interp,     0, 3);
+	aud_rows[3].val = clampi(g_gui_settings.xa_audio,   0, 1);
+	aud_rows[4].val = clampi(g_gui_settings.cd_audio,   0, 1);
+	aud_rows[5].val = clampi(g_gui_settings.xa_pitch,   0, 1);
+	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
+	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
+	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
+	dir_rows[0].disp = g_path_roms;
+	dir_rows[1].disp = g_path_covers;
+	dir_rows[2].disp = g_path_bios;
+}
+
+/* snapshot the chosen settings into g_gui_settings + persist to ps1emu.cfg */
+static void gui_commit_settings(void)
+{
+	g_gui_settings.valid      = 1;
+	g_gui_settings.cpu_interp = sys_rows[0].val;   /* CPU Core */
+	g_gui_settings.use_hle    = sys_rows[1].val;   /* BIOS */
+	g_gui_settings.region     = sys_rows[2].val;   /* Region */
+	g_gui_settings.fast_boot  = sys_rows[3].val;   /* Fast Boot */
+	g_gui_settings.volume     = aud_rows[0].val;   /* Volume 0..100 */
+	g_gui_settings.reverb     = aud_rows[1].val;   /* Reverb */
+	g_gui_settings.interp     = aud_rows[2].val;   /* Interpolation */
+	g_gui_settings.xa_audio   = aud_rows[3].val;   /* XA Audio */
+	g_gui_settings.cd_audio   = aud_rows[4].val;   /* CD Audio */
+	g_gui_settings.xa_pitch   = aud_rows[5].val;   /* XA Pitch */
+	g_gui_settings.master_clock = xbox_rows[0].val;
+	g_gui_settings.diag_overlay = xbox_rows[1].val;
+	g_gui_settings.chd_live     = xbox_rows[2].val;
+	xbox_config_save();
+}
+
+/* case-insensitive compare (<0,0,>0) for sorting/dedupe */
+static int ci_cmp(const char *a, const char *b)
+{
+	for (; *a && *b; a++, b++) {
+		char x = *a, y = *b;
+		if (x >= 'a' && x <= 'z') x -= 32;
+		if (y >= 'a' && y <= 'z') y -= 32;
+		if (x != y) return (int)(unsigned char)x - (int)(unsigned char)y;
+	}
+	return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void add_game(const char *dir, const char *fname)
+{
+	char base[48]; int i, L, dot = -1;
+	if (g_ngames >= MAX_GAMES) return;
+	for (i = 0; fname[i]; i++) if (fname[i] == '.') dot = i;
+	L = (dot >= 0) ? dot : i;  if (L > 47) L = 47;
+	for (i = 0; i < L; i++) base[i] = fname[i];
+	base[L] = 0;
+	if (!ci_cmp(fname, "SCPH1001.BIN")) return;          /* skip the BIOS */
+	for (i = 0; i < g_ngames; i++)                        /* dedupe .cue/.bin pairs by title */
+		if (!ci_cmp(g_game_name[i], base)) return;
+	strncpy(g_game_name[g_ngames], base, 47); g_game_name[g_ngames][47] = 0;
+	sprintf(g_game_path[g_ngames], "%s\\%s", dir, fname);
+	g_ngames++;
+}
+
+static void scan_ext(const char *dir, const char *ext)
+{
+	char pat[200]; WIN32_FIND_DATA fd; HANDLE h;
+	sprintf(pat, "%s\\%s", dir, ext);
+	h = FindFirstFile(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE) return;
+	do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) add_game(dir, fd.cFileName); }
+	while (FindNextFile(h, &fd));
+	FindClose(h);
+}
+
+/* scan the configured ROM folder into the library (.cue first so .bin dedupes) */
+static void scan_games(void)
+{
+	int i, j;
+	g_ngames = 0;
+	scan_ext(g_path_roms, "*.cue");
+	scan_ext(g_path_roms, "*.bin");
+	scan_ext(g_path_roms, "*.img");
+	scan_ext(g_path_roms, "*.iso");
+	scan_ext(g_path_roms, "*.chd");
+	scan_ext(g_path_roms, "*.pbp");
+	for (i = 0; i < g_ngames - 1; i++)                   /* selection sort by title */
+		for (j = i + 1; j < g_ngames; j++)
+			if (ci_cmp(g_game_name[j], g_game_name[i]) < 0) {
+				char tn[48], tp[160];
+				strcpy(tn, g_game_name[i]); strcpy(g_game_name[i], g_game_name[j]); strcpy(g_game_name[j], tn);
+				strcpy(tp, g_game_path[i]); strcpy(g_game_path[i], g_game_path[j]); strcpy(g_game_path[j], tp);
+			}
+	g_sel = g_top = 0;
+	g_active_filter = 0;
+	rebuild_view();
+}
+
+/* commit settings, then hand the caller the highlighted game's path (NULL when the
+ * library is empty -> caller falls back to scanning D:\ for an ISO-test disc). */
+static const char *launch_sel(void)
+{
+	gui_commit_settings();
+	return g_nview > 0 ? g_game_path[g_view[g_sel]] : 0;
 }
 
 /* list/overlay geometry shared by render + input so scrolling stays in sync */
@@ -271,12 +398,84 @@ static void quad(int x, int y, int w, int h, D3DCOLOR c)
 		{ (float)x,     (float)(y+h), 0.0f, 1.0f, c },
 		{ (float)(x+w), (float)(y+h), 0.0f, 1.0f, c },
 	};
+	/* reset to flat diffuse-color mode: quad_tex() leaves the stage sampling a
+	 * texture, which would otherwise bleed into every solid quad after it. */
+	g_dev->SetTexture(0, NULL);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+	g_dev->SetVertexShader(GUIFVF);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(guivert));
 }
 static void panel(rect_t r, D3DCOLOR fill, D3DCOLOR border, int bw)
 {
 	quad(r.x, r.y, r.w, r.h, border);
 	quad(r.x + bw, r.y + bw, r.w - 2*bw, r.h - 2*bw, fill);
+}
+static void outline(rect_t r, D3DCOLOR c, int t)   /* focus ring on textured elements */
+{
+	quad(r.x, r.y, r.w, t, c);
+	quad(r.x, r.y + r.h - t, r.w, t, c);
+	quad(r.x, r.y, t, r.h, c);
+	quad(r.x + r.w - t, r.y, t, r.h, c);
+}
+
+/* textured quad over a rect. LIN_ textures want pixel-space (un-normalized)
+ * texcoords + the -0.5 texel align, same as the emulator's own vout. */
+struct texvert { float x, y, z, rhw; D3DCOLOR c; float u, v; };
+#define TEXFVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+static void quad_tex(guitex *g, rect_t r)
+{
+	if (!g || !g->t || r.w <= 0 || r.h <= 0) return;
+	float tw = (float)g->w, th = (float)g->h;
+	texvert v[4] = {
+		{ r.x - 0.5f,       r.y - 0.5f,       0.0f, 1.0f, 0xffffffff, 0.0f, 0.0f },
+		{ r.x + r.w - 0.5f, r.y - 0.5f,       0.0f, 1.0f, 0xffffffff, tw,   0.0f },
+		{ r.x - 0.5f,       r.y + r.h - 0.5f, 0.0f, 1.0f, 0xffffffff, 0.0f, th   },
+		{ r.x + r.w - 0.5f, r.y + r.h - 0.5f, 0.0f, 1.0f, 0xffffffff, tw,   th   },
+	};
+	g_dev->SetTexture(0, g->t);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU,  D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV,  D3DTADDRESS_CLAMP);
+	g_dev->SetVertexShader(TEXFVF);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(texvert));
+}
+
+/* load an uncompressed A8R8G8B8 .dds (128-byte header) into a linear texture.
+ * DDS A8R8G8B8 and D3DFMT_A8R8G8B8 share byte order (BGRA), so rows copy direct. */
+static int load_dds(const char *path, guitex *out)
+{
+	out->t = 0; out->w = out->h = 0;
+	HANDLE f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return 0;
+	DWORD sz = GetFileSize(f, NULL), rd = 0;
+	BYTE *buf = (BYTE *)malloc(sz);
+	if (!buf) { CloseHandle(f); return 0; }
+	ReadFile(f, buf, sz, &rd, NULL);
+	CloseHandle(f);
+	if (rd < 128 || buf[0] != 'D' || buf[1] != 'D' || buf[2] != 'S' || buf[3] != ' ') { free(buf); return 0; }
+	DWORD h = *(DWORD *)(buf + 12), w = *(DWORD *)(buf + 16);
+	if (w == 0 || h == 0 || sz < 128 + w * h * 4) { free(buf); return 0; }
+	const BYTE *px = buf + 128;
+	IDirect3DTexture8 *t = 0;
+	if (FAILED(g_dev->CreateTexture(w, h, 1, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_MANAGED, &t)) || !t) { free(buf); return 0; }
+	D3DLOCKED_RECT lr;
+	if (SUCCEEDED(t->LockRect(0, &lr, NULL, 0))) {
+		DWORD y;
+		for (y = 0; y < h; y++)
+			memcpy((BYTE *)lr.pBits + y * lr.Pitch, px + y * w * 4, w * 4);
+		t->UnlockRect(0);
+	}
+	free(buf);
+	out->t = t; out->w = (int)w; out->h = (int)h;
+	return 1;
 }
 static void scrollbar(int x, int y, int w, int h, int total, int vis, int top)
 {
@@ -362,19 +561,26 @@ static void render_main(int focus)
 	g_dev->BeginScene();
 	g_dev->SetVertexShader(GUIFVF);
 
-	/* outer frame */
-	quad(g_frame.x, g_frame.y, g_frame.w, bb, COL_PANEL_BRD);
-	quad(g_frame.x, g_frame.y + g_frame.h - bb, g_frame.w, bb, COL_PANEL_BRD);
-	quad(g_frame.x, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
-	quad(g_frame.x + g_frame.w - bb, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
-
+	/* textured shell (Xbox blade art); flat-panel fallback when art is missing */
+	if (g_tx_outer.t) quad_tex(&g_tx_outer, g_frame);
+	else {
+		quad(g_frame.x, g_frame.y, g_frame.w, bb, COL_PANEL_BRD);
+		quad(g_frame.x, g_frame.y + g_frame.h - bb, g_frame.w, bb, COL_PANEL_BRD);
+		quad(g_frame.x, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
+		quad(g_frame.x + g_frame.w - bb, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
+	}
 	for (int i = 0; i < N_BTN; i++) {
 		int f = (focus == i);
-		panel(g_btn[i], f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb);
+		if (g_tx_btn[0].t) quad_tex(f ? &g_tx_btn[1] : &g_tx_btn[0], g_btn[i]);
+		else panel(g_btn[i], f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb);
 	}
-	panel(g_filter, COL_PANEL, focus == F_FILT ? COL_FOCUS : COL_PANEL_BRD, bb);
-	panel(g_list,   COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb);
-	panel(g_cover,  COL_PANEL, COL_PANEL_BRD, bb);
+	if (g_tx_filter.t) { quad_tex(&g_tx_filter, g_filter); if (focus == F_FILT) outline(g_filter, COL_FOCUS, bb); }
+	else panel(g_filter, COL_PANEL, focus == F_FILT ? COL_FOCUS : COL_PANEL_BRD, bb);
+	if (g_tx_dir.t) { quad_tex(&g_tx_dir, g_list); if (focus == F_LIST) outline(g_list, COL_FOCUS, bb); }
+	else panel(g_list, COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb);
+	if (g_tx_cover.t) quad_tex(&g_tx_cover, g_cover);
+	else panel(g_cover, COL_PANEL, COL_PANEL_BRD, bb);
+	if (g_tx_title.t) quad_tex(&g_tx_title, g_title);   /* backing plate behind the title text */
 
 	/* list selection highlight + scrollbar */
 	{
@@ -419,7 +625,7 @@ static void render_main(int focus)
 		for (int r = 0; r < vis; r++) {
 			int vi = g_top + r; if (vi >= g_nview) break;
 			D3DCOLOR c = (vi == g_sel && focus == F_LIST) ? COL_TEXT : COL_TEXT_DIM;
-			label_clip(lx, ly + r * rowh + (rowh - (int)flist)/2, g_games[g_view[vi]], flist, c, maxw);
+			label_clip(lx, ly + r * rowh + (rowh - (int)flist)/2, g_game_name[g_view[vi]], flist, c, maxw);
 		}
 		if (g_nview == 0)
 			label(lx, ly + (rowh - (int)flist)/2, "(no games)", flist, COL_TEXT_DIM, 0);
@@ -427,7 +633,7 @@ static void render_main(int focus)
 
 	/* full highlighted game name above the cover (so list truncation hides nothing) */
 	if (g_nview > 0) {
-		const char *gn = g_games[g_view[g_sel]];
+		const char *gn = g_game_name[g_view[g_sel]];
 		int tfh = g_h / 24, cw = tfh * 3 / 4;
 		int n = 0; while (gn[n]) n++;
 		int est = n * cw;
@@ -538,7 +744,7 @@ static void render_overlay(void)
 			line[j++] = ' '; line[j++] = '>'; line[j] = 0;
 			label(vx, yy, line, fhr, COL_TEXT, vw);
 		} else if (row->type == ROW_ACTION) {
-			label(vx, yy, row->disp ? row->disp : "Press A", fhr, COL_TEXT, vw);
+			label_clip(vx, yy, row->disp ? row->disp : "Press A", fhr, COL_TEXT, vw);
 		} else { /* slider value number, to the right of the bar */
 			char num[8]; uitoa(row->val, num);
 			label(vx + vw - g_w/20, yy, num, fhr, COL_TEXT, 0);
@@ -557,6 +763,188 @@ static void render_overlay(void)
 	}
 }
 
+/* ---- folder / file picker (opened from Directory Setup) ---- */
+static int dir_ok(const char *d)
+{
+	char b[160];
+	if (d[0] && d[1] == ':' && d[2] == 0) sprintf(b, "%s\\", d);   /* "F:" -> "F:\\" */
+	else { strncpy(b, d, sizeof(b) - 1); b[sizeof(b) - 1] = 0; }
+	return GetFileAttributes(b) != 0xFFFFFFFF;
+}
+
+static void pick_populate(void)
+{
+	g_pick_n = 0; g_pick_sel = 0; g_pick_top = 0;
+	if (g_pick_dir[0] == 0) {                        /* drive-root list */
+		static const char *drv[] = { "C:", "D:", "E:", "F:", "G:", "T:", "Z:" };
+		int i;
+		for (i = 0; i < 7 && g_pick_n < PICK_MAX; i++) {
+			char r[8]; sprintf(r, "%s\\", drv[i]);
+			if (GetFileAttributes(r) != 0xFFFFFFFF) {
+				strcpy(g_pick_names[g_pick_n], drv[i]);
+				g_pick_isdir[g_pick_n] = 1; g_pick_n++;
+			}
+		}
+		return;
+	}
+	if (!g_pick_file) {                              /* folder mode: offer "use this" */
+		strcpy(g_pick_names[g_pick_n], "[Use this folder]");
+		g_pick_isdir[g_pick_n] = 0; g_pick_n++;
+	}
+	strcpy(g_pick_names[g_pick_n], ".."); g_pick_isdir[g_pick_n] = 1; g_pick_n++;
+	{
+		char pat[160]; WIN32_FIND_DATA fd; HANDLE h;
+		sprintf(pat, "%s\\*", g_pick_dir);
+		h = FindFirstFile(pat, &fd);
+		if (h != INVALID_HANDLE_VALUE) {
+			do {
+				int isdir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+				if (fd.cFileName[0] == '.') continue;
+				if (!isdir && !g_pick_file) continue;            /* folder mode: dirs only */
+				if (!isdir && g_pick_file) {                     /* file mode: .bin only */
+					int L = 0; while (fd.cFileName[L]) L++;
+					if (L < 4 || (fd.cFileName[L-3]|32) != 'b' ||
+					    (fd.cFileName[L-2]|32) != 'i' || (fd.cFileName[L-1]|32) != 'n') continue;
+				}
+				if (g_pick_n >= PICK_MAX) break;
+				strncpy(g_pick_names[g_pick_n], fd.cFileName, 39);
+				g_pick_names[g_pick_n][39] = 0;
+				g_pick_isdir[g_pick_n] = isdir; g_pick_n++;
+			} while (FindNextFile(h, &fd));
+			FindClose(h);
+		}
+	}
+}
+
+static void pick_commit(const char *path)
+{
+	char *dst = g_pick_target == 0 ? g_path_roms : g_pick_target == 1 ? g_path_covers : g_path_bios;
+	strncpy(dst, path, 127); dst[127] = 0;
+	xbox_config_save();                              /* dir_rows[].disp points at these globals */
+	if (g_pick_target == 0) scan_games();            /* new ROM folder -> re-scan the library */
+}
+
+static void pick_enter(void)
+{
+	const char *name = g_pick_names[g_pick_sel];
+	if (g_pick_dir[0] == 0) { strcpy(g_pick_dir, name); pick_populate(); return; }  /* descend drive */
+	if (!g_pick_file && !strcmp(name, "[Use this folder]")) { pick_commit(g_pick_dir); g_pick = 0; return; }
+	if (!strcmp(name, "..")) {
+		char *s = strrchr(g_pick_dir, '\\');
+		if (s) *s = 0; else g_pick_dir[0] = 0;
+		pick_populate(); return;
+	}
+	if (g_pick_isdir[g_pick_sel]) {
+		char nd[160]; sprintf(nd, "%s\\%s", g_pick_dir, name);
+		strncpy(g_pick_dir, nd, 127); g_pick_dir[127] = 0;
+		pick_populate(); return;
+	}
+	if (g_pick_file) {                               /* file chosen */
+		char f[160]; sprintf(f, "%s\\%s", g_pick_dir, name);
+		pick_commit(f); g_pick = 0;
+	}
+}
+
+static void pick_open(int target)
+{
+	const char *cur = target == 0 ? g_path_roms : target == 1 ? g_path_covers : g_path_bios;
+	g_pick = 1; g_pick_target = target; g_pick_file = (target == 2);
+	strncpy(g_pick_dir, cur, 127); g_pick_dir[127] = 0;
+	if (g_pick_file) { char *s = strrchr(g_pick_dir, '\\'); if (s) *s = 0; }
+	if (!g_pick_dir[0] || !dir_ok(g_pick_dir)) g_pick_dir[0] = 0;
+	pick_populate();
+}
+
+static void render_picker(void)
+{
+	unsigned fhr = (unsigned)(g_h / 26), fsm = (unsigned)(g_h / 32);
+	int bb = g_w/200; if (bb < 2) bb = 2;
+	int ox, oy, ow, oh, hh, rowh, vis, r;
+	ov_metrics(&ox, &oy, &ow, &oh, &hh, &rowh, &vis);
+	int sbw = g_w/110; if (sbw < 6) sbw = 6;
+	int rx = ox + ow/14, rw = ow - ow/7 - sbw - bb*2;
+	int ry = oy + hh;
+
+	g_dev->BeginScene();
+	g_dev->SetVertexShader(GUIFVF);
+	quad(0, 0, g_w, g_h, COL_DIM);
+	panel(R(ox, oy, ow, oh), COL_PANEL, COL_FOCUS, bb);
+	quad(ox + bb, oy + hh - bb, ow - bb*2, bb, COL_PANEL_BRD);
+	for (r = 0; r < vis; r++) {
+		int idx = g_pick_top + r; if (idx >= g_pick_n) break;
+		if (idx == g_pick_sel) quad(ox + bb, ry + r*rowh, ow - bb*2, rowh, COL_FOCUS_FILL);
+	}
+	scrollbar(ox + ow - bb - sbw - bb, ry, sbw, vis*rowh, g_pick_n, vis, g_pick_top);
+	g_dev->EndScene();
+
+	label(rx, oy + 4, g_pick_file ? "Select BIOS File" : "Select Folder", fhr, COL_TEXT, 0);
+	label_clip(rx, oy + 4 + (int)fhr + 2, g_pick_dir[0] ? g_pick_dir : "(drives)", fsm, COL_TEXT_DIM, ow - ow/7);
+	for (r = 0; r < vis; r++) {
+		int idx = g_pick_top + r; if (idx >= g_pick_n) break;
+		int yy = ry + r*rowh + (rowh - (int)fhr)/2;
+		D3DCOLOR c = (idx == g_pick_sel) ? COL_TEXT : COL_TEXT_DIM;
+		if (g_pick_isdir[idx] && strcmp(g_pick_names[idx], "..")) {   /* folders get a trailing slash */
+			char nm[48]; int L = 0; const char *s = g_pick_names[idx];
+			while (s[L] && L < 44) { nm[L] = s[L]; L++; }
+			nm[L++] = '\\'; nm[L] = 0;
+			label_clip(rx, yy, nm, fhr, c, rw);
+		} else label_clip(rx, yy, g_pick_names[idx], fhr, c, rw);
+	}
+	{
+		int ffh = g_h/32, cw = ffh*3/4;
+		const char *f = g_pick_file ? "A: Open / Select     B: Cancel"
+		                            : "A: Open / Use Folder     B: Cancel";
+		int n = 0; while (f[n]) n++;
+		int est = n * cw;
+		int fx = ox + (ow - est)/2; if (fx < ox + ow/20) fx = ox + ow/20;
+		label(fx, oy + oh - g_h/15, f, (unsigned)ffh, COL_TEXT_DIM, 0);
+	}
+}
+
+/* Preload progress popup: a small box near the top with the game name + percent.
+ * Driven by the CHD extractor, which runs after the GUI loop exits -- g_dev/g_font
+ * are still valid, so we reuse them. Throttled by the caller (once per percent). */
+extern "C" void xbox_gui_preload_progress(const char *game, int pct)
+{
+	int bb, pad, barx, barw, barh, bary, n = 0;
+	rect_t box;
+	char hdr[128]; const char *pre = "Preloading: ";
+	char pc[8];
+
+	if (!g_dev) return;
+	if (!g_font) XFONT_OpenDefaultFont(&g_font);
+	if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+
+	bb  = g_w / 200; if (bb < 2) bb = 2;
+	box = R((g_w - g_w*3/5) / 2, g_h/12, g_w*3/5, g_h/6);
+	pad = g_w / 40;
+	barh = g_h / 36;
+	barx = box.x + pad; barw = box.w - pad*2;
+	bary = box.y + box.h / 2;          /* bar mid-box: header above, percent below */
+
+	g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+	g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+
+	g_dev->Clear(0, NULL, D3DCLEAR_TARGET, COL_BG, 1.0f, 0);
+	g_dev->BeginScene();
+	g_dev->SetVertexShader(GUIFVF);
+	panel(box, COL_PANEL, COL_FOCUS, bb);
+	quad(barx, bary, barw, barh, COL_BTN);
+	quad(barx, bary, barw * pct / 100, barh, COL_FOCUS);
+	g_dev->EndScene();
+
+	while (*pre && n < 127) hdr[n++] = *pre++;
+	while (*game && n < 127) hdr[n++] = *game++;
+	hdr[n] = 0;
+	label_clip(box.x + pad, box.y + g_h/50, hdr, (unsigned)(g_h/26), COL_TEXT, box.w - pad*2);
+	sprintf(pc, "%d%%", pct);
+	label(box.x, bary + barh + g_h/120, pc, (unsigned)(g_h/28), COL_TEXT_DIM, box.w);
+
+	g_dev->Present(NULL, NULL, NULL, NULL);
+}
+
 /* ===================== run loop ===================== */
 extern "C" const char *xbox_gui_run(void *device)
 {
@@ -570,9 +958,22 @@ extern "C" const char *xbox_gui_run(void *device)
 		}
 	}
 	gui_layout(g_w, g_h);
-	rebuild_view();
+	gui_load_settings();   /* reflect persisted config (ps1emu.cfg) in the rows */
+	scan_games();          /* scan the configured ROM folder -> library + view */
 
 	if (!g_font) XFONT_OpenDefaultFont(&g_font);
+
+	if (!g_tex_loaded) {
+		g_tex_loaded = 1;
+		load_dds("D:\\gui\\main_outer_frame.dds", &g_tx_outer);
+		load_dds("D:\\gui\\button_default.dds",   &g_tx_btn[0]);
+		load_dds("D:\\gui\\button_hover.dds",     &g_tx_btn[1]);
+		load_dds("D:\\gui\\button_pressed.dds",   &g_tx_btn[2]);
+		load_dds("D:\\gui\\filter_input.dds",     &g_tx_filter);
+		load_dds("D:\\gui\\cover_frame.dds",      &g_tx_cover);
+		load_dds("D:\\gui\\directory_frame.dds",  &g_tx_dir);
+		load_dds("D:\\gui\\title_strip.dds",      &g_tx_title);
+	}
 
 	g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
 	g_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -599,7 +1000,14 @@ extern "C" const char *xbox_gui_run(void *device)
 		int  a_press = (a[0] > 30 && prev_a <= 30);
 		int  b_press = (a[1] > 30 && prev_b <= 30) || (pressed & XINPUT_GAMEPAD_BACK);
 
-		if (g_overlay) {
+		if (g_pick) {
+			int po, py, pw, ph, phh, prh, vis;
+			ov_metrics(&po, &py, &pw, &ph, &phh, &prh, &vis);
+			if (up   && g_pick_sel > 0)            { g_pick_sel--; if (g_pick_sel < g_pick_top) g_pick_top = g_pick_sel; }
+			if (down && g_pick_sel < g_pick_n - 1) { g_pick_sel++; if (g_pick_sel >= g_pick_top + vis) g_pick_top = g_pick_sel - vis + 1; }
+			if (a_press) pick_enter();
+			if (b_press) g_pick = 0;
+		} else if (g_overlay) {
 			setcat *cat = &g_cats[g_ov_cat];
 			int dummy_o, dummy_y, dummy_w, dummy_h, dummy_hh, dummy_rh, vis;
 			ov_metrics(&dummy_o, &dummy_y, &dummy_w, &dummy_h, &dummy_hh, &dummy_rh, &vis);
@@ -614,6 +1022,10 @@ extern "C" const char *xbox_gui_run(void *device)
 				if (row->type == ROW_CHOICE) row->val = (row->val + 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val += 5; if (row->val > 100) row->val = 100; }
 			}
+			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan */
+				if (g_ov_sel <= 2) pick_open(g_ov_sel);
+				else scan_games();                    /* Rescan Library */
+			}
 			if (b_press) g_overlay = 0;
 		} else if (g_gutter) {
 			if (up   && g_gut_sel > 0)         { g_gut_sel--; if (g_gut_sel < g_gut_top) g_gut_top = g_gut_sel; }
@@ -625,27 +1037,28 @@ extern "C" const char *xbox_gui_run(void *device)
 				int pad, rowh, vis, sbw; list_metrics(&pad, &rowh, &vis, &sbw);
 				if (up)   { if (g_sel > 0) { g_sel--; if (g_sel < g_top) g_top = g_sel; } else focus = F_FILT; }
 				if (down) { if (g_sel < g_nview-1) { g_sel++; if (g_sel >= g_top + vis) g_top = g_sel - vis + 1; } }
-				if (a_press || (pressed & XINPUT_GAMEPAD_START)) return 0;  /* launch */
+				if (a_press || (pressed & XINPUT_GAMEPAD_START)) return launch_sel();  /* launch */
 			} else if (focus == F_FILT) {
 				if (a_press) { g_gutter = 1; g_gut_sel = g_active_filter; g_gut_top = g_gut_sel > GUT_VIS-1 ? g_gut_sel - GUT_VIS + 1 : 0; }
 				else {
 					int dir = up ? 0 : down ? 1 : left ? 2 : right ? 3 : -1;
 					if (dir >= 0 && g_nbr[F_FILT][dir] >= 0) focus = g_nbr[F_FILT][dir];
 				}
-				if (pressed & XINPUT_GAMEPAD_START) return 0;
+				if (pressed & XINPUT_GAMEPAD_START) return launch_sel();
 			} else { /* settings buttons */
 				if (a_press) { g_overlay = 1; g_ov_cat = focus; g_ov_sel = 0; g_ov_top = 0; }
 				else {
 					int dir = up ? 0 : down ? 1 : left ? 2 : right ? 3 : -1;
 					if (dir >= 0 && g_nbr[focus][dir] >= 0) focus = g_nbr[focus][dir];
 				}
-				if (pressed & XINPUT_GAMEPAD_START) return 0;
+				if (pressed & XINPUT_GAMEPAD_START) return launch_sel();
 			}
 		}
 
 		render_main(focus);
 		if (g_gutter)  render_gutter();
 		if (g_overlay) render_overlay();
+		if (g_pick)    render_picker();
 		g_dev->Present(NULL, NULL, NULL, NULL);
 
 		prev = btn; prev_a = a[0]; prev_b = a[1];

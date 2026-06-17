@@ -1,0 +1,170 @@
+/*
+ * xbox_paths.c - partition auto-detect + persistent config (see xbox_paths.h).
+ */
+#include <xtl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xbox_paths.h"
+#include "xbox_gui_settings.h"
+
+char g_path_root[128]   = "D:";
+char g_path_roms[128]   = "D:";
+char g_path_covers[128] = "D:\\covers";
+char g_path_bios[128]   = "D:\\SCPH1001.BIN";
+
+static int dir_exists(const char *p)
+{
+	DWORD a = GetFileAttributes(p);
+	return a != 0xFFFFFFFF;
+}
+
+/* Kernel symbolic-link mount: when the XBE boots from DVD the large HDD data
+ * partitions (F: = Partition6, G: = Partition7) aren't auto-mounted, so map them
+ * ourselves. No-op if already mounted; a dangling link on a drive that lacks the
+ * partition just reads back as "not present" and we fall through. */
+typedef struct _ANSI_STR { unsigned short Length, MaximumLength; char *Buffer; } ANSI_STR;
+extern long __stdcall IoCreateSymbolicLink(ANSI_STR *link, ANSI_STR *dev);
+extern long __stdcall IoDeleteSymbolicLink(ANSI_STR *link);
+
+static void astr(ANSI_STR *s, char *b) { unsigned short L = 0; while (b[L]) L++; s->Length = L; s->MaximumLength = (unsigned short)(L + 1); s->Buffer = b; }
+static void mount_part(char *drive, char *device)
+{
+	ANSI_STR d, t; astr(&d, drive); astr(&t, device);
+	IoDeleteSymbolicLink(&d);          /* clear a stale link first */
+	IoCreateSymbolicLink(&d, &t);
+}
+static void mount_partitions(void)
+{
+	char fl[] = "\\??\\F:", fd[] = "\\Device\\Harddisk0\\Partition6";
+	char gl[] = "\\??\\G:", gd[] = "\\Device\\Harddisk0\\Partition7";
+	if (!dir_exists("F:\\")) mount_part(fl, fd);
+	if (!dir_exists("G:\\")) mount_part(gl, gd);
+}
+static void ensure_dir(const char *p)
+{
+	if (!dir_exists(p)) CreateDirectory(p, NULL);
+}
+static void ensure_parent(const char *file)   /* mkdir the directory holding 'file' */
+{
+	char d[128]; char *s;
+	strncpy(d, file, sizeof(d) - 1); d[sizeof(d) - 1] = 0;
+	s = strrchr(d, '\\');
+	if (s) { *s = 0; ensure_dir(d); }
+}
+
+/* part is a drive base like "F:" (large HDD partition) or "D:" (XBE-dir fallback) */
+static void set_defaults_for_part(const char *part)
+{
+	if (part[0] == 'D') {                  /* fallback: flat layout in the XBE dir */
+		strcpy(g_path_root,   "D:");
+		strcpy(g_path_roms,   "D:");
+		strcpy(g_path_covers, "D:\\covers");
+		strcpy(g_path_bios,   "D:\\SCPH1001.BIN");
+		return;
+	}
+	sprintf(g_path_root,   "%s\\PS1Emu", part);
+	sprintf(g_path_roms,   "%s\\PS1Emu\\roms", part);
+	sprintf(g_path_covers, "%s\\PS1Emu\\covers", part);
+	sprintf(g_path_bios,   "%s\\PS1Emu\\bios\\SCPH1001.BIN", part);
+}
+
+static void cfg_path(char *out) { sprintf(out, "%s\\ps1emu.cfg", g_path_root); }
+
+static void load_config(void)
+{
+	char path[160];
+	HANDLE f;
+	DWORD sz, rd = 0;
+	char *buf, *line;
+
+	cfg_path(path);
+	f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	sz = GetFileSize(f, NULL);
+	if (sz == 0 || sz > 8192) { CloseHandle(f); return; }
+	buf = (char *)malloc(sz + 1);
+	if (!buf) { CloseHandle(f); return; }
+	ReadFile(f, buf, sz, &rd, NULL); CloseHandle(f); buf[rd] = 0;
+
+	line = buf;
+	while (line && *line) {
+		char *nl = strchr(line, '\n');
+		char *eq;
+		if (nl) *nl = 0;
+		eq = strchr(line, '=');
+		if (eq) {
+			char *k = line, *v = eq + 1;
+			size_t vl;
+			*eq = 0;
+			vl = strlen(v);
+			if (vl && v[vl - 1] == '\r') v[--vl] = 0;
+			if      (!strcmp(k, "roms"))     { strncpy(g_path_roms, v, 127);   g_path_roms[127] = 0; }
+			else if (!strcmp(k, "covers"))   { strncpy(g_path_covers, v, 127); g_path_covers[127] = 0; }
+			else if (!strcmp(k, "bios"))     { strncpy(g_path_bios, v, 127);   g_path_bios[127] = 0; }
+			else if (!strcmp(k, "cpu"))      g_gui_settings.cpu_interp = atoi(v);
+			else if (!strcmp(k, "hle"))      g_gui_settings.use_hle    = atoi(v);
+			else if (!strcmp(k, "region"))   g_gui_settings.region     = atoi(v);
+			else if (!strcmp(k, "fastboot")) g_gui_settings.fast_boot  = atoi(v);
+			else if (!strcmp(k, "volume"))   g_gui_settings.volume     = atoi(v);
+			else if (!strcmp(k, "reverb"))   g_gui_settings.reverb     = atoi(v);
+			else if (!strcmp(k, "interp"))   g_gui_settings.interp     = atoi(v);
+			else if (!strcmp(k, "xapitch"))  g_gui_settings.xa_pitch   = atoi(v);
+			else if (!strcmp(k, "xa"))       g_gui_settings.xa_audio     = atoi(v);
+			else if (!strcmp(k, "cdda"))     g_gui_settings.cd_audio     = atoi(v);
+			else if (!strcmp(k, "clock"))    g_gui_settings.master_clock = atoi(v);
+			else if (!strcmp(k, "diag"))     g_gui_settings.diag_overlay = atoi(v);
+			else if (!strcmp(k, "chdlive"))  g_gui_settings.chd_live     = atoi(v);
+		}
+		line = nl ? nl + 1 : 0;
+	}
+	g_gui_settings.valid = 1;
+	free(buf);
+}
+
+void xbox_paths_init(void)
+{
+	mount_partitions();                    /* make F:/G: reachable even from a DVD boot */
+
+	if      (dir_exists("F:\\")) set_defaults_for_part("F:");
+	else if (dir_exists("G:\\")) set_defaults_for_part("G:");
+	else                         set_defaults_for_part("D:");
+
+	if (g_path_root[0] != 'D') {            /* build the tree on the writable partition */
+		ensure_dir(g_path_root);
+		ensure_dir(g_path_roms);
+		ensure_dir(g_path_covers);
+		ensure_parent(g_path_bios);
+	}
+	load_config();                         /* user overrides (paths + settings) */
+}
+
+void xbox_config_save(void)
+{
+	char path[160];
+	char out[1024];
+	HANDLE f;
+	DWORD wr = 0;
+	int n;
+
+	cfg_path(path);
+	n = sprintf(out,
+		"roms=%s\ncovers=%s\nbios=%s\n"
+		"cpu=%d\nhle=%d\nregion=%d\nfastboot=%d\n"
+		"volume=%d\nreverb=%d\ninterp=%d\nxapitch=%d\n"
+		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\n",
+		g_path_roms, g_path_covers, g_path_bios,
+		g_gui_settings.cpu_interp, g_gui_settings.use_hle,
+		g_gui_settings.region, g_gui_settings.fast_boot,
+		g_gui_settings.volume, g_gui_settings.reverb,
+		g_gui_settings.interp, g_gui_settings.xa_pitch,
+		g_gui_settings.xa_audio, g_gui_settings.cd_audio,
+		g_gui_settings.master_clock, g_gui_settings.diag_overlay,
+		g_gui_settings.chd_live);
+
+	f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;   /* read-only partition (e.g. DVD test) -> skip */
+	WriteFile(f, out, (DWORD)n, &wr, NULL);
+	CloseHandle(f);
+}

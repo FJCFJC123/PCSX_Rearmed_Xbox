@@ -1028,11 +1028,11 @@ fail_io:
 }
 
 #ifdef HAVE_CHD
+extern chd_file *xbox_chd_open_win32(const char *path);  /* Win32 core_file open (xbox_chd.c) */
 static int handlechd(const char *isofile) {
 	int frame_offset = 150;
 	int file_offset = 0;
 	int is_chd_ext = 0;
-	chd_error err;
 
 	if (strlen(isofile) >= 3) {
 		const char *ext = isofile + strlen(isofile) - 3;
@@ -1042,10 +1042,11 @@ static int handlechd(const char *isofile) {
 	if (chd_img == NULL)
 		goto fail_io;
 
-	err = chd_open_file(cdHandle, CHD_OPEN_READ, NULL, &chd_img->chd);
-	if (err != CHDERR_NONE) {
+	/* RXDK CRT can't feed a shimmed FILE* to libchdr -> open via Win32 core_file. */
+	chd_img->chd = xbox_chd_open_win32(isofile);
+	if (chd_img->chd == NULL) {
 		if (is_chd_ext)
-			SysPrintf("chd_open: %d\n", err);
+			SysPrintf("chd_open: failed\n");
 		goto fail_io;
 	}
 

@@ -6,6 +6,12 @@
 //-----------------------------------------------------------------------------
 
 #include <xtl.h>
+#include <stdio.h>
+#include "xbox_paths.h"
+#include "xbox_gui_settings.h"
+
+extern "C" int xbox_chd_extract(const char *chd_path, const char *out_bin, const char *out_cue);
+extern "C" const char *xbox_chd_resolve_slot(const char *chd_path);
 
 extern "C" void xbox_dx8_set_device(void *dev);
 extern "C" void xbox_dx8_prealloc(void);
@@ -27,46 +33,64 @@ static int ci_eq(const char *a, const char *b)
     return *a == 0 && *b == 0;
 }
 
-/* Find the first disc image next to the XBE: scan D:\ (which aliases the XBE's
- * own directory on the Xbox) for *.bin, skipping the BIOS (SCPH1001.BIN). Lets
- * you just drop any game .bin in beside default.xbe + SCPH1001.BIN. */
-static const char *build_dpath(char *path, const char *fname)
+/* Scan a directory for the first disc image: prefer a .cue (multi-track discs
+ * ship one .bin per track; a raw .bin in XISO tree order can be an audio track,
+ * while cdriso parses the .cue and binds the data track), else the first .bin
+ * (excluding the BIOS). */
+static const char *scan_dir_for_rom(const char *dir)
 {
-    char *d = path; const char *s;
-    for (s = "D:\\";  *s; ) *d++ = *s++;
-    for (s = fname;   *s; ) *d++ = *s++;
-    *d = 0;
-    return path;
-}
-
-static const char *find_rom(void)
-{
-    static char path[96];
+    static char path[160];
+    char pat[160];
     WIN32_FIND_DATA fd;
     HANDLE h;
 
-    /* Prefer a .cue: multi-track discs ship one .bin per track, and picking a
-     * raw .bin off the XISO (FindFirstFile returns tree order, not sorted) can
-     * grab an audio track. cdriso parses the .cue and binds the data track. */
-    h = FindFirstFile("D:\\*.cue", &fd);
+    sprintf(pat, "%s\\*.cue", dir);
+    h = FindFirstFile(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
-        build_dpath(path, fd.cFileName);
+        sprintf(path, "%s\\%s", dir, fd.cFileName);
         FindClose(h);
         return path;
     }
 
-    /* No cue -> first .bin next to the XBE (excluding the BIOS). */
-    h = FindFirstFile("D:\\*.bin", &fd);
+    sprintf(pat, "%s\\*.bin", dir);
+    h = FindFirstFile(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return NULL;
     do {
         if (!ci_eq(fd.cFileName, "SCPH1001.BIN")) {
-            build_dpath(path, fd.cFileName);
+            sprintf(path, "%s\\%s", dir, fd.cFileName);
             FindClose(h);
             return path;
         }
     } while (FindNextFile(h, &fd));
     FindClose(h);
     return NULL;
+}
+
+/* configured ROM folder first, then D:\ (the XBE dir) so ISO-on-DVD testing
+ * still finds the disc packed beside default.xbe. */
+static const char *find_rom(void)
+{
+    const char *r = scan_dir_for_rom(g_path_roms);
+    if (r) return r;
+    return scan_dir_for_rom("D:");
+}
+
+/* If rom is a .chd, extract it to a utility partition (X/Y/Z) and return the
+ * generated .cue to boot. Non-.chd paths pass straight through. Short-term: a
+ * single fixed temp slot; the LRU "3 cartridge" slot manager comes later. */
+static const char *resolve_chd(const char *rom)
+{
+    int L = rom ? (int)lstrlen(rom) : 0;
+    if (L < 4) return rom;
+    if (!ci_eq(rom + L - 4, ".chd")) return rom;   /* not a CHD */
+    if (g_gui_settings.chd_live) return rom;       /* Live: cdriso decodes the .chd on the fly */
+
+    /* Preload: extract into a serial-keyed X/Y/Z slot (quick-boot if already there);
+     * if no utility partition is usable, fall back to live decode so it still boots. */
+    {
+        const char *cue = xbox_chd_resolve_slot(rom);
+        return cue ? cue : rom;
+    }
 }
 
 void __cdecl main()
@@ -108,13 +132,18 @@ void __cdecl main()
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
 
-    /* front-end GUI: returns when the user launches (v1: START -> boot the disc). */
-    xbox_gui_run(dev);
+    xbox_paths_init();     /* detect F:/G: data root, load ps1emu.cfg (paths+settings) */
 
+    /* front-end GUI: returns the selected game's path (or NULL -> fall back to
+     * scanning D:\ for a disc packed beside the XBE, i.e. ISO-on-DVD testing). */
     {
-        const char *rom = find_rom();   /* first .bin next to the XBE (excluding the BIOS) */
-        if (rom)
-            run_pcsx_cd_boot(rom);
+        const char *sel = xbox_gui_run(dev);
+        const char *rom = sel ? sel : find_rom();
+        if (rom) {
+            rom = resolve_chd(rom);          /* .chd -> extract to X/Y/Z, boot the .cue */
+            if (rom)
+                run_pcsx_cd_boot(rom);
+        }
     }
 
     // no .bin found / boot failed: solid red so it's obvious something's wrong

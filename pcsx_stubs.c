@@ -138,13 +138,9 @@ void  Apply_Hacks_Cdrom(void)
 }
 
 /* ---- gz, misc (PPF/SBI now provided by ppf.c) -------------------------- */
-/* zlib inflate: stubbed (compressed .Z disc images unsupported; never called
- * for plain .bin/.cue). cdriso.c links against these. */
-int inflateInit2(z_stream *s, int w) { (void)s; (void)w; return 0; }
-int inflateReset(z_stream *s)        { (void)s; return 0; }
-int inflate(z_stream *s, int f)      { (void)s; (void)f; return -1; }
-int inflateEnd(z_stream *s)          { (void)s; return 0; }
-
+/* zlib inflate is now provided by the real zlib (third_party\zlib) for CHD +
+ * compressed-disc support, so the old stubs are gone. gz* stays stubbed (the
+ * inflate-only zlib subset has no gz layer; save-states aren't used at boot). */
 gzFile gzopen(const char *path, const char *mode) { (void)path; (void)mode; return 0; }
 int    gzread(gzFile f, void *buf, unsigned len)  { (void)f; (void)buf; (void)len; return -1; }
 int    gzwrite(gzFile f, const void *buf, unsigned len) { (void)f; (void)buf; (void)len; return 0; }
