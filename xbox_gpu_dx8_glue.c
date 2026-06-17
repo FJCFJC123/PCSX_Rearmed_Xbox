@@ -186,13 +186,17 @@ static unsigned short conv15(unsigned short t)
  * 16bpp results are just the slot. -1 = no texture. */
 #define TCACHE_MAX   512
 #define ICACHE_MAX   384
-#define PCACHE_MAX   192
+#define PCACHE_MAX   320   /* palette CACHE size (cross-frame, for camera-revisit hits) */
+#define PAL_MAX_BINDS 192  /* per-frame distinct-palette BIND ceiling (under the ~256 NV2A
+                            * freeze) -- independent of the cache so a big cache can't bind
+                            * >192/frame; the 193rd distinct palette this frame -> 16bpp */
 #define TEX_PALETTED 0x40000000
 static struct { uint32_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
 static unsigned g_lru_clock;
 static unsigned g_frame_lru0;   /* g_lru_clock at the start of the current frame */
+static int g_pal_binds;         /* distinct palettes bound THIS frame (reset per frame) */
 
 /* 16bpp expansion: decode the 256x256 texpage (4/8/15-bit + CLUT) into a pool slot. */
 static int get_texture_16(uint32_t tpage, uint32_t clut, uint32_t key, int mode)
@@ -289,6 +293,13 @@ static int get_pal_slot(uint32_t clut, int mode)
 	if (n <= 0) return -1;
 	for (i = 0; i < n; i++) {
 		if (g_palc[i].valid && g_palc[i].key == key) {            /* hit */
+			/* first use of this cached palette this frame = a new BIND. Cap binds at
+			 * PAL_MAX_BINDS so we never SetPalette >192 distinct palettes/frame (the
+			 * NV2A freeze) even though the cache holds more. */
+			if (g_palc[i].lru <= g_frame_lru0) {
+				if (g_pal_binds >= PAL_MAX_BINDS) return -1;      /* -> 16bpp this frame */
+				g_pal_binds++;
+			}
 			g_palc[i].lru = ++g_lru_clock;
 			if (ncol > g_palc[i].fill) {                          /* cached as 16 but an 8-bit tex needs 256 -> upgrade */
 				fill_pal(palargb, clut, ncol);
@@ -300,12 +311,15 @@ static int get_pal_slot(uint32_t clut, int mode)
 		if (!g_palc[i].valid) { if (freeslot < 0) freeslot = i; }
 		else if (g_palc[i].lru < best) { best = g_palc[i].lru; slot = i; }   /* LRU victim */
 	}
-	/* miss. Prefer a free slot; else evict the LRU victim -- but ONLY if it wasn't used
-	 * THIS frame. If every palette is already bound this frame, evicting one would
-	 * corrupt an in-flight draw (and binding a 193rd distinct palette is what froze the
-	 * NV2A), so bail to -1 -> the caller falls back to a 16bpp (CLUT-baked) texture. */
+	/* miss = a new distinct palette this frame -> a new BIND. Enforce the per-frame
+	 * bind ceiling FIRST (independent of cache size: 193rd distinct/frame -> 16bpp). */
+	if (g_pal_binds >= PAL_MAX_BINDS) return -1;
+	/* prefer a free slot; else evict the LRU victim -- but never one used this frame
+	 * (would corrupt an in-flight draw). With cache(320) >> binds(192) there's always
+	 * a not-this-frame victim, so this -1 should not trigger in practice. */
 	if (freeslot >= 0) slot = freeslot;
 	else if (slot < 0 || g_palc[slot].lru > g_frame_lru0) return -1;
+	g_pal_binds++;
 	g_pal_miss++;   /* separate from index misses so the overlay distinguishes them */
 	g_palc[slot].key = key; g_palc[slot].valid = 1; g_palc[slot].lru = ++g_lru_clock; g_palc[slot].fill = ncol;
 	fill_pal(palargb, clut, ncol);
@@ -326,7 +340,7 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 		if (ps >= 0) {
 			int is = get_idx_slot(tpage, mode);
 			if (is >= 0)
-				return TEX_PALETTED | (is & 0x3ff) | ((ps & 0xff) << 10);   /* idx:10 bits, pal:8 bits */
+				return TEX_PALETTED | (is & 0x3ff) | ((ps & 0x3ff) << 10);   /* idx:10 bits, pal:10 bits */
 		}
 	}
 	{ uint32_t key = ((tpage & 0x1ff) << 16) | (clut & 0xffff);   /* 15-bit direct, or paletted overflow */
@@ -364,7 +378,7 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	if (tex < 0) return;
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;          /* swizzled P8 -> normalized UVs */
 	slot   = paletted ? (tex & 0x3ff) : tex;
-	palslot = (tex >> 10) & 0xff;
+	palslot = (tex >> 10) & 0x3ff;
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
 	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
@@ -396,7 +410,7 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	if (tex < 0) return;
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;
 	slot   = paletted ? (tex & 0x3ff) : tex;
-	palslot = (tex >> 10) & 0xff;
+	palslot = (tex >> 10) & 0x3ff;
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 / -0.5 texel: sample first/last texel CENTERS (avoid edge atlas bleed) */
 	u0 = (u + 0.5f) * sc; v0 = (v + 0.5f) * sc; u1 = (u + w - 0.5f) * sc; v1 = (v + h - 0.5f) * sc;
@@ -757,7 +771,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		{ extern void xbox_dx8_set_diag(int, int, int, int, int, int, int);
 		  xbox_dx8_set_diag(prims, g_tex_draws, g_tc_hit, g_tc_miss, g_upl_count, gpu_pct, g_pal_miss); }
 	}
-	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = 0;
+	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = g_pal_binds = 0;
 	g_frame_lru0 = g_lru_clock;   /* next frame's palettes get lru > this -> in-frame eviction guard */
 	xbox_dx8_present(src_x, src_y, w, h);   /* present this frame, open the next */
 	return 1;
