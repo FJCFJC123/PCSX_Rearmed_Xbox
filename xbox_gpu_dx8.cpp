@@ -120,8 +120,12 @@ static int g_idxpool_n;
 /* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
  * they're a SEPARATE small pool keyed on CLUT and shared across every index texture
  * that uses that CLUT -- decoupled from the index pool. */
-#define PAL_POOL_N 192   /* SAFE MAX: 192 survives mass texture shifts; 256 froze (per-frame
-                          * distinct-palette ceiling). Heaviest scenes (~250 CLUTs) still PMS-thrash. */
+/* Pool is now a CROSS-FRAME CACHE, decoupled from the per-frame bind ceiling: the
+ * glue (get_pal_slot) caps DISTINCT palettes BOUND per frame at PAL_MAX_BINDS=192
+ * (under the ~256 NV2A per-frame freeze), so the pool can hold more palettes for
+ * camera-revisit hits (Spyro spin churn) without binding >192/frame. 320 stays
+ * under the ~384 object-resource limit that froze the 64MB console. */
+#define PAL_POOL_N 320
 static D3DPalette *g_palpool[PAL_POOL_N];
 static int g_palpool_n;
 
