@@ -1,0 +1,41 @@
+/*
+ * xbox_gui_settings.h - settings chosen in the front-end GUI, applied to the
+ * core at boot. The GUI (xbox_gui.cpp) fills g_gui_settings when the user
+ * launches; the boot path (pcsx_bios_render.c) and audio wire (xbox_spu_wire.c)
+ * read it. Defaults match the previously-hardcoded config, so a boot with the
+ * GUI untouched behaves exactly as before.
+ */
+#ifndef XBOX_GUI_SETTINGS_H
+#define XBOX_GUI_SETTINGS_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+	int valid;        /* 1 once the GUI has committed a launch */
+	/* system */
+	int cpu_interp;   /* 0 = dynarec, 1 = interpreter */
+	int use_hle;      /* 0 = real BIOS, 1 = HLE */
+	int region;       /* 0 = NTSC-U, 1 = NTSC-J, 2 = PAL */
+	int fast_boot;    /* 0 = play BIOS intro, 1 = skip */
+	/* audio */
+	int volume;       /* 0..100 (-> spu_config.iVolume 0..1024) */
+	int reverb;       /* 0/1 */
+	int interp;       /* 0..3 = none/simple/gaussian/cubic */
+	int xa_pitch;     /* 0/1 */
+	int xa_audio;     /* 0/1 (-> Config.Xa, inverted) */
+	int cd_audio;     /* 0/1 (-> Config.Cdda, inverted) */
+	/* xbox */
+	int master_clock; /* 0 = wall-clock, 1 = audio-driven (-> xbox_frametime_set_enabled) */
+	int diag_overlay; /* 0/1 (-> xbox_dx8_overlay) */
+	int chd_live;     /* 0 = preload (extract to X/Y/Z), 1 = live decode via cdriso */
+} xbox_gui_settings_t;
+
+extern xbox_gui_settings_t g_gui_settings;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* XBOX_GUI_SETTINGS_H */

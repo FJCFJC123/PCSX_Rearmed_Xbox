@@ -12,6 +12,7 @@
  * via SetupSound()). iUseThread=0 keeps dfsound's optional worker thread off.
  */
 #include "spu_config.h"            /* SPUConfig spu_config (no plugins.h dep) */
+#include "xbox_gui_settings.h"     /* g_gui_settings (front-end Audio choices) */
 
 struct xa_decode;
 
@@ -54,6 +55,14 @@ void xbox_spu_wire(void)
 	spu_config.iTempo            = 0;
 	spu_config.iXAPitch          = 0;
 	spu_config.iUseThread        = 0;       /* synchronous; no worker thread */
+
+	/* front-end overrides (Audio category) */
+	if (g_gui_settings.valid) {
+		spu_config.iVolume           = g_gui_settings.volume * 1024 / 100;
+		spu_config.iUseReverb        = g_gui_settings.reverb;
+		spu_config.iUseInterpolation = g_gui_settings.interp;
+		spu_config.iXAPitch          = g_gui_settings.xa_pitch;
+	}
 
 	SPUinit();
 	SPUopen();                              /* calls SetupSound() -> out_current */

@@ -24,9 +24,13 @@
 #include "psxbios.h"
 #include "plugins.h"     /* padReset */
 #include "misc.h"        /* CheckCdrom, LoadCdrom (HLE fast-boot) */
+#include "xbox_gui_settings.h"  /* g_gui_settings (front-end choices) */
+#include "xbox_paths.h"         /* g_path_bios */
 
 extern void xbox_gpu_wire(void);
 extern void xbox_spu_wire(void);  /* dfsound + Xbox DirectSound */
+extern void xbox_frametime_set_enabled(int on);  /* wall-clock master clock toggle */
+extern void xbox_dx8_overlay(int on);             /* diag overlay toggle */
 extern int  cdra_init(void);   /* xbox_cdra.c */
 extern void SetIsoFile(const char *);  /* xbox_cdra.c */
 extern int  cdra_open(void);
@@ -53,9 +57,12 @@ unsigned int xbox_dbg_parse  = 0xDD;         /* which ISOopen parser won: 1=toc 
 
 static int load_bios_file(unsigned char *dst, unsigned int len)
 {
-	HANDLE h = CreateFileA("D:\\SCPH1001.BIN", GENERIC_READ, FILE_SHARE_READ,
-	                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	DWORD got = 0;
+	HANDLE h = CreateFileA(g_path_bios, GENERIC_READ, FILE_SHARE_READ,
+	                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)              /* fallback: XBE dir (ISO test) */
+		h = CreateFileA("D:\\SCPH1001.BIN", GENERIC_READ, FILE_SHARE_READ,
+		                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (h == INVALID_HANDLE_VALUE)
 		return 0;
 	ReadFile(h, dst, len, &got, NULL);
@@ -138,6 +145,27 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 	Config.SlowBoot = use_hle ? 0 : 1;    /* HLE skips the intro entirely */
 	Config.HLE = 1;
 	Config.hacks.dualshock_init_analog = 1;  /* DualShock analog from boot */
+
+	/* front-end overrides (System category): CPU core, region, fast-boot */
+	if (g_gui_settings.valid) {
+		Config.Cpu = g_gui_settings.cpu_interp ? CPU_INTERPRETER : CPU_DYNAREC;
+		if (g_gui_settings.region == 2) {            /* PAL */
+			Config.PsxType = PSX_TYPE_PAL; Config.PsxRegion = PSX_REGION_EU;
+		} else if (g_gui_settings.region == 1) {     /* NTSC-J */
+			Config.PsxType = PSX_TYPE_NTSC; Config.PsxRegion = PSX_REGION_JP;
+		} else {                                     /* NTSC-U */
+			Config.PsxType = PSX_TYPE_NTSC; Config.PsxRegion = PSX_REGION_US;
+		}
+		if (!use_hle)                                /* real BIOS: skip intro if Fast Boot on */
+			Config.SlowBoot = g_gui_settings.fast_boot ? 0 : 1;
+
+		/* audio enables (Config.Xa / Config.Cdda are "disable" flags -> invert) */
+		Config.Xa   = g_gui_settings.xa_audio ? 0 : 1;
+		Config.Cdda = g_gui_settings.cd_audio ? 0 : 1;
+		/* Xbox category: master clock + diag overlay */
+		xbox_frametime_set_enabled(g_gui_settings.master_clock == 0);  /* 0 = wall-clock on */
+		xbox_dx8_overlay(g_gui_settings.diag_overlay);
+	}
 
 	if (psxInit() != 0)
 		return 0;
@@ -225,5 +253,6 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
  * build where it's visible, then flip this / expose as a GUI toggle. */
 int run_pcsx_cd_boot(const char *iso_path)
 {
-	return run_pcsx_cd_boot_ex(iso_path, 0);
+	int hle = g_gui_settings.valid ? g_gui_settings.use_hle : 0;  /* GUI BIOS choice */
+	return run_pcsx_cd_boot_ex(iso_path, hle);
 }
