@@ -19,6 +19,9 @@
     <ClCompile Include="xbox_chd.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="xbox_gui_audio.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <!-- CHD support: zlib (inflate), libchdr, LZMA SDK, zstd shim -->
     <ClCompile Include="third_party\zlib\adler32.c"><CompileAs>CompileAsC</CompileAs></ClCompile>
     <ClCompile Include="third_party\zlib\crc32.c"><CompileAs>CompileAsC</CompileAs></ClCompile>

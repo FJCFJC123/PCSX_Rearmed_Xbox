@@ -30,6 +30,7 @@ typedef struct {
 	int master_clock; /* 0 = wall-clock, 1 = audio-driven (-> xbox_frametime_set_enabled) */
 	int diag_overlay; /* 0/1 (-> xbox_dx8_overlay) */
 	int chd_live;     /* 0 = preload (extract to X/Y/Z), 1 = live decode via cdriso */
+	int gui_sfx;      /* 0/1 menu sound effects + ambient loop */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;

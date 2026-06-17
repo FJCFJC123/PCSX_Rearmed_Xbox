@@ -27,14 +27,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include "xbox_gui_settings.h"
 #include "xbox_paths.h"
 
 extern "C" const char *xbox_gui_run(void *device);
 
+/* GUI audio (xbox_gui_audio.c) */
+extern "C" void xbox_gui_audio_init(void);
+extern "C" void xbox_gui_audio_sfx(int id);     /* 0 move, 1 confirm, 2 back */
+extern "C" void xbox_gui_audio_pump(void);
+extern "C" void xbox_gui_audio_shutdown(void);
+#define SFX_MOVE 0
+#define SFX_CONFIRM 1
+#define SFX_BACK 2
+
 /* settings the boot path / audio wire read; defaults match the old hardcoded config */
 extern "C" { xbox_gui_settings_t g_gui_settings =
-	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*clock*/0, /*diag*/1, /*chd_live*/0 }; }
+	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*clock*/0, /*diag*/1, /*chd_live*/0, /*gui_sfx*/1 }; }
 
 /* ---- theme (ARGB) ---- */
 #define COL_BG        0xff141a26   /* screen background */
@@ -45,8 +55,9 @@ extern "C" { xbox_gui_settings_t g_gui_settings =
 #define COL_FOCUS     0xff35c0ff   /* focused element border/accent */
 #define COL_FOCUS_FILL 0xff2d4f6b
 #define COL_TEXT      0xffffffff
-#define COL_TEXT_DIM  0xffaeb9cc
+#define COL_TEXT_DIM  0xffffffff   /* unified: all GUI text is a single white */
 #define COL_LISTSEL   0xff263247   /* unfocused list selection */
+#define COL_GLOW      0xff7dff3a   /* Xbox-green focus halo on highlightable fields */
 #define COL_DIM       0xb0080c14   /* modal backdrop dim */
 
 typedef struct { int x, y, w, h; } rect_t;
@@ -123,6 +134,7 @@ static setrow xbox_rows[] = {
 	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
 	{ "Diag Overlay", ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "CHD Mode",     ROW_CHOICE, chd_v,   2, 0, 0 },
+	{ "GUI Sound",    ROW_CHOICE, onoff_v, 2, 1, 0 },
 };
 static setrow dir_rows[] = {
 	{ "Game Folder",    ROW_ACTION, 0, 0, 0, "D:" },
@@ -135,7 +147,7 @@ static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
 	{ "Video Settings",  vid_rows,  5 },
 	{ "Audio Settings",  aud_rows,  6 },
-	{ "Xbox Settings",   xbox_rows, 3 },
+	{ "Xbox Settings",   xbox_rows, 4 },
 	{ "Directory Setup", dir_rows,  4 },
 };
 
@@ -224,6 +236,7 @@ static void gui_load_settings(void)
 	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
 	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
+	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
 	dir_rows[0].disp = g_path_roms;
 	dir_rows[1].disp = g_path_covers;
 	dir_rows[2].disp = g_path_bios;
@@ -246,6 +259,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.master_clock = xbox_rows[0].val;
 	g_gui_settings.diag_overlay = xbox_rows[1].val;
 	g_gui_settings.chd_live     = xbox_rows[2].val;
+	g_gui_settings.gui_sfx      = xbox_rows[3].val;
 	xbox_config_save();
 }
 
@@ -316,14 +330,15 @@ static void scan_games(void)
 static const char *launch_sel(void)
 {
 	gui_commit_settings();
+	xbox_gui_audio_shutdown();   /* release the menu's DSound so the emulator can create its own */
 	return g_nview > 0 ? g_game_path[g_view[g_sel]] : 0;
 }
 
 /* list/overlay geometry shared by render + input so scrolling stays in sync */
 static void list_metrics(int *pad, int *rowh, int *vis, int *sbw)
 {
-	int bb = g_w / 200; if (bb < 2) bb = 2;
-	*pad = bb * 2; *rowh = g_h / 18;
+	*pad = g_w / 40;                     /* inset clears the directory-frame texture border */
+	*rowh = g_h / 18;
 	*sbw = g_w / 110; if (*sbw < 6) *sbw = 6;
 	*vis = (g_list.h - *pad * 2) / *rowh; if (*vis < 1) *vis = 1;
 }
@@ -338,16 +353,16 @@ static void ov_metrics(int *ox, int *oy, int *ow, int *oh, int *hh, int *rowh, i
 /* ---- layout (anchored, scales SD<->HD) ---- */
 static void gui_layout(int W, int H)
 {
-	int m    = W / 32;
+	int m    = W / 26;                   /* content margin: even gap inside the full-screen blade */
 	g_frame  = R(m, m, W - 2*m, H - 2*m);
 
-	int ins  = W / 24;
+	int ins  = W / 18;                   /* wider inset -> smaller buttons, even spacing to the frame */
 	int bgap = W / 36;
 	int availw = g_frame.w - 2*ins;
 	int bw   = (availw - 2*bgap) / 3;
-	int bh   = H / 9;
-	int top  = g_frame.y + H / 20;       /* row 1 moved up to free room for the title strip */
-	int row2 = top + bh + H / 26;
+	int bh   = H / 11;                   /* shorter buttons */
+	int top  = g_frame.y + H / 22;
+	int row2 = top + bh + H / 24;
 
 	int colx0 = g_frame.x + ins;
 	int colx1 = colx0 + bw + bgap;
@@ -361,20 +376,24 @@ static void gui_layout(int W, int H)
 
 	/* browser column (filter + list) extends left of the System button so longer
 	 * game names have room; right edge stays aligned with System's right edge. */
-	int browx = g_frame.x + ins / 2;
-	int broww = (colx0 + bw) - browx;
-	g_filter = R(browx, row2, broww, H / 14);
-	int listy = g_filter.y + g_filter.h + H / 18;
-	g_list   = R(browx, listy, broww, g_frame.y + g_frame.h - listy - H/40);
+	/* browser column aligned with the System button (no left overhang -> clears the
+	 * left blade border); extra bottom clearance keeps it off the bottom blade. */
+	int botm  = H / 14;
+	int browx = colx0;
+	int broww = bw;
+	g_filter = R(browx, row2, broww, H / 15);
+	int listy = g_filter.y + g_filter.h + H / 12;   /* room for the "Game Directory" header */
+	g_list   = R(browx, listy, broww, g_frame.y + g_frame.h - listy - botm);
 
-	/* right column: a title strip (full highlighted game name) above the cover */
+	/* right column: title strip above a slightly-smaller cover (pulled in off the
+	 * right + bottom blade borders). */
 	int covx = colx1;
-	int covw = (colx2 + bw) - colx1;
+	int covw = (colx2 + bw) - colx1 - W/40;
 	int th     = H / 16;
 	int titley = row2 + bh + H / 40;
 	g_title  = R(covx, titley, covw, th);
 	int covy = titley + th + H / 60;
-	g_cover  = R(covx, covy, covw, g_frame.y + g_frame.h - covy - H/40);
+	g_cover  = R(covx, covy, covw, g_frame.y + g_frame.h - covy - botm);
 }
 
 /* spatial neighbors per focus: [0]=Up [1]=Down [2]=Left [3]=Right, -1 = none */
@@ -413,6 +432,49 @@ static void panel(rect_t r, D3DCOLOR fill, D3DCOLOR border, int bw)
 	quad(r.x, r.y, r.w, r.h, border);
 	quad(r.x + bw, r.y + bw, r.w - 2*bw, r.h - 2*bw, fill);
 }
+
+/* quarter-circle triangle fan (screen space, y-down) for rounded corners */
+static void corner_fan(int cx, int cy, int rad, int a0, int a1, D3DCOLOR c)
+{
+	guivert v[10]; int seg = 6, i;
+	if (rad < 1) return;
+	v[0].x = (float)cx; v[0].y = (float)cy; v[0].z = 0; v[0].rhw = 1; v[0].color = c;
+	for (i = 0; i <= seg; i++) {
+		float a = (a0 + (a1 - a0) * (float)i / seg) * 3.14159265f / 180.0f;
+		v[i+1].x = cx + cosf(a) * rad; v[i+1].y = cy + sinf(a) * rad;
+		v[i+1].z = 0; v[i+1].rhw = 1; v[i+1].color = c;
+	}
+	g_dev->SetTexture(0, NULL);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+	g_dev->SetVertexShader(GUIFVF);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, seg, v, sizeof(guivert));
+}
+
+/* filled rounded rectangle (3 bands + 4 corner fans) */
+static void fill_round(int x, int y, int w, int h, int rad, D3DCOLOR c)
+{
+	if (w <= 0 || h <= 0) return;
+	if (rad * 2 > w) rad = w / 2;
+	if (rad * 2 > h) rad = h / 2;
+	if (rad < 1) { quad(x, y, w, h, c); return; }
+	quad(x, y + rad, w, h - 2*rad, c);                 /* middle (full width) */
+	quad(x + rad, y, w - 2*rad, rad, c);               /* top edge */
+	quad(x + rad, y + h - rad, w - 2*rad, rad, c);     /* bottom edge */
+	corner_fan(x + rad,     y + rad,     rad, 180, 270, c);
+	corner_fan(x + w - rad, y + rad,     rad, 270, 360, c);
+	corner_fan(x + w - rad, y + h - rad, rad,   0,  90, c);
+	corner_fan(x + rad,     y + h - rad, rad,  90, 180, c);
+}
+
+/* rounded panel: rounded border + inset rounded fill */
+static void rpanel(rect_t r, D3DCOLOR fill, D3DCOLOR border, int bw, int rad)
+{
+	fill_round(r.x, r.y, r.w, r.h, rad, border);
+	fill_round(r.x + bw, r.y + bw, r.w - 2*bw, r.h - 2*bw, rad - bw > 1 ? rad - bw : 1, fill);
+}
 static void outline(rect_t r, D3DCOLOR c, int t)   /* focus ring on textured elements */
 {
 	quad(r.x, r.y, r.w, t, c);
@@ -425,19 +487,23 @@ static void outline(rect_t r, D3DCOLOR c, int t)   /* focus ring on textured ele
  * texcoords + the -0.5 texel align, same as the emulator's own vout. */
 struct texvert { float x, y, z, rhw; D3DCOLOR c; float u, v; };
 #define TEXFVF (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
-static void quad_tex(guitex *g, rect_t r)
+static void quad_tex(guitex *g, rect_t r, D3DCOLOR tint)
 {
 	if (!g || !g->t || r.w <= 0 || r.h <= 0) return;
 	float tw = (float)g->w, th = (float)g->h;
 	texvert v[4] = {
-		{ r.x - 0.5f,       r.y - 0.5f,       0.0f, 1.0f, 0xffffffff, 0.0f, 0.0f },
-		{ r.x + r.w - 0.5f, r.y - 0.5f,       0.0f, 1.0f, 0xffffffff, tw,   0.0f },
-		{ r.x - 0.5f,       r.y + r.h - 0.5f, 0.0f, 1.0f, 0xffffffff, 0.0f, th   },
-		{ r.x + r.w - 0.5f, r.y + r.h - 0.5f, 0.0f, 1.0f, 0xffffffff, tw,   th   },
+		{ r.x - 0.5f,       r.y - 0.5f,       0.0f, 1.0f, tint, 0.0f, 0.0f },
+		{ r.x + r.w - 0.5f, r.y - 0.5f,       0.0f, 1.0f, tint, tw,   0.0f },
+		{ r.x - 0.5f,       r.y + r.h - 0.5f, 0.0f, 1.0f, tint, 0.0f, th   },
+		{ r.x + r.w - 0.5f, r.y + r.h - 0.5f, 0.0f, 1.0f, tint, tw,   th   },
 	};
 	g_dev->SetTexture(0, g->t);
-	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_SELECTARG1);
+	/* MODULATE: texture * diffuse -> tint==white leaves art unchanged; a colored
+	 * tint (used for the green focus halo) recolors it. Alpha stays from the texture
+	 * so the rounded/transparent shape is preserved. */
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_MODULATE);
 	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
 	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_SELECTARG1);
 	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
 	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
@@ -446,6 +512,15 @@ static void quad_tex(guitex *g, rect_t r)
 	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV,  D3DTADDRESS_CLAMP);
 	g_dev->SetVertexShader(TEXFVF);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(texvert));
+}
+
+/* green focus halo: the element's texture, enlarged + green-tinted, drawn behind
+ * the base art -> a green glow that follows the (rounded) texture shape. */
+static void glow_tex(guitex *g, rect_t r)
+{
+	int gp = g_w / 120; if (gp < 3) gp = 3;
+	rect_t big = R(r.x - gp, r.y - gp, r.w + 2*gp, r.h + 2*gp);
+	quad_tex(g, big, COL_GLOW);
 }
 
 /* load an uncompressed A8R8G8B8 .dds (128-byte header) into a linear texture.
@@ -552,8 +627,6 @@ static void render_main(int focus)
 	unsigned fh   = (unsigned)(g_h / 28);
 	unsigned fhsm = (unsigned)(g_h / 32);
 	int bb = g_w / 200; if (bb < 2) bb = 2;
-	int navh = g_cover.h / 5;
-	int divy = g_cover.y + g_cover.h - navh;
 	int pad, rowh, vis, sbw;
 	list_metrics(&pad, &rowh, &vis, &sbw);
 
@@ -561,26 +634,31 @@ static void render_main(int focus)
 	g_dev->BeginScene();
 	g_dev->SetVertexShader(GUIFVF);
 
-	/* textured shell (Xbox blade art); flat-panel fallback when art is missing */
-	if (g_tx_outer.t) quad_tex(&g_tx_outer, g_frame);
+	/* textured shell (Xbox blade art); flat-panel fallback when art is missing.
+	 * The outer frame stretches to the FULL render target (edge-to-edge) so no
+	 * background shows around it; content still lays out inside g_frame. */
+	if (g_tx_outer.t) quad_tex(&g_tx_outer, R(0, 0, g_w, g_h), 0xffffffff);
 	else {
 		quad(g_frame.x, g_frame.y, g_frame.w, bb, COL_PANEL_BRD);
 		quad(g_frame.x, g_frame.y + g_frame.h - bb, g_frame.w, bb, COL_PANEL_BRD);
 		quad(g_frame.x, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
 		quad(g_frame.x + g_frame.w - bb, g_frame.y, bb, g_frame.h, COL_PANEL_BRD);
 	}
+	/* textured fields with a green focus cursor on every highlightable one:
+	 * buttons swap to the hover art; filter + list get a green halo behind them.
+	 * Rounded-flat panels are the fallback if the art is missing. */
 	for (int i = 0; i < N_BTN; i++) {
 		int f = (focus == i);
-		if (g_tx_btn[0].t) quad_tex(f ? &g_tx_btn[1] : &g_tx_btn[0], g_btn[i]);
-		else panel(g_btn[i], f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb);
+		if (g_tx_btn[0].t) quad_tex(f ? &g_tx_btn[1] : &g_tx_btn[0], g_btn[i], 0xffffffff);
+		else rpanel(g_btn[i], f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb, g_h/40);
 	}
-	if (g_tx_filter.t) { quad_tex(&g_tx_filter, g_filter); if (focus == F_FILT) outline(g_filter, COL_FOCUS, bb); }
-	else panel(g_filter, COL_PANEL, focus == F_FILT ? COL_FOCUS : COL_PANEL_BRD, bb);
-	if (g_tx_dir.t) { quad_tex(&g_tx_dir, g_list); if (focus == F_LIST) outline(g_list, COL_FOCUS, bb); }
-	else panel(g_list, COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb);
-	if (g_tx_cover.t) quad_tex(&g_tx_cover, g_cover);
-	else panel(g_cover, COL_PANEL, COL_PANEL_BRD, bb);
-	if (g_tx_title.t) quad_tex(&g_tx_title, g_title);   /* backing plate behind the title text */
+	if (g_tx_filter.t) { if (focus == F_FILT) glow_tex(&g_tx_filter, g_filter); quad_tex(&g_tx_filter, g_filter, 0xffffffff); }
+	else rpanel(g_filter, COL_PANEL, focus == F_FILT ? COL_FOCUS : COL_PANEL_BRD, bb, g_h/44);
+	if (g_tx_dir.t)    { if (focus == F_LIST) glow_tex(&g_tx_dir, g_list);    quad_tex(&g_tx_dir, g_list, 0xffffffff); }
+	else rpanel(g_list, COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb, g_h/36);
+	if (g_tx_cover.t) quad_tex(&g_tx_cover, g_cover, 0xffffffff);
+	else rpanel(g_cover, COL_PANEL, COL_PANEL_BRD, bb, g_h/36);
+	if (g_tx_title.t) quad_tex(&g_tx_title, g_title, 0xffffffff);   /* backing plate behind the title text */
 
 	/* list selection highlight + scrollbar */
 	{
@@ -592,17 +670,17 @@ static void render_main(int focus)
 		scrollbar(g_list.x + g_list.w - pad - sbw, ly, sbw, vis * rowh, g_nview, vis, g_top);
 	}
 
-	/* cover cross-bar */
-	quad(g_cover.x + bb*2, divy, g_cover.w - bb*4, (bb > 1 ? bb - 1 : 1), COL_PANEL_BRD);
-
 	g_dev->EndScene();
 
 	/* ---- text ---- */
 	for (int i = 0; i < N_BTN; i++)
 		label(g_btn[i].x, g_btn[i].y + (g_btn[i].h - (int)fh) / 2, g_btn_label[i], fh, COL_TEXT, g_btn[i].w);
 
-	label(g_list.x, g_filter.y + g_filter.h + g_h/120, "Game Directory",
-	      (unsigned)(g_h/30), COL_TEXT_DIM, 0);
+	{	/* "Game Directory" header centered in the gap between filter + list frames */
+		int hh = g_h / 30, gy = g_filter.y + g_filter.h;
+		int hy = gy + (g_list.y - gy - hh) / 2;
+		label(g_list.x + g_w/64, hy, "Game Directory", (unsigned)hh, COL_TEXT_DIM, 0);
+	}
 
 	/* filter box shows the active filter (or the prompt) */
 	{
@@ -641,25 +719,8 @@ static void render_main(int focus)
 		label(tx, g_title.y + (g_title.h - tfh)/2, gn, (unsigned)tfh, COL_TEXT, 0);
 	}
 
-	/* cover-art placeholder */
-	int arth = g_cover.h - navh;
-	label(g_cover.x, g_cover.y + arth/2 - g_h/20, "Cover Art", (unsigned)(g_h/18), COL_TEXT_DIM, g_cover.w);
-	label(g_cover.x, g_cover.y + arth/2 + g_h/40, "(stock image when none supplied)", fhsm, COL_TEXT_DIM, g_cover.w);
-
-	/* nav hints: wrapped to two estimate-centered lines (XFONT ~16px floor) */
-	{
-		int nfh = g_h / 30, cw = nfh * 3 / 4;
-		const char *L[2] = { "D-pad: Navigate    A: Select",
-		                     "START: Launch    B: Back" };
-		int liney = divy + (navh - (2 * nfh + g_h/120)) / 2;
-		for (int li = 0; li < 2; li++) {
-			int n = 0; while (L[li][n]) n++;
-			int est = n * cw;
-			int nx = g_cover.x + (g_cover.w - est) / 2;
-			if (nx < g_cover.x + g_w/40) nx = g_cover.x + g_w/40;
-			label(nx, liney + li * (nfh + g_h/120), L[li], (unsigned)nfh, COL_TEXT_DIM, 0);
-		}
-	}
+	/* cover-art placeholder, centered in the cover (image loading comes later) */
+	label(g_cover.x, g_cover.y + (g_cover.h - (int)(g_h/18)) / 2, "Cover Art", (unsigned)(g_h/18), COL_TEXT_DIM, g_cover.w);
 }
 
 /* pass 2: filter gutter (dropdown under the filter box) */
@@ -985,6 +1046,9 @@ extern "C" const char *xbox_gui_run(void *device)
 	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
 	g_dev->SetTexture(0, NULL);
 
+	if (g_gui_settings.gui_sfx)
+		xbox_gui_audio_init();   /* menu SFX + ambient loop (released on launch); no-op when off */
+
 	int focus = F_LIST;
 	WORD prev = 0xffff;
 	BYTE prev_a = 0, prev_b = 0;
@@ -992,6 +1056,7 @@ extern "C" const char *xbox_gui_run(void *device)
 	for (;;) {
 		WORD btn; BYTE a[8];
 		pad_read(&btn, a);
+		xbox_gui_audio_pump();   /* advance the menu mixer */
 		WORD pressed = (WORD)(btn & ~prev);
 		int  up    = (pressed & XINPUT_GAMEPAD_DPAD_UP)    != 0;
 		int  down  = (pressed & XINPUT_GAMEPAD_DPAD_DOWN)  != 0;
@@ -999,6 +1064,10 @@ extern "C" const char *xbox_gui_run(void *device)
 		int  right = (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
 		int  a_press = (a[0] > 30 && prev_a <= 30);
 		int  b_press = (a[1] > 30 && prev_b <= 30) || (pressed & XINPUT_GAMEPAD_BACK);
+
+		if (up || down || left || right) xbox_gui_audio_sfx(SFX_MOVE);
+		if (a_press) xbox_gui_audio_sfx(SFX_CONFIRM);
+		if (b_press) xbox_gui_audio_sfx(SFX_BACK);
 
 		if (g_pick) {
 			int po, py, pw, ph, phh, prh, vis;
