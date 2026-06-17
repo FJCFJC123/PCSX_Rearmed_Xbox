@@ -12,6 +12,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="xbox_gui.cpp" />
     <ClCompile Include="xbox_crt_shim.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
