@@ -155,6 +155,7 @@ unsigned int xbox_idle_pc;           /* DIAG: PC at each vblank (kept; reference
 unsigned int xbox_loop_code[7];
 unsigned int xbox_t1_mode, xbox_t1_rate, xbox_t1_targ;
 unsigned int xbox_t2_mode, xbox_t2_rate, xbox_t2_targ;
-void EmuUpdate(void)                  { } /* per-frame frontend hook; keep running (present is driven by GPU_vBlank) */
+extern void xbox_frame_limit(void);  /* xbox_frametime.c: wall-clock master clock */
+void EmuUpdate(void)                  { xbox_frame_limit(); } /* per-vsync: pace to realtime */
 void spuUpdate(void)                  { }
 void spuDelayedIrq(void)              { }
