@@ -13,6 +13,7 @@ extern "C" int  xbox_fastmem_init(void);   /* PTE-aliased mirrored RAM self-test
 extern "C" int  run_gpu_smoke_test(void);
 extern "C" int  run_pcsx_bios_render(void);
 extern "C" int  run_pcsx_cd_boot(const char *iso_path);
+extern "C" const char *xbox_gui_run(void *device);
 
 /* case-insensitive string equality (RXDK CRT is thin; avoid stricmp dependency) */
 static int ci_eq(const char *a, const char *b)
@@ -70,29 +71,45 @@ static const char *find_rom(void)
 
 void __cdecl main()
 {
+    /* Video mode: the dashboard reports what the cable/TV supports. Composite is
+     * 480i (interlaced) -- forcing D3DPRESENTFLAG_PROGRESSIVE there makes
+     * CreateDevice return NULL, which skips the GUI and leaves the emulator
+     * rendering to nothing (black screen, audio only). Use progressive only when
+     * 480p is available; else interlaced. (Backbuffer stays 640x480 for now -- the
+     * renderer assumes SD; HD/720p is a later pass with emulation render-scaling.) */
+    DWORD vf = XGetVideoFlags();
+
     D3DPRESENT_PARAMETERS pp;
     ZeroMemory(&pp, sizeof(pp));
     pp.BackBufferWidth            = 640;
     pp.BackBufferHeight           = 480;
     pp.BackBufferFormat           = D3DFMT_X8R8G8B8;
     pp.BackBufferCount            = 1;
-    pp.SwapEffect                 = D3DSWAPEFFECT_COPY;  /* preserve backbuffer -> persistent framebuffer (no flicker), the renderer never clears */
-    pp.Flags                      = D3DPRESENTFLAG_PROGRESSIVE;
+    pp.SwapEffect                 = D3DSWAPEFFECT_COPY;  /* persistent framebuffer (no flicker), the renderer never clears */
+    pp.Flags                      = (vf & XC_VIDEO_FLAGS_HDTV_480p)
+                                        ? D3DPRESENTFLAG_PROGRESSIVE
+                                        : D3DPRESENTFLAG_INTERLACED;
     pp.FullScreen_RefreshRateInHz = 60;
     /* vsync the present: on real 733MHz HW lightrec runs FASTER than realtime, so
-     * without a cap it free-runs (~2x). INTERVAL_ONE paces the present to the 60Hz
-     * NTSC display = correct speed. (xemu is slower than realtime so it never hits
-     * this cap; the audio throttle is the limiter there.) */
+     * INTERVAL_ONE paces the present to the display = correct speed. */
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
 
     IDirect3D8*       d3d = Direct3DCreate8(D3D_SDK_VERSION);
     IDirect3DDevice8* dev = NULL;
-    d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
-                      D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev);
+    if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
+                                 D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev) {
+        /* fallback: some modes reject the first flag choice -- try interlaced. */
+        pp.Flags = D3DPRESENTFLAG_INTERLACED;
+        d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
+                          D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev);
+    }
 
     xbox_dx8_set_device(dev);
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
+
+    /* front-end GUI: returns when the user launches (v1: START -> boot the disc). */
+    xbox_gui_run(dev);
 
     {
         const char *rom = find_rom();   /* first .bin next to the XBE (excluding the BIOS) */
