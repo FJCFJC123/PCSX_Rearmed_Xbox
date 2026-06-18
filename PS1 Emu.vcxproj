@@ -22,6 +22,9 @@
     <ClCompile Include="xbox\xbox_cover.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="xbox\xbox_pgxp.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="third_party\lodepng\lodepng.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>LODEPNG_NO_COMPILE_DISK;LODEPNG_NO_COMPILE_ENCODER;LODEPNG_NO_COMPILE_CPP;LODEPNG_NO_COMPILE_ANCILLARY_CHUNKS;%(PreprocessorDefinitions)</PreprocessorDefinitions>

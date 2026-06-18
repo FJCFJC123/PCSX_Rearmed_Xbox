@@ -13,8 +13,10 @@ extern "C" {
 
 /* one PS1 vertex after draw-offset, ready for the NV2A. color = 0xAARRGGBB */
 typedef struct { float x, y; unsigned long color; } dx8_vert;
-/* textured variant: u,v in texel coords (0..255 within the 256x256 texpage) */
-typedef struct { float x, y; unsigned long color; float u, v; } dx8_tvert;
+/* textured variant: u,v in texel coords (0..255 within the 256x256 texpage).
+ * w = PGXP homogeneous depth in (0,1]; 1.0 means no PGXP -> affine (PS1-native).
+ * Drives perspective-correct texture interpolation (rhw = 1/w) in the backend. */
+typedef struct { float x, y; unsigned long color; float u, v, w; } dx8_tvert;
 
 void xbox_dx8_set_device(void *dev);   /* IDirect3DDevice8* from main() */
 void xbox_dx8_prealloc(void);          /* allocate the texture pool early (before audio) */

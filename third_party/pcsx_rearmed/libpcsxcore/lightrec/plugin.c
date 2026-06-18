@@ -27,6 +27,8 @@
 #include "mem.h"
 #include "plugin.h"
 
+#include "xbox_pgxp.h"   /* PGXP "anti-wobble": GTE producer hook */
+
 #if (defined(__arm__) || defined(__aarch64__)) && !defined(ALLOW_LIGHTREC_ON_ARM)
 #error "Lightrec should not be used on ARM (please specify DYNAREC=ari64 to make)"
 #endif
@@ -137,6 +139,39 @@ static void (*cp2_ops[])(struct psxCP2Regs *) = {
 
 static char cache_buf[64 * 1024];
 
+/* PGXP producer: recompute one RTPS/RTPT vertex projection in float (no GTE
+ * truncation), keyed on the integer packed SXY the GTE just produced. Mirrors
+ * the integer transform in gte.c (gteRTPS) -- see DuckStation gte.cpp:788-882.
+ * vi selects the input vector V0/V1/V2 (cp2d[vi*2] lo/hi + cp2d[vi*2+1] lo). */
+static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy)
+{
+	float vx = (float)(s16)(regs->cp2d[vi * 2] & 0xffff);
+	float vy = (float)(s16)(regs->cp2d[vi * 2] >> 16);
+	float vz = (float)(s16)(regs->cp2d[vi * 2 + 1] & 0xffff);
+	float r11 = (s16)(regs->cp2c[0] & 0xffff), r12 = (s16)(regs->cp2c[0] >> 16);
+	float r13 = (s16)(regs->cp2c[1] & 0xffff), r21 = (s16)(regs->cp2c[1] >> 16);
+	float r22 = (s16)(regs->cp2c[2] & 0xffff), r23 = (s16)(regs->cp2c[2] >> 16);
+	float r31 = (s16)(regs->cp2c[3] & 0xffff), r32 = (s16)(regs->cp2c[3] >> 16);
+	float r33 = (s16)(regs->cp2c[4] & 0xffff);
+	float trx = (float)(s32)regs->cp2c[5];
+	float try_ = (float)(s32)regs->cp2c[6];
+	float trz = (float)(s32)regs->cp2c[7];
+	float ofx = (float)(s32)regs->cp2c[24];   /* 16.16 fixed -> pixels via /65536 */
+	float ofy = (float)(s32)regs->cp2c[25];
+	float H = (float)(u16)(regs->cp2c[26] & 0xffff);
+	float mac1 = trx + (r11 * vx + r12 * vy + r13 * vz) / 4096.0f;
+	float mac2 = try_ + (r21 * vx + r22 * vy + r23 * vz) / 4096.0f;
+	float mac3 = trz + (r31 * vx + r32 * vy + r33 * vz) / 4096.0f;
+	float pz = (H * 0.5f > mac3) ? H * 0.5f : mac3;   /* clamp like DuckStation */
+	float q, px, py;
+	if (pz <= 0.0f)
+		return;                               /* behind camera / div-by-zero */
+	q = H / pz;
+	px = ofx / 65536.0f + mac1 * q;
+	py = ofy / 65536.0f + mac2 * q;
+	pgxp_gte_rtps(px, py, pz, sxy);
+}
+
 static void cop2_op(struct lightrec_state *state, u32 func)
 {
 	struct lightrec_registers *regs = lightrec_get_registers(state);
@@ -149,6 +184,18 @@ static void cop2_op(struct lightrec_state *state, u32 func)
 		/* This works because regs->cp2c comes right after regs->cp2d,
 		 * so it can be cast to a pcsxCP2Regs pointer. */
 		cp2_ops[func & 0x3f]((psxCP2Regs *) regs->cp2d);
+	}
+
+	/* PGXP: after the GTE op, capture precise projected vertices. RTPS does one
+	 * (SXY2); RTPT does three (SXY0/1/2 from V0/V1/V2). */
+	if (g_pgxp_mode >= PGXP_GEOMETRY) {
+		if ((func & 0x3f) == OP_CP2_RTPS) {
+			pgxp_do_vertex(regs, 0, regs->cp2d[14]);
+		} else if ((func & 0x3f) == OP_CP2_RTPT) {
+			pgxp_do_vertex(regs, 0, regs->cp2d[12]);
+			pgxp_do_vertex(regs, 1, regs->cp2d[13]);
+			pgxp_do_vertex(regs, 2, regs->cp2d[14]);
+		}
 	}
 }
 

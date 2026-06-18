@@ -10,6 +10,7 @@
  */
 #include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; renderer_*; PSX_GPU_STATUS_* */
 #include "xbox_dx8.h"
+#include "xbox_pgxp.h"            /* PGXP precise-vertex lookup ("anti-wobble") */
 #include <xtl.h>                  /* QueryPerformanceCounter (renderer time-share metric) */
 
 /* ---- PERF DIAGNOSTIC: texture-cache hits/misses per frame -> on-screen bars
@@ -149,6 +150,35 @@ static float tx(int fx) { return (float)fx * g_sx; }  /* sprite x */
 static float ty(int fy) { return (float)(fy - g_crop) * g_sy; }  /* sprite y */
 static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
 { return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
+
+/* PGXP: fill a textured vertex from a PS1 vertex word vw, using the precise
+ * (sub-pixel) position + perspective W when the GTE produced it, else the integer
+ * affine coord (w=1, PS1-native). The OFF check short-circuits before the lookup. */
+static void tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v)
+{
+	float px, py, pw;
+	if (g_pgxp_mode >= PGXP_GEOMETRY && pgxp_get_vertex(vw, &px, &py, &pw)) {
+		o->x = px * g_sx;
+		o->y = (py - (float)g_crop) * g_sy;
+		o->w = pw;
+	} else {
+		o->x = vx(vw); o->y = vy(vw); o->w = 1.0f;
+	}
+	o->color = c; o->u = u; o->v = v;
+}
+
+/* PGXP: flat (untextured) vertex -- precise position de-wobbles, no W needed. */
+static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
+{
+	float px, py, pw;
+	if (g_pgxp_mode >= PGXP_GEOMETRY && pgxp_get_vertex(vw, &px, &py, &pw)) {
+		o->x = px * g_sx;
+		o->y = (py - (float)g_crop) * g_sy;
+	} else {
+		o->x = vx(vw); o->y = vy(vw);
+	}
+	o->color = c;
+}
 
 /* ----------------------------- textures -------------------------------- */
 static uint32_t g_texpage;          /* current GP0(E1) texpage (for sprites) */
@@ -382,9 +412,9 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
 	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
-	t[0].x = vx(v0); t[0].y = vy(v0); t[0].color = col(c0); t[0].u = (u0 + 0.5f) * sc; t[0].v = (t0 + 0.5f) * sc;
-	t[1].x = vx(v1); t[1].y = vy(v1); t[1].color = col(c1); t[1].u = (u1 + 0.5f) * sc; t[1].v = (t1 + 0.5f) * sc;
-	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = col(c2); t[2].u = (u2 + 0.5f) * sc; t[2].v = (t2 + 0.5f) * sc;
+	tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc);
+	tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc);
+	tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc);
 	if (paletted) xbox_dx8_draw_tris_pal(t, 1, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(t, 1, slot, g_cur_blend);
 #endif
@@ -414,11 +444,12 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 / -0.5 texel: sample first/last texel CENTERS (avoid edge atlas bleed) */
 	u0 = (u + 0.5f) * sc; v0 = (v + 0.5f) * sc; u1 = (u + w - 0.5f) * sc; v1 = (v + h - 0.5f) * sc;
-	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d;
-	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d;
-	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d;
+	/* sprites are 2D screen-aligned: no perspective, w = 1 (affine) */
+	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d; q[0].w = 1.0f;
+	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d; q[1].w = 1.0f;
+	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d; q[2].w = 1.0f;
 	q[3] = q[0]; q[4] = q[2];
-	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d;
+	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d; q[5].w = 1.0f;
 	if (paletted) xbox_dx8_draw_tris_pal(q, 2, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(q, 2, slot, g_cur_blend);
 #endif
@@ -519,9 +550,9 @@ static void tri(uint32_t c0, uint32_t v0, uint32_t c1, uint32_t v1, uint32_t c2,
 	dx8_vert t[3];
 	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
 	g_prim_count++;
-	t[0].x = vx(v0); t[0].y = vy(v0); t[0].color = col(c0);
-	t[1].x = vx(v1); t[1].y = vy(v1); t[1].color = col(c1);
-	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = col(c2);
+	fvert(&t[0], v0, col(c0));
+	fvert(&t[1], v1, col(c1));
+	fvert(&t[2], v2, col(c2));
 	xbox_dx8_draw_tris(t, 1, g_cur_blend);
 }
 

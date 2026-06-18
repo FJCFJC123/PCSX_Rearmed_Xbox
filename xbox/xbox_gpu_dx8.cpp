@@ -77,9 +77,13 @@ static int g_scene;
  * DROPS whole primitives whose verts are far off-screen (big floor/wall polys
  * when the camera is close) -> missing chunks. */
 struct DXV  { float x, y, z; DWORD color; };
-struct DXVT { float x, y, z; DWORD color; float u, v; };
+/* textured verts are PRE-TRANSFORMED (XYZRHW): rhw = 1/w carries PGXP depth so the
+ * NV2A interpolates texcoords perspective-correct. rhw == 1 == affine (PS1-native),
+ * so the PGXP-off path is unchanged. Oversized prims are pre-dropped by the glue's
+ * prim_too_big check, so guard-band (vs frustum) clipping is sufficient here. */
+struct DXVT { float x, y, z, rhw; DWORD color; float u, v; };
 #define FVF_GEOM (D3DFVF_XYZ | D3DFVF_DIFFUSE)
-#define FVF_TEX  (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+#define FVF_TEX  (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
 
 /* map screen pixels [0,640]x[0,480] -> clip space; identity world/view */
 static void set_ortho(void)
@@ -503,6 +507,7 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 	for (i = 0; i < nv; i++) {
 		DXVT *o = &g_btex[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
 	}
@@ -548,6 +553,7 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 	for (i = 0; i < nv; i++) {
 		DXVT *o = &g_btex[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
 	}
