@@ -266,6 +266,115 @@ done:
 	return rc;
 }
 
+/* ---- disc serial from a RAW image (.bin/.img/.iso, + .cue indirection) ---- */
+/* parse "BOOT = cdrom:\SLUS_002.14;1" in a SYSTEM.CNF buffer -> "SLUS-00214" */
+static void cnf_to_serial(const unsigned char *cnf, char *out)
+{
+	const char *c = 0; int i;
+	out[0] = 0;
+	for (i = 0; i < 2042; i++)
+		if (cnf[i]=='c'&&cnf[i+1]=='d'&&cnf[i+2]=='r'&&cnf[i+3]=='o'&&cnf[i+4]=='m'&&cnf[i+5]==':')
+			{ c = (const char *)&cnf[i+6]; break; }
+	if (!c) return;
+	while (*c == '\\' || *c == '/') c++;
+	{
+		char raw[24]; int o = 0, ln = 0, k = 0, j;
+		for (; *c && *c != ';' && *c != '\r' && *c != '\n' && o < 23; c++) {
+			char ch = *c; if (ch >= 'a' && ch <= 'z') ch -= 32;
+			if ((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) raw[o++] = ch;
+		}
+		raw[o] = 0;
+		while (raw[ln] && !(raw[ln] >= '0' && raw[ln] <= '9')) ln++;
+		for (j = 0; j < ln; j++) out[k++] = raw[j];
+		out[k++] = '-';
+		for (j = ln; raw[j]; j++) out[k++] = raw[j];
+		out[k] = 0;
+	}
+}
+
+static int raw_userdata(HANDLE f, int secsz, int doff, unsigned lba, unsigned char *out)
+{
+	DWORD got = 0; LONG hi = 0;
+	unsigned __int64 ofs = (unsigned __int64)lba * secsz + doff;
+	LONG lo = (LONG)(ofs & 0xffffffff); hi = (LONG)(ofs >> 32);
+	SetFilePointer(f, lo, &hi, FILE_BEGIN);
+	if (!ReadFile(f, out, 2048, &got, NULL) || got != 2048) return 0;
+	return 1;
+}
+
+/* Disc serial for any supported image. out >= 16 bytes. Returns 0 on success. */
+int xbox_disc_serial(const char *path, char *out)
+{
+	int L = 0, secsz = 0, doff = 0, i, rc = -1;
+	const char *target = path; char binpath[260];
+	HANDLE f;
+	unsigned char sec[2048], dir[2048];
+	unsigned rootlba, rootsz, cnflba = 0, nsec, s2;
+
+	out[0] = 0;
+	while (path[L]) L++;
+	if (L >= 4 && (path[L-3]|32)=='c' && (path[L-2]|32)=='h' && (path[L-1]|32)=='d')
+		return xbox_chd_serial(path, out);
+
+	if (L >= 4 && (path[L-3]|32)=='c' && (path[L-2]|32)=='u' && (path[L-1]|32)=='e') {
+		HANDLE cf = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+		char cb[1024]; DWORD got = 0; char *q, *a, *b2;
+		if (cf == INVALID_HANDLE_VALUE) return -1;
+		ReadFile(cf, cb, sizeof(cb) - 1, &got, NULL); CloseHandle(cf); cb[got] = 0;
+		q = strstr(cb, "FILE"); if (!q) return -1;
+		a = strchr(q, '"'); if (!a) return -1; a++;
+		b2 = strchr(a, '"'); if (!b2) return -1; *b2 = 0;
+		{ int d = L; while (d > 0 && path[d-1] != '\\' && path[d-1] != '/') d--;
+		  int j; for (j = 0; j < d; j++) binpath[j] = path[j]; binpath[d] = 0;
+		  { int k = d, m = 0; while (a[m] && k < 259) binpath[k++] = a[m++]; binpath[k] = 0; } }
+		target = binpath;
+	}
+
+	f = CreateFile(target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	if (f == INVALID_HANDLE_VALUE) return -1;
+	{	/* detect sector size + data offset via the "CD001" magic at LBA 16 */
+		static const int cs[4] = { 2048, 2352, 2352, 2336 }, co[4] = { 0, 16, 24, 8 };
+		unsigned char b[2352];
+		for (i = 0; i < 4; i++) {
+			DWORD got = 0; LONG hi = 0; unsigned __int64 o = (unsigned __int64)16 * cs[i];
+			LONG lo = (LONG)(o & 0xffffffff); hi = (LONG)(o >> 32);
+			SetFilePointer(f, lo, &hi, FILE_BEGIN);
+			if (!ReadFile(f, b, cs[i], &got, NULL) || got != (DWORD)cs[i]) continue;
+			if (b[co[i]+1]=='C'&&b[co[i]+2]=='D'&&b[co[i]+3]=='0'&&b[co[i]+4]=='0'&&b[co[i]+5]=='1')
+				{ secsz = cs[i]; doff = co[i]; break; }
+		}
+	}
+	if (!secsz) goto rdone;
+	if (!raw_userdata(f, secsz, doff, 16, sec)) goto rdone;
+	rootlba = sec[158] | (sec[159]<<8) | (sec[160]<<16) | ((unsigned)sec[161]<<24);
+	rootsz  = sec[166] | (sec[167]<<8) | (sec[168]<<16) | ((unsigned)sec[169]<<24);
+	nsec = (rootsz + 2047) / 2048;
+	for (s2 = 0; s2 < nsec && !cnflba; s2++) {
+		unsigned off = 0;
+		if (!raw_userdata(f, secsz, doff, rootlba + s2, dir)) goto rdone;
+		while (off < 2048) {
+			unsigned len = dir[off];
+			if (!len) break;
+			if (dir[off+32] >= 10) {
+				const char *nm = (const char *)&dir[off+33];
+				if (nm[0]=='S'&&nm[1]=='Y'&&nm[2]=='S'&&nm[3]=='T'&&nm[4]=='E'&&nm[5]=='M') {
+					cnflba = dir[off+2] | (dir[off+3]<<8) | (dir[off+4]<<16) | ((unsigned)dir[off+5]<<24);
+					break;
+				}
+			}
+			off += len;
+		}
+	}
+	if (!cnflba) goto rdone;
+	if (!raw_userdata(f, secsz, doff, cnflba, sec)) goto rdone;
+	sec[2047] = 0;
+	cnf_to_serial(sec, out);
+	rc = (out[0] && out[1]) ? 0 : -1;
+rdone:
+	CloseHandle(f);
+	return rc;
+}
+
 /* ============================ slot manager ============================ */
 /* X:/Y:/Z: utility partitions = three ~750MB "cartridge slots". A preloaded CHD
  * lives in a slot as ps1game.bin/.cue + a ps1slot.id marker (the disc serial).

@@ -31,6 +31,10 @@
 #include "xbox_gui_settings.h"
 #include "xbox_paths.h"
 
+extern "C" int  xbox_disc_serial(const char *path, char *out);   /* SLUS-00214 etc. */
+extern "C" unsigned char *xbox_cover_decode(const char *path, int *w, int *h);  /* RGBA (stb) */
+extern "C" void xbox_cover_free(unsigned char *px);
+
 extern "C" const char *xbox_gui_run(void *device);
 
 /* GUI audio (xbox_gui_audio.c) */
@@ -161,6 +165,13 @@ static int g_view[MAX_GAMES];    /* filtered indices into g_game_name */
 static int g_nview;
 static int g_active_filter;      /* 0=All, 1=0-9, 2..27 = A..Z */
 static int g_sel, g_top;         /* list selection + scroll window top */
+static char g_game_serial[MAX_GAMES][16];  /* disc serial, read lazily ("" = unread/none) */
+
+/* cover art for the highlighted game (loaded via D3DX, debounced on scroll) */
+static guitex g_cover_img;       /* declared after guitex; see below */
+static int  g_cover_for  = -2;   /* game index the loaded cover belongs to */
+static int  g_cover_want = -2;   /* selection we intend to load */
+static int  g_cover_delay;       /* frames until we load (lets fast scroll settle) */
 
 /* filter gutter */
 #define N_FILT  28               /* All + 0-9 + A..Z */
@@ -523,6 +534,150 @@ static void glow_tex(guitex *g, rect_t r)
 	quad_tex(g, big, COL_GLOW);
 }
 
+/* ---- cover art (D3DX: png/jpg/dds/bmp -> linear texture; serial- then name-keyed) ---- */
+static void release_cover(void)
+{
+	if (g_cover_img.t) { g_cover_img.t->Release(); g_cover_img.t = 0; g_cover_img.w = g_cover_img.h = 0; }
+}
+static const char *const g_cover_ext[] = { ".png", ".jpg", ".jpeg", ".dds", ".bmp" };
+
+/* decode png/jpg/dds/bmp via D3DX into a LINEAR texture (drawn opaque + normalized
+ * by blit_fit so a missing alpha channel / swizzle can't hide it) */
+/* decode (stb_image) -> our own linear A8R8G8B8 texture (same path as the blade
+ * art, which renders correctly -- RXDK's D3DX decodes covers to black). */
+static int load_cover_file(const char *path)
+{
+	int w = 0, h = 0, tw, x, y;
+	unsigned char *px = xbox_cover_decode(path, &w, &h);
+	IDirect3DTexture8 *t = 0; D3DLOCKED_RECT lr;
+	if (!px) return 0;
+	if (w <= 0 || h <= 0 || w > 2048 || h > 2048) { xbox_cover_free(px); return 0; }
+	/* NV2A linear textures need a 64-byte-aligned row pitch (width a multiple of 16
+	 * for 4bpp). Arbitrary cover sizes (e.g. 600px) otherwise hang the GPU when
+	 * sampled. Allocate a 16-aligned width; the UVs use the real width so the few
+	 * padding columns are never drawn. */
+	tw = (w + 15) & ~15;
+	if (FAILED(g_dev->CreateTexture(tw, h, 1, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_MANAGED, &t)) || !t) {
+		xbox_cover_free(px); return 0;
+	}
+	if (SUCCEEDED(t->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < h; y++) {
+			unsigned char *d = (unsigned char *)lr.pBits + y * lr.Pitch;
+			const unsigned char *s = px + y * w * 4;
+			for (x = 0; x < w; x++) {                 /* RGBA -> A8R8G8B8 (BGRA) */
+				d[x*4+0] = s[x*4+2]; d[x*4+1] = s[x*4+1];
+				d[x*4+2] = s[x*4+0]; d[x*4+3] = s[x*4+3];
+			}
+		}
+		t->UnlockRect(0);
+	}
+	xbox_cover_free(px);
+	g_cover_img.t = t; g_cover_img.w = w; g_cover_img.h = h;
+	return 1;
+}
+
+/* rank a cover filename by region vs the configured preference (lower = better) */
+static int region_rank(const char *name)
+{
+	const char *want = g_gui_settings.region == 2 ? "(Europe)" :
+	                   g_gui_settings.region == 1 ? "(Japan)"  : "(USA)";
+	if (strstr(name, want))       return 0;
+	if (strstr(name, "(USA)"))    return 1;
+	if (strstr(name, "(Europe)")) return 2;
+	if (strstr(name, "(Japan)"))  return 3;
+	return 4;
+}
+
+/* most precise: a cover filename containing the disc serial in brackets, e.g.
+ * "Ace Combat 3 - Electrosphere (USA) [SLUS-00972].png" -- robust to name diffs */
+static int cover_by_serial(const char *dir, const char *serial)
+{
+	char pat[300], p[300]; WIN32_FIND_DATA fd; HANDLE h; int e;
+	for (e = 0; e < 5; e++) {
+		sprintf(pat, "%s\\*[%s]*%s", dir, serial, g_cover_ext[e]);
+		h = FindFirstFile(pat, &fd);
+		if (h != INVALID_HANDLE_VALUE) {
+			sprintf(p, "%s\\%s", dir, fd.cFileName); FindClose(h);
+			if (load_cover_file(p)) return 1;
+		}
+	}
+	return 0;
+}
+
+/* cover packs sanitize chars in titles ('->_, :, and Windows-illegal ones); turn
+ * those into the FindFirstFile '?' wildcard so "Tony Hawk's" matches "Tony Hawk_s". */
+static void cover_name_pat(const char *name, char *out)
+{
+	int i;
+	for (i = 0; name[i] && i < 190; i++) {
+		char c = name[i];
+		out[i] = (c=='\'' || c=='\\' || c=='/' || c==':' || c=='*' ||
+		          c=='?'  || c=='"'  || c=='<' || c=='>' || c=='|') ? '?' : c;
+	}
+	out[i] = 0;
+}
+
+/* find the best-region match for "<pat> (Region)...ext" (pat may contain '?') */
+static int cover_match(const char *dir, const char *pat_name)
+{
+	char pat[300], best[300]; WIN32_FIND_DATA fd; HANDLE h; int e, found, bestr;
+	for (e = 0; e < 5; e++) {                            /* exact "<name>.ext" */
+		char p[300];
+		sprintf(pat, "%s\\%s%s", dir, pat_name, g_cover_ext[e]);
+		h = FindFirstFile(pat, &fd);
+		if (h != INVALID_HANDLE_VALUE) { sprintf(p, "%s\\%s", dir, fd.cFileName); FindClose(h); if (load_cover_file(p)) return 1; }
+	}
+	for (e = 0; e < 5; e++) {                            /* "<name> (Region)...ext" */
+		found = 0; bestr = 99;
+		sprintf(pat, "%s\\%s (*%s", dir, pat_name, g_cover_ext[e]);
+		h = FindFirstFile(pat, &fd);
+		if (h != INVALID_HANDLE_VALUE) {
+			do {
+				int r = region_rank(fd.cFileName);
+				if (r < bestr) { bestr = r; sprintf(best, "%s\\%s", dir, fd.cFileName); found = 1; if (!r) break; }
+			} while (FindNextFile(h, &fd));
+			FindClose(h);
+		}
+		if (found && load_cover_file(best)) return 1;
+	}
+	return 0;
+}
+
+static int cover_by_name(const char *dir, const char *name)
+{
+	char nm[192];
+	cover_name_pat(name, nm);
+	return cover_match(dir, nm);
+}
+
+static void load_cover_for_game(int gi)
+{
+	release_cover();
+	if (gi < 0 || gi >= g_ngames) return;
+	if (!g_game_serial[gi][0])
+		if (xbox_disc_serial(g_game_path[gi], g_game_serial[gi]) != 0)
+			g_game_serial[gi][0] = 0;
+	if (g_game_serial[gi][0]) {                                  /* 1. by [serial] in filename */
+		if (cover_by_serial(g_path_covers, g_game_serial[gi])) return;
+		if (cover_by_serial("D:\\covers",   g_game_serial[gi])) return;
+	}
+	if (cover_by_name(g_path_covers, g_game_name[gi])) return;   /* 2. by title (+region) */
+	cover_by_name("D:\\covers", g_game_name[gi]);
+}
+static void blit_fit(guitex *g, rect_t area)            /* draw aspect-fit + centered in area */
+{
+	int iw, ih, sw, sh; rect_t r;
+	if (!g || !g->t) return;
+	iw = g->w; ih = g->h; sw = area.w; sh = area.h;
+	if (iw * sh > ih * sw) sh = ih * sw / iw; else sw = iw * sh / ih;
+	r.x = area.x + (area.w - sw)/2; r.y = area.y + (area.h - sh)/2; r.w = sw; r.h = sh;
+	/* linear (FILTER_NONE) cover -> pixel-space texcoords. Opaque: covers are full
+	 * rectangles and a missing alpha channel (alpha 0) would blend to invisible. */
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	quad_tex(g, r, 0xffffffff);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+}
+
 /* load an uncompressed A8R8G8B8 .dds (128-byte header) into a linear texture.
  * DDS A8R8G8B8 and D3DFMT_A8R8G8B8 share byte order (BGRA), so rows copy direct. */
 static int load_dds(const char *path, guitex *out)
@@ -658,6 +813,10 @@ static void render_main(int focus)
 	else rpanel(g_list, COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb, g_h/36);
 	if (g_tx_cover.t) quad_tex(&g_tx_cover, g_cover, 0xffffffff);
 	else rpanel(g_cover, COL_PANEL, COL_PANEL_BRD, bb, g_h/36);
+	if (g_cover_img.t) {                               /* loaded cover, aspect-fit inside the frame */
+		int cm = g_w / 40;
+		blit_fit(&g_cover_img, R(g_cover.x + cm, g_cover.y + cm, g_cover.w - 2*cm, g_cover.h - 2*cm));
+	}
 	if (g_tx_title.t) quad_tex(&g_tx_title, g_title, 0xffffffff);   /* backing plate behind the title text */
 
 	/* list selection highlight + scrollbar */
@@ -719,8 +878,9 @@ static void render_main(int focus)
 		label(tx, g_title.y + (g_title.h - tfh)/2, gn, (unsigned)tfh, COL_TEXT, 0);
 	}
 
-	/* cover-art placeholder, centered in the cover (image loading comes later) */
-	label(g_cover.x, g_cover.y + (g_cover.h - (int)(g_h/18)) / 2, "Cover Art", (unsigned)(g_h/18), COL_TEXT_DIM, g_cover.w);
+	/* cover-art placeholder only when no cover image is loaded */
+	if (!g_cover_img.t)
+		label(g_cover.x, g_cover.y + (g_cover.h - (int)(g_h/18)) / 2, "Cover Art", (unsigned)(g_h/18), COL_TEXT_DIM, g_cover.w);
 }
 
 /* pass 2: filter gutter (dropdown under the filter box) */
@@ -1121,6 +1281,16 @@ extern "C" const char *xbox_gui_run(void *device)
 					if (dir >= 0 && g_nbr[focus][dir] >= 0) focus = g_nbr[focus][dir];
 				}
 				if (pressed & XINPUT_GAMEPAD_START) return launch_sel();
+			}
+		}
+
+		/* cover art for the highlighted game, debounced so fast scrolling doesn't
+		 * thrash the D3DX loader / disc-serial reads */
+		{
+			int gi = (g_nview > 0) ? g_view[g_sel] : -1;
+			if (gi != g_cover_want) { g_cover_want = gi; g_cover_delay = 6; }
+			else if (g_cover_delay > 0 && --g_cover_delay == 0 && g_cover_for != gi) {
+				load_cover_for_game(gi); g_cover_for = gi;
 			}
 		}
 

@@ -19,6 +19,13 @@
     <ClCompile Include="xbox_chd.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
+    <ClCompile Include="xbox_cover.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="third_party\lodepng\lodepng.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PreprocessorDefinitions>LODEPNG_NO_COMPILE_DISK;LODEPNG_NO_COMPILE_ENCODER;LODEPNG_NO_COMPILE_CPP;LODEPNG_NO_COMPILE_ANCILLARY_CHUNKS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="xbox_gui_audio.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
