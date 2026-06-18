@@ -177,7 +177,7 @@ static unsigned short conv15(unsigned short t)
  * (128+ misses/frame in menus -> re-decoding every page every frame -> ~4fps). */
 /* Three caches, shared LRU clock:
  *  g_tc   -> 16bpp expanded pool (xbox_dx8_tex_slots), key=(tpage,clut): mode-2/3
- *            (15-bit direct) and, on 128MB / no P8 pool, ALL modes (fallback).
+ *            (15-bit direct), paletted overflow, and ALL modes if no P8 pool exists.
  *  g_idxc -> P8 INDEX pool (xbox_dx8_idx_slots), key=TEXPAGE: 4/8-bit index data.
  *  g_palc -> CLUT PALETTE pool (xbox_dx8_pal_slots), key=CLUT: shared across indexes.
  * Decoupling index (texpage) from palette (clut) means one index texture serves many
@@ -329,7 +329,7 @@ static int get_pal_slot(uint32_t clut, int mode)
 
 static int g_pal_enable = 1;   /* paletted rendering on */
 
-/* dispatch: 4/8-bit -> decoupled index+palette pools (64MB); else 16bpp expansion. */
+/* dispatch: 4/8-bit -> decoupled index+palette pools; else 16bpp expansion. */
 static int get_texture(uint32_t tpage, uint32_t clut)
 {
 	int mode = (tpage >> 7) & 3;

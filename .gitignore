@@ -57,6 +57,7 @@ gp0*.txt
 *_console.txt
 *_err.txt
 biostrace*.txt
+xemu-*.png
 
 # ---- Visual Studio / Windows junk ----
 .vs/

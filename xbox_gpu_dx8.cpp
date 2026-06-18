@@ -94,10 +94,10 @@ static void set_ortho(void)
 	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
 }
 
-/* Texture cache slots. 16-bit textures are 128KB each:
- *   256 slots = 32MB (fits a stock 64MB console alongside everything else)
- *   512 slots = 64MB (only on a 128MB-modded console + 128MB-aware BIOS)
- * The actual count is chosen at runtime from the RAM the kernel reports. */
+/* 16bpp FALLBACK texture pool (A1R5G5B5, 128KB/slot): backs 15-bit direct-color
+ * texpages and absorbs paletted overflow. Sized at runtime from the RAM the kernel
+ * reports -- ~104 slots (13MB) on a 64MB console, ~296 in the upper bank (37MB) on
+ * a 128MB console. TEX_POOL_N is the hard ceiling. */
 #define TEX_POOL_N 512
 static IDirect3DTexture8 *g_texpool[TEX_POOL_N];
 static int g_texpool_n;
@@ -109,11 +109,11 @@ static int g_ram_mb;                             /* DIAG: total physical RAM the
 static int g_upper_ok;                           /* DIAG: a probe alloc reached the upper bank */
 static int g_phys_lo_mb = -1, g_phys_hi_mb = -1; /* DIAG: physaddr range of the texture pool */
 
-/* PALETTED pool (64MB path): PS1 4/8-bit texpages stored as swizzled D3DFMT_P8
- * INDEX textures (64KB = half of 16bpp) + one hardware palette per slot built from
- * the CLUT. 2x more textures fit in the same RAM -> far less cache thrash on a
- * stock 64MB console (where the 16bpp pool was evicting 40-90 texpages/frame).
- * Only created on 64MB; on 128MB g_idxpool_n stays 0 and everything uses 16bpp. */
+/* PALETTED pool (PRIMARY cache, BOTH console types): PS1 4/8-bit texpages stored
+ * as swizzled D3DFMT_P8 INDEX textures (64KB = half of 16bpp) + a separate pool of
+ * hardware palettes built from the CLUT. 2x more textures fit in the same RAM ->
+ * far less cache thrash (the old all-16bpp pool evicted 40-90 texpages/frame). The
+ * 16bpp pool above is the 15-bit-direct + paletted-overflow fallback. */
 #define IDX_POOL_N 192   /* working set is ~30-60 texpages; 192 is ample + frees ~8MB for the JIT */
 static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
 static int g_idxpool_n;

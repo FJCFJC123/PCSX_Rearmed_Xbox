@@ -37,15 +37,10 @@ a fixed 64 MB (or 128 MB-modded) console.
 
 | Component | Original Xbox | Relevance |
 |-----------|---------------|-----------|
-| CPU | Intel Pentium III "Coppermine", 733 MHz | x86 host for Lightrec's existing dynarec; **SSE1 only, no SSE2** |
+| CPU | Intel Pentium III "Coppermine", 733 MHz | x86 host for Lightrec's existing dynarec |
 | RAM | 64 MB unified (128 MB on RAM-modded consoles) | Texture cache + JIT + fast-mem all share this budget |
 | GPU | NVIDIA NV2A (fixed-function + shaders, DirectX 8 era) | Rasterizes PS1 geometry directly via D3D8 |
 | Privilege | Code runs in **ring 0** | Lets us patch the kernel and edit page tables |
-
-The "no SSE2" constraint is real and load-bearing: any third-party code with an
-SSE2 fast path (for example stb_image's JPEG IDCT) must have it disabled or it
-executes an illegal instruction and hangs the console. The project is compiled
-with `/arch:SSE`.
 
 ---
 
@@ -64,7 +59,7 @@ with `/arch:SSE`.
    |  - gpulib command parser          |   |  - audio (DirectSound)      |
    +-----------------------------------+   |  - input (XInput)           |
                      |                     |  - file I/O, memcards       |
-                     v                     |  - CHD extract, fast-mem    |
+                     v                     |  - CHD decode, fast-mem     |
    +-----------------------------------+   |  - front-end GUI            |
    |  gpulib -> xbox_gpu_dx8_glue.c    |-->|  - xbox_gpu_dx8.cpp (NV2A)  |
    |  (GP0 stream -> dx8_vert batches) |   +-----------------------------+
@@ -111,7 +106,7 @@ without clashing, so the renderer is divided into:
 - **Key preprocessor defines:** `XBOX;_XBOX;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;`
   `LIGHTREC_CODE_INV=1;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0` plus the
   libchdr/LZMA single-thread flags (`_7ZIP_ST;Z7_ST;Z7_NO_LARGE_PAGES`).
-- **Instruction set:** `/arch:SSE` (SSE1, never SSE2 - see hardware notes).
+- **Instruction set:** `/arch:SSE`.
 
 ### Command line
 
@@ -213,39 +208,49 @@ bytes of the resolved function (following the import thunk if present), clears
 simply finds nothing and no-ops, so it is safe on stock consoles. (Credit:
 grimdoomer's Halo 2 HD technique.)
 
-### 2. Texture cache in the upper 64 MB bank
+### 2. Memory mapping and the texture cache
 
-A fixed pool of 256x256 textures is allocated **once** at init (the NV2A cannot
-create textures mid-scene). At 16 bpp each slot is 128 KB:
+All texture pools are allocated **once** at init (the NV2A cannot create textures
+mid-scene) and sized at runtime from the RAM the kernel reports. The same caching
+strategy runs on both console types; only the memory budget differs.
 
-- **256 slots = 32 MB** on a stock 64 MB console, or
-- **512 slots = 64 MB** on a 128 MB console (with a 128 MB-aware BIOS).
+**Stock 64 MB console.** RAM is tight - the pools are sized to leave roughly 8 MB
+of headroom for the Lightrec JIT during area loads (running out at 63/64 MB used
+was a freeze). Everything lives in the single low bank.
 
-On a 128 MB console the texture headers and their pixel buffers are placed in the
-upper 64 MB bank (via the cap patch above), leaving the lower 64 MB for the core,
-the JIT, and audio. The slot count is chosen at runtime from the RAM the kernel
-reports.
+**128 MB (RAM-modded) console.** The kernel's 64 MB contiguous-allocation cap is
+lifted (see the previous section) and the entire 16 bpp pool is placed in the
+**upper 64 MB bank**, which the NV2A samples fine. That keeps the low 64 MB - the
+only memory the audio DMA can reach - free for the core, the JIT, and the
+DirectSound buffer. The extra room is spent on a much larger fallback pool, not a
+different code path.
 
-### 3. Paletted texture cache with hardware CLUT palettes (64 MB path)
+Two cooperating caches do the work on **both** consoles:
 
-On a stock 64 MB console the 16 bpp pool thrashes badly (evicting 40-90 texture
-pages per frame). The fix exploits the NV2A's hardware palette support:
+- **Paletted CLUT cache (primary).** PS1 4-/8-bit texture pages are stored as
+  **swizzled P8 index textures** (64 KB each - half the size of a 16 bpp
+  expansion), keyed on the texpage. Palettes are a **separate** pool of hardware
+  CLUTs, keyed on the PS1 CLUT and **shared** across every index texture that uses
+  it. Decoupling the two means one index texture can serve many palettes and one
+  palette many index textures, roughly doubling the working set that fits in a
+  given amount of RAM. Hardware palettes are the scarce NV2A resource (~384
+  distinct palette objects froze the console), so the palette pool is a
+  cross-frame cache of **320** entries while the glue caps **distinct palettes
+  bound per frame at 192**, under the per-frame NV2A ceiling. The index pool holds
+  **192** texture pages. Paletted primitives use normalized UVs (a swizzled-texture
+  requirement).
 
-- PS1 4-/8-bit texture pages are stored as **swizzled P8 index textures** (64 KB
-  each - half the size of the 16 bpp expansion), keyed on texpage.
-- Palettes are a **separate small pool** of hardware CLUTs, keyed on the PS1 CLUT
-  and **shared** across every index texture that uses it.
+- **16 bpp fallback pool.** A pool of 256x256 **A1R5G5B5** textures (128 KB each)
+  handles 15-bit direct-color pages and absorbs paletted overflow (heavy-CLUT
+  scenes). On 64 MB it is small (about 104 slots / 13 MB); on 128 MB it is the
+  generous upper-bank pool (about 296 slots / 37 MB) that drives the fallback miss
+  rate close to zero. An eviction guard skips any primitive that still cannot be
+  cached rather than risk a freeze.
 
-Decoupling the two pools means one index texture can serve many palettes and one
-palette many index textures, roughly doubling the working set that fits in the
-same RAM. Hardware palettes are the scarce NV2A resource: ~384 distinct palette
-objects froze the console, so the pool is capped at **320** entries (a
-cross-frame cache for camera-revisit hits) while the glue caps **distinct
-palettes bound per frame at 192**, staying under the ~256/frame NV2A ceiling.
-Paletted primitives use normalized UVs (a swizzled-texture requirement). On a
-128 MB console this path is disabled and everything uses the 16 bpp pool.
+This is what tamed the cache thrash the original all-16 bpp design suffered (PS1
+texture pages evicting dozens of times per frame).
 
-### 4. PTE-aliased mirrored RAM for Lightrec "fast memory"
+### 3. PTE-aliased mirrored RAM for Lightrec "fast memory"
 
 Lightrec runs fastest when the PS1's 2 MB RAM is mapped four times contiguously
 (the PS1 address mirrors), letting generated code skip per-access bounds
@@ -261,7 +266,7 @@ the platform layer does it by hand:
 If any safety check fails it returns a negative status and the caller falls back
 to the normal allocator - no crash, no kernel corruption.
 
-### 5. Wall-clock frame limiter
+### 4. Wall-clock frame limiter
 
 Timing is driven by a **wall clock**, not by audio. On real 733 MHz hardware
 Lightrec runs faster than realtime, so emulated time must be paced to a real-time
@@ -273,17 +278,21 @@ interlace-independent. `QueryPerformanceCounter` was rejected (a slow trapping
 ACPI read that craters FPS when spun on) and so was audio-driven throttling
 (disengages during sparse-audio gameplay and lets emulated time free-run).
 
-### 6. CHD support via pre-extraction
+### 5. CHD support (live decode, optional preload)
 
-Rather than decode CHD hunks live (a CPU tax the 733 MHz console can't spare),
-a `.chd` is decompressed once to a raw `.bin` + generated `.cue` and booted
-through the normal cdriso path. libchdr (with LZMA + zlib) is fed a Win32-backed
-`core_file` because RXDK's CRT can't `fopen` disc files. Extracted discs land in
-serial-keyed cache slots on the utility partitions (X/Y/Z), with quick-boot if a
-disc is already present; if no utility partition is usable, it falls back to live
-decode so the game still boots.
+Compressed `.chd` discs are supported two ways. The default is **live decode**:
+libchdr decompresses hunks on demand through the normal cdriso path. In practice
+this does not meaningfully tax the 733 MHz CPU, so it is the recommended mode and
+needs no scratch space. libchdr (with LZMA + zlib) is fed a Win32-backed
+`core_file` because RXDK's CRT can't `fopen` disc files.
 
-### 7. Platform glue
+For the lowest possible per-frame CPU overhead there is an optional **preload**
+mode: the disc is decompressed once to a raw `.bin` + generated `.cue` in a
+serial-keyed slot on a utility partition (X/Y/Z), with quick-boot if it is already
+there, then booted uncompressed. If no utility partition is usable, preload falls
+back to live decode so the game still boots.
+
+### 6. Platform glue
 
 - **Audio:** DirectSound (Xbox C-style API), SPU mixed synchronously on the
   emulation thread so the frame limiter paces sound with motion.
@@ -343,7 +352,7 @@ xbox_gpu_dx8_glue.c     gpulib GP0 stream -> transformed vertex batches
 xbox_dx8.h              C ABI between the glue and the backend
 xbox_fastmem.c          PTE-aliased 4x-mirrored PS1 RAM for Lightrec
 xbox_frametime.c        Wall-clock frame limiter (GetTickCount + spin)
-xbox_chd.c              CHD -> .bin/.cue pre-extraction + utility-slot manager
+xbox_chd.c              CHD live decode + optional .bin/.cue preload to a slot
 xbox_cover.c            Cover decode (lodepng PNG / stb JPG-BMP)
 xbox_gui.cpp            Front-end GUI, cover matching, layout
 xbox_sound.c            DirectSound output
