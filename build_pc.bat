@@ -10,7 +10,7 @@ set OUT=%TEMP%\pcobj
 if not exist "%OUT%" mkdir "%OUT%"
 del /q "%OUT%\*.obj" >nul 2>&1
 
-set INC=/I "%PR%\libpcsxcore" /I "%PR%\libpcsxcore\new_dynarec" /I "%PR%\include" /I "%PR%" /I "%PR%\plugins\gpulib" /I "%PR%\plugins\gpu_unai" /I "%PR%\plugins\dfsound" /I "%PR%\frontend" /I "%ROOT%\third_party\lightning\include" /I "%ROOT%\third_party\lightrec" /I "%ROOT%\third_party\lightrec\tlsf" /I "%ROOT%\third_party\xbox_shim"
+set INC=/I "%PR%\libpcsxcore" /I "%PR%\libpcsxcore\new_dynarec" /I "%PR%\include" /I "%PR%" /I "%PR%\plugins\gpulib" /I "%PR%\plugins\gpu_unai" /I "%PR%\plugins\dfsound" /I "%PR%\frontend" /I "%ROOT%\xbox" /I "%ROOT%\third_party\zlib" /I "%ROOT%\third_party\lightning\include" /I "%ROOT%\third_party\lightrec" /I "%ROOT%\third_party\lightrec\tlsf" /I "%ROOT%\third_party\xbox_shim"
 set DEFS=-DNDEBUG -DPS1_DEBUG -DP_HAVE_MMAP=0 -DP_HAVE_POSIX_MEMALIGN=0 -DLIGHTREC -DLIGHTREC_STATIC -DLIGHTREC_CUSTOM_MAP=0 -DLIGHTREC_CODE_INV=1 -DLIGHTREC_ENABLE_THREADED_COMPILER=0 -DLIGHTREC_ENABLE_DISASSEMBLER=0 -DLIGHTREC_NO_DEBUG=1
 set GPUDEFS=-DGPU_UNAI -DREARMED -DUSE_GPULIB=1 -DGPU_UNAI_NO_OLD
 set FI=/FI "%ROOT%\third_party\lightning_compat\xbox_lightning_compat.h"
@@ -31,6 +31,8 @@ echo === gpu (gpulib + gpu_unai) ===
 %CC% %GPUDEFS% /TP "%PR%\plugins\gpu_unai\gpulib_if.cpp" || goto :err
 echo === dfsound (software SPU) ===
 for %%f in (spu dma freeze registers) do %CC% /TC "%PR%\plugins\dfsound\%%f.c" || goto :err
+echo === zlib (inflate for compressed CD) ===
+for %%f in (adler32 crc32 inffast inflate inftrees zutil) do %CC% /TC "%ROOT%\third_party\zlib\%%f.c" || goto :err
 echo === portable glue (shared with Xbox) ===
 for %%f in (pcsx_stubs lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
 for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err
