@@ -32,7 +32,8 @@ echo === gpu (gpulib + gpu_unai) ===
 echo === dfsound (software SPU) ===
 for %%f in (spu dma freeze registers) do %CC% /TC "%PR%\plugins\dfsound\%%f.c" || goto :err
 echo === portable glue (shared with Xbox) ===
-for %%f in (pcsx_stubs xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
+for %%f in (pcsx_stubs lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
+for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err
 echo === PC frontend + host glue + sound ===
 %CC% %GPUDEFS% /TC "%ROOT%\pc\pc_frontend.c" || goto :err
 %CC% /TC "%ROOT%\pc\pc_sound.c" || goto :err

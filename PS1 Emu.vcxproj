@@ -12,21 +12,21 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="xbox_gui.cpp" />
-    <ClCompile Include="xbox_paths.c">
+    <ClCompile Include="xbox\xbox_gui.cpp" />
+    <ClCompile Include="xbox\xbox_paths.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="xbox_chd.c">
+    <ClCompile Include="xbox\xbox_chd.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
-    <ClCompile Include="xbox_cover.c">
+    <ClCompile Include="xbox\xbox_cover.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClCompile Include="third_party\lodepng\lodepng.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>LODEPNG_NO_COMPILE_DISK;LODEPNG_NO_COMPILE_ENCODER;LODEPNG_NO_COMPILE_CPP;LODEPNG_NO_COMPILE_ANCILLARY_CHUNKS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_gui_audio.c">
+    <ClCompile Include="xbox\xbox_gui_audio.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <!-- CHD support: zlib (inflate), libchdr, LZMA SDK, zstd shim -->
@@ -47,7 +47,7 @@
     <ClCompile Include="third_party\libchdr\src\libchdr_cdrom.c"><CompileAs>CompileAsC</CompileAs></ClCompile>
     <ClCompile Include="third_party\libchdr\src\libchdr_flac.c"><CompileAs>CompileAsC</CompileAs></ClCompile>
     <ClCompile Include="third_party\libchdr\src\libchdr_chd.c"><CompileAs>CompileAsC</CompileAs></ClCompile>
-    <ClCompile Include="xbox_crt_shim.c">
+    <ClCompile Include="xbox\xbox_crt_shim.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
     <ClCompile Include="third_party\lightning\lib\lightning.c">
@@ -233,7 +233,7 @@
     </ClCompile>
     <ClCompile Include="third_party\pcsx_rearmed\libpcsxcore\sio.c">
       <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox_fileio.h</ForcedIncludeFiles>
+      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="third_party\pcsx_rearmed\libpcsxcore\pad.c">
@@ -241,36 +241,36 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_input.c">
+    <ClCompile Include="xbox\xbox_input.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_frametime.c">
+    <ClCompile Include="xbox\xbox_frametime.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_cdra.c">
+    <ClCompile Include="xbox\xbox_cdra.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="third_party\pcsx_rearmed\libpcsxcore\cdriso.c">
       <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox_fileio.h</ForcedIncludeFiles>
+      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;HAVE_CHD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="third_party\pcsx_rearmed\libpcsxcore\ppf.c">
       <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox_fileio.h</ForcedIncludeFiles>
+      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_file.c">
+    <ClCompile Include="xbox\xbox_file.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_mcd.c">
+    <ClCompile Include="xbox\xbox_mcd.c">
       <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox_fileio.h</ForcedIncludeFiles>
+      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <!-- ===== Audio: dfsound software SPU + Xbox DirectSound backend ===== -->
@@ -299,16 +299,16 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_spu_wire.c">
+    <ClCompile Include="xbox\xbox_spu_wire.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_sound.c">
+    <ClCompile Include="xbox\xbox_sound.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_fastmem.c">
+    <ClCompile Include="xbox\xbox_fastmem.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
@@ -324,20 +324,20 @@
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;GPU_UNAI;REARMED;USE_GPULIB=1;GPU_UNAI_NO_OLD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <!-- DX8 hardware renderer (replaces gpu_unai + software vout) -->
-    <ClCompile Include="xbox_gpu_dx8.cpp">
+    <ClCompile Include="xbox\xbox_gpu_dx8.cpp">
       <CompileAs>CompileAsCpp</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_gpu_dx8_glue.c">
+    <ClCompile Include="xbox\xbox_gpu_dx8_glue.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;REARMED;USE_GPULIB=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_gpu_funcs.c">
+    <ClCompile Include="xbox\xbox_gpu_funcs.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="xbox_gpu_glue.c">
+    <ClCompile Include="xbox\xbox_gpu_glue.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;GPU_UNAI;REARMED;USE_GPULIB=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -401,7 +401,7 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <IncludePath>$(ProjectDir)third_party\xbox_shim;$(ProjectDir)third_party\lightning\include;$(ProjectDir)third_party\lightrec;$(ProjectDir)third_party\lightrec\tlsf;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore\new_dynarec;$(ProjectDir)third_party\pcsx_rearmed\include;$(ProjectDir)third_party\pcsx_rearmed;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpulib;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpu_unai;$(ProjectDir)third_party\pcsx_rearmed\plugins\dfsound;$(ProjectDir)third_party\pcsx_rearmed\frontend;$(VC_IncludePath);$(RXDK_LIBS)include</IncludePath>
+    <IncludePath>$(ProjectDir)xbox;$(ProjectDir)third_party\stb;$(ProjectDir)third_party\xbox_shim;$(ProjectDir)third_party\lightning\include;$(ProjectDir)third_party\lightrec;$(ProjectDir)third_party\lightrec\tlsf;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore\new_dynarec;$(ProjectDir)third_party\pcsx_rearmed\include;$(ProjectDir)third_party\pcsx_rearmed;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpulib;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpu_unai;$(ProjectDir)third_party\pcsx_rearmed\plugins\dfsound;$(ProjectDir)third_party\pcsx_rearmed\frontend;$(VC_IncludePath);$(RXDK_LIBS)include</IncludePath>
     <ExternalIncludePath>$(RXDK_LIBS)include</ExternalIncludePath>
     <LibraryWPath />
     <SourcePath />
@@ -412,7 +412,7 @@
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <IncludePath>$(ProjectDir)third_party\zlib;$(ProjectDir)third_party\libchdr\include;$(ProjectDir)third_party\lzma\include;$(ProjectDir)third_party\zstd_shim;$(ProjectDir)third_party\xbox_shim;$(ProjectDir)third_party\lightning\include;$(ProjectDir)third_party\lightrec;$(ProjectDir)third_party\lightrec\tlsf;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore\new_dynarec;$(ProjectDir)third_party\pcsx_rearmed\include;$(ProjectDir)third_party\pcsx_rearmed;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpulib;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpu_unai;$(ProjectDir)third_party\pcsx_rearmed\plugins\dfsound;$(ProjectDir)third_party\pcsx_rearmed\frontend;$(VC_IncludePath);$(RXDK_LIBS)include</IncludePath>
+    <IncludePath>$(ProjectDir)xbox;$(ProjectDir)third_party\stb;$(ProjectDir)third_party\zlib;$(ProjectDir)third_party\libchdr\include;$(ProjectDir)third_party\lzma\include;$(ProjectDir)third_party\zstd_shim;$(ProjectDir)third_party\xbox_shim;$(ProjectDir)third_party\lightning\include;$(ProjectDir)third_party\lightrec;$(ProjectDir)third_party\lightrec\tlsf;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore;$(ProjectDir)third_party\pcsx_rearmed\libpcsxcore\new_dynarec;$(ProjectDir)third_party\pcsx_rearmed\include;$(ProjectDir)third_party\pcsx_rearmed;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpulib;$(ProjectDir)third_party\pcsx_rearmed\plugins\gpu_unai;$(ProjectDir)third_party\pcsx_rearmed\plugins\dfsound;$(ProjectDir)third_party\pcsx_rearmed\frontend;$(VC_IncludePath);$(RXDK_LIBS)include</IncludePath>
     <ExternalIncludePath>$(RXDK_LIBS)include</ExternalIncludePath>
     <LibraryWPath />
     <SourcePath />
