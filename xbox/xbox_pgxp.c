@@ -34,8 +34,9 @@ int g_pgxp_mode = PGXP_OFF;
 static pgxp_value *s_vcache;
 
 /* tolerance (px) between precise and integer coords before a cache hit is
- * trusted; < 0 disables the check (accept any value-matched hit). */
-static const float s_tolerance = -1.0f;
+ * trusted; < 0 disables the check. A value-matched hit is already ~exact, so this
+ * is a cheap guard against gross cross-frame staleness. */
+static const float s_tolerance = 2.0f;
 
 static unsigned int vc_index(unsigned int sxy)
 {
@@ -129,6 +130,11 @@ int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow)
 
 	*ox = px;
 	*oy = py;
-	*ow = (e->z > 0.0f) ? (e->z / PGXP_MAX_Z) : (1.0f / PGXP_MAX_Z);
+	/* The vertex cache is keyed on SXY, so its Z is depth-ambiguous (two vertices
+	 * can project to the same pixel at different depths). Using it for perspective
+	 * W causes warping / vortex / geometry blow-ups, so the GEOMETRY tier is
+	 * de-wobble only: precise X/Y, affine textures (w = 1). Perspective W comes from
+	 * the address-matched path added in MEMORY mode, where the Z is reliable. */
+	*ow = 1.0f;
 	return 1;
 }
