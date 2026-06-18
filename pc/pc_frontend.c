@@ -18,10 +18,22 @@
 #include "psxcommon.h"
 #include "r3000a.h"
 #include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; PSX_GPU_STATUS_* */
+#include "xbox_gui_settings.h"
 
 extern void xbox_gpu_wire(void);
 extern int  cdra_init(void);
 extern void xbox_spu_wire(void);
+
+/* The front-end GUI (and its g_gui_settings definition) is Xbox-only; this PC
+ * harness defines the object itself with debug-friendly defaults. Field order
+ * matches xbox_gui_settings.h: full volume, live CD decode (no X/Y/Z on PC). */
+xbox_gui_settings_t g_gui_settings = {
+	1,            /* valid */
+	0, 0, 0, 0,   /* cpu_interp, use_hle, region, fast_boot */
+	100, 0, 0, 0, /* volume, reverb, interp, xa_pitch */
+	0, 0,         /* xa_audio, cd_audio */
+	0, 0, 1, 0    /* master_clock, diag_overlay, chd_live, gui_sfx */
+};
 
 #define WIN_W 640
 #define WIN_H 480
