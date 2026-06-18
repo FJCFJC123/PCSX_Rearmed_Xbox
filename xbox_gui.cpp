@@ -79,6 +79,7 @@ static int               g_pad_inited;
  * (transparent center). Loaded from D:\gui\*.dds; flat-quad fallback if absent. */
 struct guitex { IDirect3DTexture8 *t; int w, h; };
 static guitex g_tx_outer, g_tx_filter, g_tx_cover, g_tx_dir, g_tx_title, g_tx_btn[3];
+static guitex g_tx_filter_h, g_tx_dir_h;   /* on-hover (focused) versions of filter + list */
 static int    g_tex_loaded;
 
 /* focusable elements on the main screen */
@@ -367,11 +368,11 @@ static void gui_layout(int W, int H)
 	int m    = W / 26;                   /* content margin: even gap inside the full-screen blade */
 	g_frame  = R(m, m, W - 2*m, H - 2*m);
 
-	int ins  = W / 18;                   /* wider inset -> smaller buttons, even spacing to the frame */
-	int bgap = W / 36;
+	int ins  = W / 20;                   /* inset from frame; keeps buttons clear of the border glow */
+	int bgap = W / 64;                   /* tighter gaps -> wider buttons so labels fit the art */
 	int availw = g_frame.w - 2*ins;
 	int bw   = (availw - 2*bgap) / 3;
-	int bh   = H / 11;                   /* shorter buttons */
+	int bh   = H / 10;                   /* a touch taller */
 	int top  = g_frame.y + H / 22;
 	int row2 = top + bh + H / 24;
 
@@ -385,26 +386,24 @@ static void gui_layout(int W, int H)
 	g_btn[3] = R(colx1, row2, bw, bh);       /* Xbox Settings */
 	g_btn[4] = R(colx2, row2, bw, bh);       /* Directory Setup */
 
-	/* browser column (filter + list) extends left of the System button so longer
-	 * game names have room; right edge stays aligned with System's right edge. */
-	/* browser column aligned with the System button (no left overhang -> clears the
-	 * left blade border); extra bottom clearance keeps it off the bottom blade. */
 	int botm  = H / 14;
 	int browx = colx0;
-	int broww = bw;
-	g_filter = R(browx, row2, broww, H / 15);
-	int listy = g_filter.y + g_filter.h + H / 12;   /* room for the "Game Directory" header */
-	g_list   = R(browx, listy, broww, g_frame.y + g_frame.h - listy - botm);
 
-	/* right column: title strip above a slightly-smaller cover (pulled in off the
-	 * right + bottom blade borders). */
-	int covx = colx1;
-	int covw = (colx2 + bw) - colx1 - W/40;
-	int th     = H / 16;
-	int titley = row2 + bh + H / 40;
-	g_title  = R(covx, titley, covw, th);
-	int covy = titley + th + H / 60;
-	g_cover  = R(covx, covy, covw, g_frame.y + g_frame.h - covy - botm);
+	/* right column: a SQUARE cover anchored to the right inset (System..Audio right
+	 * edge), grown up into the space freed by the removed title strip and down to
+	 * the bottom clearance. Its height defines the square's side. */
+	int coverbot = g_frame.y + g_frame.h - botm;
+	int covertop = row2 + bh + H / 40;          /* just below the second button row */
+	int covside  = coverbot - covertop;
+	g_cover = R((colx2 + bw) - covside, covertop, covside, covside);
+	g_title = R(0, 0, 0, 0);                     /* title strip removed */
+
+	/* browser column: filter stays compact; the game list widens to fill everything
+	 * left of the cover so long names have room. */
+	g_filter = R(browx, row2, bw, H / 15);
+	int listy = g_filter.y + g_filter.h + H / 12;   /* room for the "Game Directory" header */
+	int listw = (g_cover.x - W / 40) - browx;
+	g_list   = R(browx, listy, listw, coverbot - listy);
 }
 
 /* spatial neighbors per focus: [0]=Up [1]=Down [2]=Left [3]=Right, -1 = none */
@@ -807,17 +806,25 @@ static void render_main(int focus)
 		if (g_tx_btn[0].t) quad_tex(f ? &g_tx_btn[1] : &g_tx_btn[0], g_btn[i], 0xffffffff);
 		else rpanel(g_btn[i], f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb, g_h/40);
 	}
-	if (g_tx_filter.t) { if (focus == F_FILT) glow_tex(&g_tx_filter, g_filter); quad_tex(&g_tx_filter, g_filter, 0xffffffff); }
+	/* filter + list swap to their on-hover art when focused (like the buttons),
+	 * instead of the real-time synthesized green glow. */
+	if (g_tx_filter.t) quad_tex(focus == F_FILT && g_tx_filter_h.t ? &g_tx_filter_h : &g_tx_filter, g_filter, 0xffffffff);
 	else rpanel(g_filter, COL_PANEL, focus == F_FILT ? COL_FOCUS : COL_PANEL_BRD, bb, g_h/44);
-	if (g_tx_dir.t)    { if (focus == F_LIST) glow_tex(&g_tx_dir, g_list);    quad_tex(&g_tx_dir, g_list, 0xffffffff); }
+	if (g_tx_dir.t)    quad_tex(focus == F_LIST && g_tx_dir_h.t ? &g_tx_dir_h : &g_tx_dir, g_list, 0xffffffff);
 	else rpanel(g_list, COL_PANEL, focus == F_LIST ? COL_FOCUS : COL_PANEL_BRD, bb, g_h/36);
-	if (g_tx_cover.t) quad_tex(&g_tx_cover, g_cover, 0xffffffff);
-	else rpanel(g_cover, COL_PANEL, COL_PANEL_BRD, bb, g_h/36);
-	if (g_cover_img.t) {                               /* loaded cover, aspect-fit inside the frame */
-		int cm = g_w / 40;
+	/* cover: draw the art FIRST, then the frame texture ON TOP -- its opaque border
+	 * hides the art's rectangular edges while its transparent center shows it through.
+	 * Art tucks slightly under the border (small inset) so the seam is covered. */
+	if (!g_tx_cover.t)
+		rpanel(g_cover, COL_PANEL, COL_PANEL_BRD, bb, g_h/36);
+	if (g_cover_img.t) {
+		int cm = g_w / 64;
 		blit_fit(&g_cover_img, R(g_cover.x + cm, g_cover.y + cm, g_cover.w - 2*cm, g_cover.h - 2*cm));
 	}
-	if (g_tx_title.t) quad_tex(&g_tx_title, g_title, 0xffffffff);   /* backing plate behind the title text */
+	if (g_tx_cover.t) {
+		g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		quad_tex(&g_tx_cover, g_cover, 0xffffffff);
+	}
 
 	/* list selection highlight + scrollbar */
 	{
@@ -829,11 +836,21 @@ static void render_main(int focus)
 		scrollbar(g_list.x + g_list.w - pad - sbw, ly, sbw, vis * rowh, g_nview, vis, g_top);
 	}
 
+	/* re-draw the outer frame ON TOP so its border + glow sit over the (now larger)
+	 * list and cover panels instead of being hidden behind them (center is transparent). */
+	if (g_tx_outer.t) {
+		g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		quad_tex(&g_tx_outer, R(0, 0, g_w, g_h), 0xffffffff);
+	}
+
 	g_dev->EndScene();
 
 	/* ---- text ---- */
-	for (int i = 0; i < N_BTN; i++)
-		label(g_btn[i].x, g_btn[i].y + (g_btn[i].h - (int)fh) / 2, g_btn_label[i], fh, COL_TEXT, g_btn[i].w);
+	{	/* slightly smaller button font so the longest labels stay inside the art */
+		unsigned bfh = (unsigned)(g_h / 32);
+		for (int i = 0; i < N_BTN; i++)
+			label(g_btn[i].x, g_btn[i].y + (g_btn[i].h - (int)bfh) / 2, g_btn_label[i], bfh, COL_TEXT, g_btn[i].w);
+	}
 
 	{	/* "Game Directory" header centered in the gap between filter + list frames */
 		int hh = g_h / 30, gy = g_filter.y + g_filter.h;
@@ -866,16 +883,6 @@ static void render_main(int focus)
 		}
 		if (g_nview == 0)
 			label(lx, ly + (rowh - (int)flist)/2, "(no games)", flist, COL_TEXT_DIM, 0);
-	}
-
-	/* full highlighted game name above the cover (so list truncation hides nothing) */
-	if (g_nview > 0) {
-		const char *gn = g_game_name[g_view[g_sel]];
-		int tfh = g_h / 24, cw = tfh * 3 / 4;
-		int n = 0; while (gn[n]) n++;
-		int est = n * cw;
-		int tx = g_title.x + (g_title.w - est) / 2; if (tx < g_title.x) tx = g_title.x;
-		label(tx, g_title.y + (g_title.h - tfh)/2, gn, (unsigned)tfh, COL_TEXT, 0);
 	}
 
 	/* cover-art placeholder only when no cover image is loaded */
@@ -1191,8 +1198,10 @@ extern "C" const char *xbox_gui_run(void *device)
 		load_dds("D:\\gui\\button_hover.dds",     &g_tx_btn[1]);
 		load_dds("D:\\gui\\button_pressed.dds",   &g_tx_btn[2]);
 		load_dds("D:\\gui\\filter_input.dds",     &g_tx_filter);
+		load_dds("D:\\gui\\filter_input_hover.dds",    &g_tx_filter_h);
 		load_dds("D:\\gui\\cover_frame.dds",      &g_tx_cover);
 		load_dds("D:\\gui\\directory_frame.dds",  &g_tx_dir);
+		load_dds("D:\\gui\\directory_frame_hover.dds", &g_tx_dir_h);
 		load_dds("D:\\gui\\title_strip.dds",      &g_tx_title);
 	}
 
