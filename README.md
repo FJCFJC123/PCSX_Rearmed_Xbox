@@ -1,0 +1,384 @@
+# PCSX-ReARMed for the Original Xbox
+
+A PlayStation 1 emulator for the **Original Xbox (2001 hardware)**, built on the
+PCSX-ReARMed core with the Lightrec dynamic recompiler and a from-scratch
+Direct3D 8 / NV2A hardware graphics backend.
+
+The Original Xbox is an x86 machine (733 MHz Coppermine-class Pentium III, 64 MB
+unified RAM, NV2A GPU). That makes it an unusually good host for a PS1 emulator:
+Lightrec already has an x86 dynarec path, and the NV2A can rasterize PS1 geometry
+directly instead of falling back to a software blitter. This project wires those
+two facts together and adds the Xbox-specific plumbing needed to make them run on
+a fixed 64 MB (or 128 MB-modded) console.
+
+> **Status:** In active development. Several commercial titles boot and run
+> (Crash Bandicoot, Crash Team Racing, Spyro, Test Drive Off-Road, Medal of
+> Honor, and others); some CPU-heavy titles (e.g. Ape Escape) are not yet
+> full-speed. This is a hobbyist/research port, not a finished product.
+
+---
+
+## Table of contents
+
+- [Hardware target](#hardware-target)
+- [Architecture overview](#architecture-overview)
+- [Building the XBE](#building-the-xbe)
+- [The Direct3D 8 / NV2A renderer](#the-direct3d-8--nv2a-renderer)
+- [Xbox-specific techniques](#xbox-specific-techniques)
+- [Front-end and cover art](#front-end-and-cover-art)
+- [Running it](#running-it)
+- [Repository layout](#repository-layout)
+- [Third-party components](#third-party-components)
+- [Legal](#legal)
+
+---
+
+## Hardware target
+
+| Component | Original Xbox | Relevance |
+|-----------|---------------|-----------|
+| CPU | Intel Pentium III "Coppermine", 733 MHz | x86 host for Lightrec's existing dynarec; **SSE1 only, no SSE2** |
+| RAM | 64 MB unified (128 MB on RAM-modded consoles) | Texture cache + JIT + fast-mem all share this budget |
+| GPU | NVIDIA NV2A (fixed-function + shaders, DirectX 8 era) | Rasterizes PS1 geometry directly via D3D8 |
+| Privilege | Code runs in **ring 0** | Lets us patch the kernel and edit page tables |
+
+The "no SSE2" constraint is real and load-bearing: any third-party code with an
+SSE2 fast path (for example stb_image's JPEG IDCT) must have it disabled or it
+executes an illegal instruction and hangs the console. The project is compiled
+with `/arch:SSE`.
+
+---
+
+## Architecture overview
+
+```
+            +-------------------------------------------------------------+
+            |  main.cpp  (entry: D3D device, prealloc, fast-mem, GUI)     |
+            +-------------------------------------------------------------+
+                     |                                   |
+                     v                                   v
+   +-----------------------------------+   +-----------------------------+
+   |  PCSX-ReARMed core (third_party)  |   |  Xbox platform layer        |
+   |  - libpcsxcore (CPU/DMA/GPU/SPU)  |   |  (xbox_*.c / xbox_*.cpp)    |
+   |  - Lightrec dynarec + Lightning   |   |  - DX8/NV2A renderer        |
+   |  - gpulib command parser          |   |  - audio (DirectSound)      |
+   +-----------------------------------+   |  - input (XInput)           |
+                     |                     |  - file I/O, memcards       |
+                     v                     |  - CHD extract, fast-mem    |
+   +-----------------------------------+   |  - front-end GUI            |
+   |  gpulib -> xbox_gpu_dx8_glue.c    |-->|  - xbox_gpu_dx8.cpp (NV2A)  |
+   |  (GP0 stream -> dx8_vert batches) |   +-----------------------------+
+   +-----------------------------------+
+```
+
+The PS1 core is kept as close to upstream PCSX-ReARMed as possible. Everything
+Xbox-specific lives in the `xbox_*` translation units and a small set of glue
+files, so the core can be updated without re-porting the platform layer.
+
+A deliberate split runs through the graphics code: `gpu.h` (the gpulib world) and
+`xtl.h` (the Xbox SDK world) cannot be included in the same translation unit
+without clashing, so the renderer is divided into:
+
+- **`xbox_gpu_dx8_glue.c`** - includes `gpu.h`, turns the PS1 GP0 command stream
+  into transformed vertex batches.
+- **`xbox_gpu_dx8.cpp`** - includes `xtl.h`, owns the `IDirect3DDevice8` and does
+  the actual NV2A drawing.
+- **`xbox_dx8.h`** - the narrow C ABI between them (`dx8_vert`, `dx8_tvert`, and
+  the draw/texture/palette entry points).
+
+---
+
+## Building the XBE
+
+### Requirements
+
+- **Windows** with **Visual Studio 2019/2022** (MSBuild). The project auto-selects
+  the platform toolset by VS version (`v142` / `v143` / `v145`).
+- **RXDK** (the community "Reloaded XDK"). The build references it through the
+  `RXDK_LIBS` environment variable for headers (`$(RXDK_LIBS)include`), libraries
+  (`$(RXDK_LIBS)lib`), and the image tools (`$(RXDK_LIBS)bin`).
+- The PlayStation BIOS (`SCPH1001.BIN`) - **not included** (see [Legal](#legal)).
+
+### Project configuration
+
+- **Configuration / Platform:** `Release|Win32` (or `Debug|Win32`). There is no
+  "Xbox" platform in the project - RXDK targets the Win32 platform with a custom
+  toolset and the xbox runtime libraries.
+- **Subsystem:** Console, then patched to the Xbox subsystem (`0x000E`).
+- **Runtime:** statically linked (`/MT`), all default libraries ignored; links
+  against `xboxkrnl.lib`, `xapilib.lib`, `d3d8.lib`, `d3dx8.lib`, `dsound.lib`,
+  `xgraphics.lib`.
+- **Key preprocessor defines:** `XBOX;_XBOX;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;`
+  `LIGHTREC_CODE_INV=1;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0` plus the
+  libchdr/LZMA single-thread flags (`_7ZIP_ST;Z7_ST;Z7_NO_LARGE_PAGES`).
+- **Instruction set:** `/arch:SSE` (SSE1, never SSE2 - see hardware notes).
+
+### Command line
+
+```powershell
+# from the repository root
+msbuild ".\PS1 Emu.vcxproj" /p:Configuration=Release /p:Platform=Win32 /t:Build /m
+```
+
+### What the build produces
+
+The link step emits `Release\PS1 Emu.exe`; the **PostBuildEvent** then turns it
+into a bootable disc image:
+
+1. `patchSubsystem.exe -s=0x000E` - retarget the PE to the Xbox subsystem.
+2. `imagebld.exe ... /stack:65536 /TESTID:0x50535258 /TESTNAME:PSReArmedXbox` -
+   build the signed `default.xbe`.
+3. Stage `Release\Build\PS1 Emu\` with `default.xbe` and an `XCOPY` of everything
+   under `Media\` (GUI art, SFX, and the BIOS if present).
+4. `xdvdfs.exe pack ...` - produce **`Release\XISO\PS1 Emu.iso`**, the image you
+   boot on the console.
+
+`Media\*` is wildcard-copied, so any asset dropped into `Media\` (or
+`Media\gui\`) is bundled automatically on the next build.
+
+---
+
+## The Direct3D 8 / NV2A renderer
+
+The renderer rasterizes PS1 primitives on the NV2A instead of in software. The
+design priorities, in order, were: **don't hang the NV2A**, **be fast enough at
+733 MHz**, and **fit in 64 MB**.
+
+### Direct-to-backbuffer drawing
+
+An early attempt rendered to a separate 1024x512 render target (mirroring PS1
+VRAM) and blitted it to screen. The render-target path repeatedly hung the NV2A
+on this hardware, so the robust path draws PS1 geometry **directly to the
+640x480 backbuffer**. The glue transforms PS1 framebuffer coordinates into screen
+coordinates before handing vertices to the backend. Frame model:
+`clear -> game draws -> present`. The backbuffer is `X8R8G8B8`, presented with
+`D3DPRESENT_INTERVAL_ONE` (vsync), progressive when the display reports 480p,
+interlaced otherwise.
+
+### Orthographic, untransformed vertices
+
+Vertices are submitted as untransformed `XYZ` through an orthographic projection
+(screen pixels mapped to clip space) with identity world/view. This lets the
+NV2A do **proper frustum clipping**. Pre-transformed `XYZRHW` vertices only get
+guard-band clipping, which drops whole primitives whose vertices sit far
+off-screen - producing missing floors and walls when the camera is close.
+
+### Primitive batching
+
+A PS1 GP0 stream issues thousands of tiny primitives per frame. One
+`DrawPrimitiveUP` per primitive collapsed the frame rate to roughly 4 FPS.
+Instead, vertices accumulate into large flat/textured batch buffers and a draw
+call is only kicked when:
+
+- the draw **mode** changes (flat <-> textured), or
+- the **bound texture / palette** changes, or
+- a **blend mode** changes, or
+- the frame is presented.
+
+Long runs of same-texture or flat geometry collapse into a single GPU kick. A
+small redundant-state cache avoids re-issuing render states that did not actually
+change between flushes.
+
+### 16-bit textures and PS1 blend modes
+
+Texels are uploaded as **A1R5G5B5** - the PS1's native 15-bit color plus one
+alpha bit - which halves both memory footprint and upload bandwidth versus 32-bit
+and lets the cache hold more texture pages in safe VRAM. Color combination uses
+`MODULATE2X` to reproduce the PS1's `texel * color / 128` shading. The four PS1
+semi-transparency modes (texpage bits 5-6: average, additive, subtractive, and
+quarter-add) are mapped to the matching D3D blend states.
+
+### VRAM-as-background
+
+Some frames are image-only: the game uploads a loading screen or logo into VRAM
+and never draws it as polygons. For those, the displayed VRAM region is presented
+as a full-screen A1R5G5B5 background so the image still shows.
+
+---
+
+## Xbox-specific techniques
+
+These are the pieces that make a PS1 emulator actually run inside the Original
+Xbox's constraints.
+
+### 1. Lifting the 64 MB kernel allocation cap (128 MB consoles)
+
+`MmAllocateContiguousMemoryEx` clamps physical allocations to `MAX_USABLE_PFN`
+(64 MB - 128 KB) through a hardcoded `mov reg, 0x3FDF` immediate in the kernel,
+so upper-bank allocations return `NULL` even on a 128 MB-modded console. Running
+in ring 0, the renderer pattern-matches that immediate within the first 0x80
+bytes of the resolved function (following the import thunk if present), clears
+`CR0.WP` to defeat the write-protected kernel `.text`, rewrites the immediate to
+`0x7FCF` (128 MB - 128 KB), and restores `WP`. On an unrecognized kernel the scan
+simply finds nothing and no-ops, so it is safe on stock consoles. (Credit:
+grimdoomer's Halo 2 HD technique.)
+
+### 2. Texture cache in the upper 64 MB bank
+
+A fixed pool of 256x256 textures is allocated **once** at init (the NV2A cannot
+create textures mid-scene). At 16 bpp each slot is 128 KB:
+
+- **256 slots = 32 MB** on a stock 64 MB console, or
+- **512 slots = 64 MB** on a 128 MB console (with a 128 MB-aware BIOS).
+
+On a 128 MB console the texture headers and their pixel buffers are placed in the
+upper 64 MB bank (via the cap patch above), leaving the lower 64 MB for the core,
+the JIT, and audio. The slot count is chosen at runtime from the RAM the kernel
+reports.
+
+### 3. Paletted texture cache with hardware CLUT palettes (64 MB path)
+
+On a stock 64 MB console the 16 bpp pool thrashes badly (evicting 40-90 texture
+pages per frame). The fix exploits the NV2A's hardware palette support:
+
+- PS1 4-/8-bit texture pages are stored as **swizzled P8 index textures** (64 KB
+  each - half the size of the 16 bpp expansion), keyed on texpage.
+- Palettes are a **separate small pool** of hardware CLUTs, keyed on the PS1 CLUT
+  and **shared** across every index texture that uses it.
+
+Decoupling the two pools means one index texture can serve many palettes and one
+palette many index textures, roughly doubling the working set that fits in the
+same RAM. Hardware palettes are the scarce NV2A resource: ~384 distinct palette
+objects froze the console, so the pool is capped at **320** entries (a
+cross-frame cache for camera-revisit hits) while the glue caps **distinct
+palettes bound per frame at 192**, staying under the ~256/frame NV2A ceiling.
+Paletted primitives use normalized UVs (a swizzled-texture requirement). On a
+128 MB console this path is disabled and everything uses the 16 bpp pool.
+
+### 4. PTE-aliased mirrored RAM for Lightrec "fast memory"
+
+Lightrec runs fastest when the PS1's 2 MB RAM is mapped four times contiguously
+(the PS1 address mirrors), letting generated code skip per-access bounds
+wrappers. The POSIX build does this with a 4x `mmap`; the Xbox has no `mmap`, so
+the platform layer does it by hand:
+
+1. Reserve an 8 MB virtual window and fault in every page.
+2. Verify the self-mapped page-table base read-only (compare a PTE's frame
+   against `MmGetPhysicalAddress`) before touching anything.
+3. Rewrite the page-table entries of the upper 6 MB to alias the lower 2 MB.
+4. Flush the TLB (`mov cr3, eax`) and prove the aliasing with read-back writes.
+
+If any safety check fails it returns a negative status and the caller falls back
+to the normal allocator - no crash, no kernel corruption.
+
+### 5. Wall-clock frame limiter
+
+Timing is driven by a **wall clock**, not by audio. On real 733 MHz hardware
+Lightrec runs faster than realtime, so emulated time must be paced to a real-time
+reference. The limiter is a port of PCSX-ReARMed's `pl_frame_limit()` using
+`GetTickCount` (a ~1 ms cheap read of an interrupt-updated kernel global) plus a
+busy-spin, with a microsecond accumulator to keep the average rate exact. It
+paces to `psxGetFps()` (NTSC 60 / PAL 50), so it is region-correct and
+interlace-independent. `QueryPerformanceCounter` was rejected (a slow trapping
+ACPI read that craters FPS when spun on) and so was audio-driven throttling
+(disengages during sparse-audio gameplay and lets emulated time free-run).
+
+### 6. CHD support via pre-extraction
+
+Rather than decode CHD hunks live (a CPU tax the 733 MHz console can't spare),
+a `.chd` is decompressed once to a raw `.bin` + generated `.cue` and booted
+through the normal cdriso path. libchdr (with LZMA + zlib) is fed a Win32-backed
+`core_file` because RXDK's CRT can't `fopen` disc files. Extracted discs land in
+serial-keyed cache slots on the utility partitions (X/Y/Z), with quick-boot if a
+disc is already present; if no utility partition is usable, it falls back to live
+decode so the game still boots.
+
+### 7. Platform glue
+
+- **Audio:** DirectSound (Xbox C-style API), SPU mixed synchronously on the
+  emulation thread so the frame limiter paces sound with motion.
+- **Input:** XInput gamepad.
+- **File I/O / memory cards:** Win32 file APIs throughout (the thin RXDK CRT
+  cannot open console paths with stdio).
+
+---
+
+## Front-end and cover art
+
+A textured Xbox-blade-style GUI (`xbox_gui.cpp`, XFONT text) scans the configured
+directories for discs, shows a scrollable list with a filter, and displays box
+art for the highlighted game.
+
+- **Disc serial reader:** parses `SYSTEM.CNF` from raw `.bin`/`.cue`/`.img`/`.iso`
+  images to recover the disc serial (e.g. `SLUS-00214`) for precise cover
+  matching.
+- **Cover matching:** by `[serial]` embedded in the filename first, then by title
+  with region preference (USA / Japan / Europe), tolerant of the character
+  sanitization cover packs apply to titles.
+- **Cover decoding:** RXDK's D3DX decodes covers to a black texture, and
+  stb_image's PNG decoder hangs on this CPU, so images are decoded in-house -
+  **PNG via lodepng, JPG/BMP via stb_image** - into a linear `A8R8G8B8` texture.
+  Cover textures are allocated at a 16-aligned width (64-byte row pitch) because
+  an unaligned linear-texture pitch hangs the NV2A on sample; the UVs use the real
+  width so the padding is never drawn.
+
+GUI textures and sound effects live in `Media/gui/` and are committed to the
+repository, so a fresh clone builds a complete, themed ISO.
+
+---
+
+## Running it
+
+1. Build `PS1 Emu.iso` (above) and launch it on a softmodded/modchipped console,
+   or run the staged `default.xbe`.
+2. **BIOS:** place `SCPH1001.BIN` in `Media\` before building (it is bundled into
+   the ISO but never committed to git).
+3. **Games:** the front-end auto-detects a large HDD data partition (F:/G:, with a
+   D: fallback) and scans it for discs; CHDs are supported. A disc packed beside
+   `default.xbe` on the DVD is also found, for ISO-on-DVD testing.
+4. **Cover art:** drop a PS1 cover pack (PNG/JPG, named by title and/or serial)
+   into the configured covers folder; matching is automatic.
+
+Configuration (paths and settings) is stored in `ps1emu.cfg` on the data root.
+
+---
+
+## Repository layout
+
+```
+PS1 Emu.vcxproj         MSBuild project (Release|Win32 -> default.xbe + ISO)
+main.cpp                Entry point: D3D device, prealloc, fast-mem, GUI, boot
+xbox_gpu_dx8.cpp        DX8/NV2A backend (device, batching, texture/palette pools)
+xbox_gpu_dx8_glue.c     gpulib GP0 stream -> transformed vertex batches
+xbox_dx8.h              C ABI between the glue and the backend
+xbox_fastmem.c          PTE-aliased 4x-mirrored PS1 RAM for Lightrec
+xbox_frametime.c        Wall-clock frame limiter (GetTickCount + spin)
+xbox_chd.c              CHD -> .bin/.cue pre-extraction + utility-slot manager
+xbox_cover.c            Cover decode (lodepng PNG / stb JPG-BMP)
+xbox_gui.cpp            Front-end GUI, cover matching, layout
+xbox_sound.c            DirectSound output
+xbox_input.c            XInput
+xbox_mcd.c / xbox_file.c  Memory cards + Win32 file I/O
+xbox_paths.c            Data-root detection + config
+Media/gui/              Committed GUI textures (.dds) and SFX (.wav)
+third_party/            Vendored dependencies (see below)
+docs/                   Supplementary notes
+```
+
+---
+
+## Third-party components
+
+Vendored under `third_party/`:
+
+- **pcsx_rearmed** - PS1 core (libpcsxcore, gpulib, gpu_unai, dfsound).
+- **lightrec** + **lightning** (+ `lightning_compat`) - dynamic recompiler and
+  JIT backend.
+- **libchdr** + **lzma** + **zlib** + **zstd_shim** - CHD decompression.
+- **lodepng** - PNG decoder for cover art (zlib license).
+- **stb** (`stb_image.h`) - JPG/BMP decoder for cover art (public domain).
+- **xbox_shim** - small compatibility shims for the RXDK environment.
+
+---
+
+## Legal
+
+This project does **not** include or distribute any copyrighted material. It does
+not ship a PlayStation BIOS, and it does not include any game software, disc
+images, or cover art. You must supply your own legally obtained BIOS dump and game
+images. PlayStation is a trademark of Sony Interactive Entertainment; Xbox is a
+trademark of Microsoft. This is an unofficial, non-commercial port for
+preservation and research, with no affiliation to or endorsement by either
+company.
+
+The vendored components retain their respective upstream licenses.
