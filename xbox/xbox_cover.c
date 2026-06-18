@@ -23,7 +23,7 @@ extern unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h,
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_BMP
 #define STBI_ASSERT(x) ((void)0)
-#include "third_party/stb/stb_image.h"
+#include "stb_image.h"   /* third_party\stb is on the include path */
 
 /* Decode an image file to a tightly-packed RGBA buffer (w*h*4). Returns the buffer
  * (free with xbox_cover_free) + dimensions, or NULL on failure. */
