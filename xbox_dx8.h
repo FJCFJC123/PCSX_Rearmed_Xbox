@@ -46,12 +46,13 @@ int  xbox_dx8_take_flush_count(void);   /* DIAG: DrawPrimitiveUP calls since las
 void xbox_dx8_tex_update(int slot, const unsigned short *a1rgb1555_256x256);
 void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, int blend);
 
-/* PALETTED path (64MB): 4/8-bit texpages stored as swizzled P8 INDEX textures
- * (keyed on texpage) + a SEPARATE small pool of hardware palettes (keyed on CLUT,
- * the scarce NV2A resource). Decoupled so one index texture serves many CLUTs and
- * vice-versa -> big thrash reduction without exceeding the palette ceiling.
- * idx_slots()==0 means the pools weren't created (128MB / fallback) -> the glue uses
- * the 16bpp expansion path. Paletted prims use NORMALIZED UVs (swizzled requirement). */
+/* PALETTED path (PRIMARY cache, both console types): 4/8-bit texpages stored as
+ * swizzled P8 INDEX textures (keyed on texpage) + a SEPARATE small pool of hardware
+ * palettes (keyed on CLUT, the scarce NV2A resource). Decoupled so one index texture
+ * serves many CLUTs and vice-versa -> big thrash reduction without exceeding the
+ * palette ceiling. idx_slots()==0 only if the pools couldn't be created (an
+ * unexpected alloc failure) -> the glue uses the 16bpp expansion path. Paletted prims
+ * use NORMALIZED UVs (swizzled requirement). */
 int  xbox_dx8_idx_slots(void);
 int  xbox_dx8_pal_slots(void);
 void xbox_dx8_idx_update(int slot, const unsigned char *idx_256x256);          /* swizzle indices */
