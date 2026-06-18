@@ -26,6 +26,7 @@
 #include "misc.h"        /* CheckCdrom, LoadCdrom (HLE fast-boot) */
 #include "xbox_gui_settings.h"  /* g_gui_settings (front-end choices) */
 #include "xbox_paths.h"         /* g_path_bios */
+#include "xbox_pgxp.h"          /* pgxp_set_mode (anti-wobble) */
 
 extern void xbox_gpu_wire(void);
 extern void xbox_spu_wire(void);  /* dfsound + Xbox DirectSound */
@@ -165,6 +166,9 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 		/* Xbox category: master clock + diag overlay */
 		xbox_frametime_set_enabled(g_gui_settings.master_clock == 0);  /* 0 = wall-clock on */
 		xbox_dx8_overlay(g_gui_settings.diag_overlay);
+		/* Video category: PGXP anti-wobble. Set before the CPU runs (fresh JIT, no
+		 * blocks to flush yet). */
+		pgxp_set_mode(g_gui_settings.pgxp);
 	}
 
 	if (psxInit() != 0)

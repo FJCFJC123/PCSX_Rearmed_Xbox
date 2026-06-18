@@ -31,6 +31,8 @@ typedef struct {
 	int diag_overlay; /* 0/1 (-> xbox_dx8_overlay) */
 	int chd_live;     /* 0 = preload (extract to X/Y/Z), 1 = live decode via cdriso */
 	int gui_sfx;      /* 0/1 menu sound effects + ambient loop */
+	/* video */
+	int pgxp;         /* PGXP anti-wobble: 0 off, 1 geometry, 2 memory, 3 full/cpu */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;

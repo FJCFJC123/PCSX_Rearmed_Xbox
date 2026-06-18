@@ -113,6 +113,7 @@ static const char *mem_v[]    = { "64 MB", "128 MB" };
 static const char *clock_v[]  = { "Wall-clock", "Audio-driven" };
 static const char *sort_v[]   = { "Name", "Recent" };
 static const char *chd_v[]    = { "Preload", "Live" };
+static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
 
 static setrow sys_rows[] = {
 	{ "CPU Core",   ROW_CHOICE, cpu_v,    2, 0, 0 },
@@ -126,6 +127,7 @@ static setrow vid_rows[] = {
 	{ "Dithering",    ROW_CHOICE, onoff_v,  2, 1, 0 },
 	{ "Scanlines",    ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },
+	{ "PGXP",         ROW_CHOICE, pgxp_v,   4, 0, 0 },
 };
 static setrow aud_rows[] = {
 	{ "Volume",        ROW_SLIDER, 0, 0, 100, 0 },
@@ -150,7 +152,7 @@ static setrow dir_rows[] = {
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
-	{ "Video Settings",  vid_rows,  5 },
+	{ "Video Settings",  vid_rows,  6 },
 	{ "Audio Settings",  aud_rows,  6 },
 	{ "Xbox Settings",   xbox_rows, 4 },
 	{ "Directory Setup", dir_rows,  4 },
@@ -249,6 +251,7 @@ static void gui_load_settings(void)
 	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
+	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
 	dir_rows[0].disp = g_path_roms;
 	dir_rows[1].disp = g_path_covers;
 	dir_rows[2].disp = g_path_bios;
@@ -272,6 +275,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.diag_overlay = xbox_rows[1].val;
 	g_gui_settings.chd_live     = xbox_rows[2].val;
 	g_gui_settings.gui_sfx      = xbox_rows[3].val;
+	g_gui_settings.pgxp         = vid_rows[5].val;
 	xbox_config_save();
 }
 

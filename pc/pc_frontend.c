@@ -19,6 +19,7 @@
 #include "r3000a.h"
 #include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; PSX_GPU_STATUS_* */
 #include "xbox_gui_settings.h"
+#include "xbox_pgxp.h"            /* pgxp_set_mode (PS1_PGXP env var for testing) */
 
 extern void xbox_gpu_wire(void);
 extern int  cdra_init(void);
@@ -393,6 +394,7 @@ int main(int argc, char **argv)
 	g_biostrace = getenv("PS1_BIOSTRACE") ? 1 : 0;
 	Config.Cpu = getenv("PS1_INTERP") ? CPU_INTERPRETER : CPU_DYNAREC;
 	{ const char *cm = getenv("PS1_CYCMULT"); Config.cycle_multiplier = cm ? atoi(cm) : 100; }
+	{ const char *pg = getenv("PS1_PGXP"); pgxp_set_mode(pg ? atoi(pg) : 0); }  /* anti-wobble */
 	printf("cycle_multiplier=%d\n", Config.cycle_multiplier);
 	printf("CPU mode: %s\n", Config.Cpu == CPU_INTERPRETER ? "INTERPRETER" : "DYNAREC");
 
