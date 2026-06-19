@@ -30,10 +30,12 @@
 #include <math.h>
 #include "xbox_gui_settings.h"
 #include "xbox_paths.h"
+#include "xbox_pgxp.h"          /* PGXP_GEOMETRY (mode-gating constants) */
 
 extern "C" int  xbox_disc_serial(const char *path, char *out);   /* SLUS-00214 etc. */
 extern "C" unsigned char *xbox_cover_decode(const char *path, int *w, int *h);  /* RGBA (stb) */
 extern "C" void xbox_cover_free(unsigned char *px);
+extern "C" int  xbox_dx8_ram_mb(void);   /* console RAM: gate PGXP Memory/Full to 128MB */
 
 extern "C" const char *xbox_gui_run(void *device);
 
@@ -252,6 +254,14 @@ static void gui_load_settings(void)
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
+	/* Memory/Full need the 128MB upper-bank RAM shadow -> on a 64MB console only
+	 * offer Off/Geometry (the boot path also clamps, this just hides the choices). */
+	if (xbox_dx8_ram_mb() < 96) {
+		vid_rows[5].nchoices = 2;
+		if (vid_rows[5].val > PGXP_GEOMETRY) vid_rows[5].val = PGXP_GEOMETRY;
+	} else {
+		vid_rows[5].nchoices = 4;
+	}
 	dir_rows[0].disp = g_path_roms;
 	dir_rows[1].disp = g_path_covers;
 	dir_rows[2].disp = g_path_bios;
