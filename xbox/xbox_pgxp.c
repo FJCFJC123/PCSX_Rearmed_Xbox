@@ -14,8 +14,10 @@
 
 #define PGXP_MAX_Z   65535.0f      /* GTE::MAX_Z */
 
-/* validity flags on a tracked value */
-enum { PV_VALID = 1u };
+/* validity flags on a tracked value. PV_VALID = X/Y precise. PV_ZVALID = the Z
+ * (depth) is a genuine GTE 3D value, not an arithmetic-derived approximation;
+ * the SRA heuristic uses it to decide precise-vs-integer for partial shifts. */
+enum { PV_VALID = 1u, PV_ZVALID = 2u };
 
 typedef struct {
 	float x, y, z;       /* precise PS1-space screen X/Y + view-space depth */
@@ -138,7 +140,7 @@ void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 	if (g_pgxp_mode == PGXP_OFF)
 		return;
 	(void)key;
-	v.x = x; v.y = y; v.z = z; v.flags = PV_VALID;
+	v.x = x; v.y = y; v.z = z; v.flags = PV_VALID | PV_ZVALID;   /* genuine 3D Z */
 
 	if (s_vcache) {                               /* GEOMETRY: SXY-keyed cache */
 		v.value = norm_sxy(sxy);
@@ -290,6 +292,73 @@ void pgxp_cpu_sll(unsigned int rd, unsigned int rt, unsigned int rtVal, unsigned
 	s_gpr[rd] = v;
 }
 
+/* rd = rt >> sh, arithmetic (sign=1, SRA) or logical (sign=0, SRL). The right
+ * shift can pull the high (Y) component down into the low (X) component, so it
+ * needs the full component-shift test (ported from DuckStation CPU_SRx). For an
+ * arithmetic-derived value (no genuine Z) shifted by a partial SRA, fall back to
+ * the integer -- the precise path has too many false positives there. */
+void pgxp_cpu_srx(unsigned int rd, unsigned int rt, unsigned int rtVal,
+                  unsigned int sh, int sign)
+{
+	pgxp_value v;
+	double x, y;
+	unsigned int iX, iY, rdVal;
+	int dX, dY, hiX;
+	if (rd >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rt], rtVal);
+	if (!(s_gpr[rt].flags & PV_VALID)) { s_gpr[rd].flags = 0; return; }
+
+	rdVal = sign ? (unsigned int)((int)rtVal >> sh) : (rtVal >> sh);
+
+	if (sign && !(s_gpr[rt].flags & PV_ZVALID) && sh < 16) {   /* heuristic fallback */
+		v.x = (float)(short)(unsigned short)rdVal;
+		v.y = (float)(short)(unsigned short)(rdVal >> 16);
+		v.z = 0.0f; v.value = rdVal; v.flags = PV_VALID;
+		s_gpr[rd] = v;
+		return;
+	}
+
+	x = (double)s_gpr[rt].x;
+	y = sign ? (double)s_gpr[rt].y : f16_unsign((double)s_gpr[rt].y);
+
+	iX  = (unsigned int)(int)(short)(unsigned short)rtVal;       /* sign-ext low 16 */
+	iY  = (rtVal & 0xffff0000u) | (unsigned short)(iX >> 16);    /* hi16 | sign-of-x */
+	dX  = (int)iX >> sh;
+	dY  = sign ? ((int)iY >> sh) : (int)(iY >> sh);
+	hiX = (short)(unsigned short)(iX >> 16);                     /* HIWORD_S16(iX) */
+
+	if ((short)(unsigned short)dX != hiX)
+		x = x / (double)(1u << sh);
+	else
+		x = (double)(short)(unsigned short)dX;                   /* only sign bits left */
+
+	if ((short)(unsigned short)dY != hiX) {
+		if (sh == 16)
+			x = y;
+		else if (sh < 16) {
+			x += y * (double)(1u << (16 - sh));
+			if (s_gpr[rt].x < 0.0f) x += (double)(1u << (16 - sh));
+		} else {
+			x += y / (double)(1u << (sh - 16));
+		}
+	}
+
+	{
+		int hidY = (short)(unsigned short)(dY >> 16);            /* HIWORD_S16(dY) */
+		if (hidY == 0 || hidY == -1)
+			y = (double)hidY;
+		else
+			y = y / (double)(1u << sh);
+	}
+
+	v.x = (float)f16_sign(x);
+	v.y = (float)f16_sign(y);
+	v.z = s_gpr[rt].z;
+	v.value = rdVal;
+	v.flags = PV_VALID;
+	s_gpr[rd] = v;
+}
+
 /* ---- value-tracking hooks (MEMORY/FULL) ---- */
 void pgxp_cpu_mfc2(unsigned int reg, unsigned int creg)
 {
@@ -351,12 +420,29 @@ int pgxp_get_vertex_at(unsigned int addr, unsigned int value,
 		return 0;
 	*ox = truncate_pos(m->x);
 	*oy = truncate_pos(m->y);
-	/* address-keyed Z is reliable -> real perspective W. Clamp to a sane range so
-	 * 1/w can't explode (the producer already clamps z >= H/2). */
-	z = m->z;
-	if (z < 1.0f) z = 1.0f;
-	*ow = z / PGXP_MAX_Z;
-	if (*ow > 1.0f) *ow = 1.0f;
+
+	/* reject a precise position that diverges wildly from the integer (a garbage
+	 * arithmetic result that still tag-matched) -> prevents stretched geometry. */
+	if (s_tolerance >= 0.0f) {
+		float dx = *ox - (float)sext11(value);
+		float dy = *oy - (float)sext11(value >> 16);
+		if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
+		if (dx > s_tolerance || dy > s_tolerance)
+			return 0;
+	}
+
+	/* Perspective W ONLY for a genuine 3D depth (un-modified GTE vertex). After CPU
+	 * arithmetic the Z is an approximation (PV_ZVALID cleared) -> w = 1 so the vertex
+	 * de-wobbles but never warps, and 2D elements that pass through tracked math
+	 * stay flat. Matches DuckStation's VALID_Z handling. */
+	if (m->flags & PV_ZVALID) {
+		z = m->z;
+		if (z < 1.0f) z = 1.0f;
+		*ow = z / PGXP_MAX_Z;
+		if (*ow > 1.0f) *ow = 1.0f;
+	} else {
+		*ow = 1.0f;
+	}
 	return 1;
 }
 

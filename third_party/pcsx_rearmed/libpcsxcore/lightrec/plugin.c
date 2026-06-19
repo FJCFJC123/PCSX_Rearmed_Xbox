@@ -202,6 +202,14 @@ static void pgxp_mem_cb(struct lightrec_state *state, u32 op)
 			pgxp_cpu_sll(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f); break;
 		case 0x04:                                             /* SLLV rd=rt<<(rs&31) */
 			pgxp_cpu_sll(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f); break;
+		case 0x02:                                             /* SRL  (logical) */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f, 0); break;
+		case 0x03:                                             /* SRA  (arithmetic) */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f, 1); break;
+		case 0x06:                                             /* SRLV */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f, 0); break;
+		case 0x07:                                             /* SRAV */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f, 1); break;
 		default: break;
 		}
 		break;

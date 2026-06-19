@@ -170,22 +170,30 @@ static unsigned int pgxp_addr_of(const uint32_t *word)
 /* PGXP: fill a textured vertex from a PS1 vertex word vw. In MEMORY mode and when
  * the word's RAM address is known, the address-keyed shadow gives a reliable
  * perspective W; otherwise the SXY cache gives de-wobble only (w=1); else affine. */
-static void tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, unsigned int addr)
+/* Returns 1 if this vertex got a real perspective W (< 1) -- the caller forces a
+ * whole triangle affine unless ALL three did, since perspective-correct texturing
+ * needs consistent W across the triangle (mixed W warps the UVs). */
+static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, unsigned int addr)
 {
-	float px, py, pw;
-	int hit = 0;
+	float gx, gy, gw, ax, ay, aw;
+	int gh = 0, ah = 0;
+	/* POSITION from the SXY-keyed cache: the same vertex word always maps to the
+	 * same screen position across adjacent triangles -> shared edges line up, no
+	 * sub-pixel cracks. (For a direct GTE vertex this equals the address shadow's
+	 * position anyway, but the cache guarantees consistency.) */
+	if (g_pgxp_mode >= PGXP_GEOMETRY)
+		gh = pgxp_get_vertex(vw, &gx, &gy, &gw);
+	/* PERSPECTIVE W from the address-keyed shadow (reliable, un-modified GTE depth). */
 	if (g_pgxp_mode >= PGXP_MEMORY && addr != PGXP_NOADDR)
-		hit = pgxp_get_vertex_at(addr, vw, &px, &py, &pw);
-	if (!hit && g_pgxp_mode >= PGXP_GEOMETRY)
-		hit = pgxp_get_vertex(vw, &px, &py, &pw);
-	if (hit) {
-		o->x = px * g_sx;
-		o->y = (py - (float)g_crop) * g_sy;
-		o->w = pw;
-	} else {
-		o->x = vx(vw); o->y = vy(vw); o->w = 1.0f;
-	}
+		ah = pgxp_get_vertex_at(addr, vw, &ax, &ay, &aw);
+
+	if (gh)      { o->x = gx * g_sx; o->y = (gy - (float)g_crop) * g_sy; }
+	else if (ah) { o->x = ax * g_sx; o->y = (ay - (float)g_crop) * g_sy; }
+	else         { o->x = vx(vw);    o->y = vy(vw); }
+
+	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
 	o->color = c; o->u = u; o->v = v;
+	return (ah && aw < 0.999f);     /* perspective W applied? */
 }
 
 /* PGXP: flat (untextured) vertex -- precise position de-wobbles, no W needed. */
@@ -434,9 +442,13 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
 	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
-	tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc, a0);
-	tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc, a1);
-	tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc, a2);
+	{
+		int p0 = tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc, a0);
+		int p1 = tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc, a1);
+		int p2 = tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc, a2);
+		/* perspective-correct texturing needs consistent W -> all-or-nothing per tri */
+		if (!(p0 && p1 && p2)) { t[0].w = t[1].w = t[2].w = 1.0f; }
+	}
 	if (paletted) xbox_dx8_draw_tris_pal(t, 1, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(t, 1, slot, g_cur_blend);
 #endif
