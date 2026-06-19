@@ -19,6 +19,9 @@
 /* Flags for all opcodes */
 #define LIGHTREC_NO_DS		BIT(0)
 #define LIGHTREC_SYNC		BIT(1)
+/* PGXP Full mode: this op carries a tracked vertex value (set by the taint pass).
+ * Uses a high bit (9) free across every op type; bits 2-5 are context-reused. */
+#define LIGHTREC_PGXP_TAINT	BIT(9)
 
 /* Flags for LUI, ORI, ADDIU */
 #define LIGHTREC_MOVI		BIT(2)
