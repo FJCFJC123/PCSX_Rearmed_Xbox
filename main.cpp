@@ -14,6 +14,9 @@ extern "C" int xbox_chd_extract(const char *chd_path, const char *out_bin, const
 extern "C" const char *xbox_chd_resolve_slot(const char *chd_path);
 
 extern "C" void xbox_dx8_set_device(void *dev);
+extern "C" void xbox_dx8_set_screen(int fb_w, int fb_h);
+extern "C" void xbox_dx8_set_req_mode(int vm);
+extern "C" void xbox_dx8_set_vf(int bits);
 extern "C" void xbox_dx8_prealloc(void);
 extern "C" int  xbox_fastmem_init(void);   /* PTE-aliased mirrored RAM self-test */
 extern "C" int  run_gpu_smoke_test(void);
@@ -95,44 +98,72 @@ static const char *resolve_chd(const char *rom)
 
 void __cdecl main()
 {
-    /* Video mode: the dashboard reports what the cable/TV supports. Composite is
-     * 480i (interlaced) -- forcing D3DPRESENTFLAG_PROGRESSIVE there makes
-     * CreateDevice return NULL, which skips the GUI and leaves the emulator
-     * rendering to nothing (black screen, audio only). Use progressive only when
-     * 480p is available; else interlaced. (Backbuffer stays 640x480 for now -- the
-     * renderer assumes SD; HD/720p is a later pass with emulation render-scaling.) */
-    DWORD vf = XGetVideoFlags();
+    /* Load config FIRST so the saved output resolution drives the device we create. */
+    xbox_paths_init();     /* detect F:/G: data root, load ps1emu.cfg (paths+settings) */
 
-    D3DPRESENT_PARAMETERS pp;
-    ZeroMemory(&pp, sizeof(pp));
-    pp.BackBufferWidth            = 640;
-    pp.BackBufferHeight           = 480;
-    pp.BackBufferFormat           = D3DFMT_X8R8G8B8;
-    pp.BackBufferCount            = 1;
-    pp.SwapEffect                 = D3DSWAPEFFECT_COPY;  /* persistent framebuffer (no flicker), the renderer never clears */
-    pp.Flags                      = (vf & XC_VIDEO_FLAGS_HDTV_480p)
-                                        ? D3DPRESENTFLAG_PROGRESSIVE
-                                        : D3DPRESENTFLAG_INTERLACED;
-    pp.FullScreen_RefreshRateInHz = 60;
-    /* vsync the present: on real 733MHz HW lightrec runs FASTER than realtime, so
-     * INTERVAL_ONE paces the present to the display = correct speed. */
-    pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    /* Output resolution: g_gui_settings.video_mode (0=SD 480, 1=720p, 2=1080i).
+     * HD is locked out on 64MB consoles (only ~3MB free). We don't trust
+     * XGetVideoFlags to gate HD (the dashboard often doesn't advertise a mode the
+     * TV actually supports); instead we TRY the requested mode and step down to the
+     * next on CreateDevice failure, so an unsupported mode falls back cleanly to SD.
+     * A change in the GUI is saved and applied via the soft reset (relaunch). */
+    DWORD vf = XGetVideoFlags();
+    MEMORYSTATUS ms; GlobalMemoryStatus(&ms);
+    int is128 = ms.dwTotalPhys > (80u << 20);      /* same threshold the texcache uses */
+
+    int want = g_gui_settings.video_mode;
+    if (!is128) want = 0;                          /* HD needs the 128MB upper bank */
+
+    /* candidate device modes, highest requested first, always ending at SD 640x480 */
+    struct { int w, h; DWORD flags; } cand[3];
+    int ncand = 0;
+    if (want >= 2) { cand[ncand].w = 1920; cand[ncand].h = 1080;  /* 1080i: full progressive RT, presented interlaced */
+                     cand[ncand].flags = D3DPRESENTFLAG_INTERLACED  | D3DPRESENTFLAG_WIDESCREEN; ncand++; }
+    if (want >= 1) { cand[ncand].w = 1280; cand[ncand].h = 720;
+                     cand[ncand].flags = D3DPRESENTFLAG_PROGRESSIVE | D3DPRESENTFLAG_WIDESCREEN; ncand++; }
+    cand[ncand].w = 640; cand[ncand].h = 480;
+    /* SD: progressive only when 480p is available, else interlaced (forcing
+     * progressive on a composite/480i cable makes CreateDevice fail). */
+    cand[ncand].flags = (vf & XC_VIDEO_FLAGS_HDTV_480p)
+                            ? D3DPRESENTFLAG_PROGRESSIVE : D3DPRESENTFLAG_INTERLACED;
+    ncand++;
 
     IDirect3D8*       d3d = Direct3DCreate8(D3D_SDK_VERSION);
     IDirect3DDevice8* dev = NULL;
-    if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
-                                 D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev) {
-        /* fallback: some modes reject the first flag choice -- try interlaced. */
-        pp.Flags = D3DPRESENTFLAG_INTERLACED;
-        d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
-                          D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev);
+    int fb_w = 640, fb_h = 480;
+    for (int ci = 0; ci < ncand && !dev; ci++) {
+        D3DPRESENT_PARAMETERS pp;
+        ZeroMemory(&pp, sizeof(pp));
+        pp.BackBufferWidth            = cand[ci].w;
+        pp.BackBufferHeight           = cand[ci].h;
+        pp.BackBufferFormat           = D3DFMT_X8R8G8B8;
+        pp.BackBufferCount            = 1;
+        pp.SwapEffect                 = D3DSWAPEFFECT_COPY;  /* persistent framebuffer; the renderer never clears */
+        pp.Flags                      = cand[ci].flags;
+        pp.FullScreen_RefreshRateInHz = 60;
+        /* vsync the present: on real 733MHz HW lightrec runs FASTER than realtime, so
+         * INTERVAL_ONE paces the present to the display = correct speed. */
+        pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+        if (SUCCEEDED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
+                                        D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) && dev) {
+            fb_w = cand[ci].w; fb_h = cand[ci].h;
+        } else {
+            dev = NULL;
+        }
     }
 
     xbox_dx8_set_device(dev);
+    xbox_dx8_set_req_mode(g_gui_settings.video_mode);  /* DIAG: raw cfg mode, before RAM/CreateDevice clamps */
+    /* DIAG: what the console/cable advertises -> tells us if HD is even possible.
+     * bit0=480p, bit1=720p, bit2=1080i, bit3=widescreen (VF=0/1 => SD-only cable). */
+    { int vfb = ((vf & XC_VIDEO_FLAGS_HDTV_480p)  ? 1 : 0)
+              | ((vf & XC_VIDEO_FLAGS_HDTV_720p)  ? 2 : 0)
+              | ((vf & XC_VIDEO_FLAGS_HDTV_1080i) ? 4 : 0)
+              | ((vf & XC_VIDEO_FLAGS_WIDESCREEN) ? 8 : 0);
+      xbox_dx8_set_vf(vfb); }
+    xbox_dx8_set_screen(fb_w, fb_h);  /* output geometry (pillarbox 4:3 in HD); SD == unchanged */
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
-
-    xbox_paths_init();     /* detect F:/G: data root, load ps1emu.cfg (paths+settings) */
 
     /* front-end GUI: returns the selected game's path (or NULL -> fall back to
      * scanning D:\ for a disc packed beside the XBE, i.e. ISO-on-DVD testing). */

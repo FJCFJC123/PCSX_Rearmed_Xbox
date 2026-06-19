@@ -118,6 +118,7 @@ static void load_config(void)
 			else if (!strcmp(k, "chdlive"))  g_gui_settings.chd_live     = atoi(v);
 			else if (!strcmp(k, "guisfx"))   g_gui_settings.gui_sfx      = atoi(v);
 			else if (!strcmp(k, "pgxp"))     g_gui_settings.pgxp         = atoi(v);
+			else if (!strcmp(k, "vmode"))    g_gui_settings.video_mode   = atoi(v);
 		}
 		line = nl ? nl + 1 : 0;
 	}
@@ -155,7 +156,7 @@ void xbox_config_save(void)
 		"roms=%s\ncovers=%s\nbios=%s\n"
 		"cpu=%d\nhle=%d\nregion=%d\nfastboot=%d\n"
 		"volume=%d\nreverb=%d\ninterp=%d\nxapitch=%d\n"
-		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\n",
+		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\n",
 		g_path_roms, g_path_covers, g_path_bios,
 		g_gui_settings.cpu_interp, g_gui_settings.use_hle,
 		g_gui_settings.region, g_gui_settings.fast_boot,
@@ -163,10 +164,38 @@ void xbox_config_save(void)
 		g_gui_settings.interp, g_gui_settings.xa_pitch,
 		g_gui_settings.xa_audio, g_gui_settings.cd_audio,
 		g_gui_settings.master_clock, g_gui_settings.diag_overlay,
-		g_gui_settings.chd_live, g_gui_settings.gui_sfx, g_gui_settings.pgxp);
+		g_gui_settings.chd_live, g_gui_settings.gui_sfx, g_gui_settings.pgxp,
+		g_gui_settings.video_mode);
 
 	f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (f == INVALID_HANDLE_VALUE) return;   /* read-only partition (e.g. DVD test) -> skip */
 	WriteFile(f, out, (DWORD)n, &wr, NULL);
 	CloseHandle(f);
+}
+
+/* In-app soft reset: persist settings, then relaunch our own XBE. The relaunch
+ * re-runs main() -- which recreates the D3D device at the saved video_mode and
+ * drops back into the front-end GUI -- so it doubles as the "apply resolution"
+ * path (no fragile mid-session device Reset). Safe to call from anywhere,
+ * including deep inside the emulation loop: XLaunchNewImage tears the title down.
+ *
+ * RXDK (retail XDK): a NULL title path relaunches the CURRENT image. If a console
+ * instead drops to the dashboard here, pass the explicit XBE path ("D:\\default.xbe"). */
+extern void xbox_dx8_shutdown(void);     /* xbox_gpu_dx8.cpp: release device before relaunch */
+extern void xbox_fastmem_teardown(void); /* xbox_fastmem.c: un-alias PTEs before relaunch */
+
+void xbox_soft_reset(void)
+{
+	xbox_config_save();
+	/* XLaunchNewImage is a WARM relaunch. Undo our low-level state first so the next
+	 * instance starts clean: release the D3D device, and UN-ALIAS the fastmem PTEs --
+	 * otherwise title teardown double-frees the aliased physical frames and the
+	 * relaunched GUI gets corrupt memory (observed: XFONT text vanishes). */
+	xbox_dx8_shutdown();
+	xbox_fastmem_teardown();
+	/* D: always maps to the running title's own folder on Xbox, so this relaunches
+	 * THIS xbe (re-runs main() -> new device + GUI). A NULL path reboots to the
+	 * dashboard on retail kernels, so relaunch the image explicitly. */
+	XLaunchNewImage("D:\\default.xbe", NULL); /* does not return on success */
+	XLaunchNewImage(NULL, NULL);              /* last resort if D: relaunch is refused */
 }

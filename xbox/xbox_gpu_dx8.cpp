@@ -85,17 +85,59 @@ struct DXVT { float x, y, z, rhw; DWORD color; float u, v; };
 #define FVF_GEOM (D3DFVF_XYZ | D3DFVF_DIFFUSE)
 #define FVF_TEX  (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
 
-/* map screen pixels [0,640]x[0,480] -> clip space; identity world/view */
+/* Output geometry (set once by main() via xbox_dx8_set_screen). The full backbuffer
+ * is g_fb_w x g_fb_h; the PS1 picture is rendered into a 4:3 area of g_img_w x g_img_h
+ * pillarboxed at x=g_img_x (full height). Defaults = 640x480 SD == whole screen. */
+static int g_fb_w = 640, g_fb_h = 480;
+static int g_img_w = 640, g_img_h = 480, g_img_x = 0;
+
+extern "C" void xbox_dx8_set_screen(int fb_w, int fb_h)
+{
+	if (fb_w <= 0 || fb_h <= 0) return;
+	g_fb_w = fb_w; g_fb_h = fb_h;
+	g_img_h = fb_h;                 /* fill full height */
+	g_img_w = fb_h * 4 / 3;         /* 4:3 picture */
+	if (g_img_w > fb_w) g_img_w = fb_w;
+	g_img_x = (fb_w - g_img_w) / 2; /* center -> side pillarbox bars */
+	/* One-time wipe so the side bars start black (the renderer never clears the
+	 * content; bars are then kept black per-frame by the present path). */
+	if (g_dev) g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+}
+extern "C" int xbox_dx8_img_w(void) { return g_img_w; }
+extern "C" int xbox_dx8_img_h(void) { return g_img_h; }
+extern "C" int xbox_dx8_img_x(void) { return g_img_x; }
+
+static int g_req_vmode;   /* DIAG: video_mode main() loaded from cfg (what was REQUESTED) */
+extern "C" void xbox_dx8_set_req_mode(int vm) { g_req_vmode = vm; }
+static int g_vf_bits;     /* DIAG: XGetVideoFlags HD support bits */
+extern "C" void xbox_dx8_set_vf(int bits) { g_vf_bits = bits; }
+
+/* xbox_dx8_shutdown is defined further down, after the texture-pool statics. */
+
+/* map backbuffer pixels [0,g_fb_w]x[0,g_fb_h] -> clip space; identity world/view.
+ * The glue bakes the pillarbox offset/scale into the vertex coords, so this is a
+ * plain full-backbuffer ortho (and XYZRHW textured prims use these pixels directly). */
 static void set_ortho(void)
 {
 	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-	D3DMATRIX proj = { 2.0f/640.0f, 0, 0, 0,
-	                   0, -2.0f/480.0f, 0, 0,
+	D3DMATRIX proj = { 2.0f/(float)g_fb_w, 0, 0, 0,
+	                   0, -2.0f/(float)g_fb_h, 0, 0,
 	                   0, 0, 1, 0,
 	                   -1.0f, 1.0f, 0.0f, 1.0f };
 	g_dev->SetTransform(D3DTS_WORLD, &id);
 	g_dev->SetTransform(D3DTS_VIEW, &id);
 	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* keep the pillarbox bars black without touching the persistent content area:
+ * clear only the two side strips outside the 4:3 image. No-op when not pillarboxed. */
+static void clear_pillarbox_bars(void)
+{
+	D3DRECT r[2];
+	if (g_img_x <= 0) return;
+	r[0].x1 = 0;                 r[0].y1 = 0; r[0].x2 = g_img_x;          r[0].y2 = g_fb_h;
+	r[1].x1 = g_img_x + g_img_w; r[1].y1 = 0; r[1].x2 = g_fb_w;          r[1].y2 = g_fb_h;
+	g_dev->Clear(2, r, D3DCLEAR_TARGET, 0, 1.0f, 0);
 }
 
 /* 16bpp FALLBACK texture pool (A1R5G5B5, 128KB/slot): backs 15-bit direct-color
@@ -112,6 +154,22 @@ static int g_tex_upper;                          /* 1 = cache is in the upper 64
 static int g_ram_mb;                             /* DIAG: total physical RAM the kernel reports */
 static int g_upper_ok;                           /* DIAG: a probe alloc reached the upper bank */
 static int g_phys_lo_mb = -1, g_phys_hi_mb = -1; /* DIAG: physaddr range of the texture pool */
+
+/* Tear down before a soft-reset relaunch. XLaunchNewImage is a WARM relaunch: the
+ * kernel does NOT reclaim our raw MmAllocateContiguousMemoryEx upper-bank texture
+ * pool (~37MB on 128MB), so it would leak and starve the relaunched instance --
+ * XFONT then can't allocate its glyphs and the GUI comes up with no text (and it
+ * only clears on a full reboot). Free that pool explicitly, then release the device. */
+extern "C" void xbox_dx8_shutdown(void)
+{
+	if (g_tex_upper) {
+		int i;
+		for (i = 0; i < g_texpool_n; i++)
+			if (g_texmem[i]) { MmFreeContiguousMemory(g_texmem[i]); g_texmem[i] = 0; }
+		g_texpool_n = 0;
+	}
+	if (g_dev) { g_dev->Release(); g_dev = 0; }
+}
 
 /* PALETTED pool (PRIMARY cache, BOTH console types): PS1 4/8-bit texpages stored
  * as swizzled D3DFMT_P8 INDEX textures (64KB = half of 16bpp) + a separate pool of
@@ -406,12 +464,16 @@ extern "C" void xbox_dx8_blit_vram_bg(const unsigned short *src, int w, int h)
 			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * w, w * 2);
 		g_vram_tex->UnlockRect(0);
 	}
-	/* full-screen quad; LIN textures use texel (not normalized) UVs on the NV2A */
-	q[0].x = 0.0f;    q[0].y = 0.0f;    q[0].u = 0;        q[0].v = 0;
-	q[1].x = 640.0f;  q[1].y = 0.0f;    q[1].u = (float)w; q[1].v = 0;
-	q[2].x = 640.0f;  q[2].y = 480.0f;  q[2].u = (float)w; q[2].v = (float)h;
+	/* fill the 4:3 image area (pillarboxed); LIN textures use texel (not normalized) UVs */
+	{
+	float x0 = (float)g_img_x, x1 = (float)(g_img_x + g_img_w);
+	float y0 = 0.0f,           y1 = (float)g_img_h;
+	q[0].x = x0; q[0].y = y0; q[0].u = 0;        q[0].v = 0;
+	q[1].x = x1; q[1].y = y0; q[1].u = (float)w; q[1].v = 0;
+	q[2].x = x1; q[2].y = y1; q[2].u = (float)w; q[2].v = (float)h;
 	q[3] = q[0];      q[4] = q[2];
-	q[5].x = 0.0f;    q[5].y = 480.0f;  q[5].u = 0;        q[5].v = (float)h;
+	q[5].x = x0; q[5].y = y1; q[5].u = 0;        q[5].v = (float)h;
+	}
 	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].color = 0xffffffff; }
 	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
 	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
@@ -566,8 +628,8 @@ extern "C" void xbox_dx8_clear_rect(int x, int y, int w, int h, unsigned long ar
 	flush_batch();   /* preserve ordering: pending geometry draws before the clear */
 	if (x < 0) { w += x; x = 0; }
 	if (y < 0) { h += y; y = 0; }
-	if (x + w > 640) w = 640 - x;
-	if (y + h > 480) h = 480 - y;
+	if (x + w > g_fb_w) w = g_fb_w - x;
+	if (y + h > g_fb_h) h = g_fb_h - y;
 	if (w <= 0 || h <= 0) return;
 	r.x1 = x; r.y1 = y; r.x2 = x + w; r.y2 = y + h;
 	g_dev->Clear(1, &r, D3DCLEAR_TARGET, argb, 1.0f, 0);
@@ -755,6 +817,8 @@ static void ov_flush(void)   /* emit the accumulated overlay quads as one draw c
 
 /* PERMANENT (not part of the toggle-able debug panel): FPS + total RAM used (MB),
  * top-right. Always drawn. */
+extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms */
+
 static void draw_corner(void)
 {
 	MEMORYSTATUS ms;
@@ -764,9 +828,13 @@ static void draw_corner(void)
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)(x - 6), 3.0f, 92.0f, 27.0f, 0xff101018);
+	ov_rect((float)(x - 6), 3.0f, 92.0f, 75.0f, 0xff101018);
 	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);   /* MB in use */
+	ov_row(x, 30, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
+	ov_row(x, 42, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
+	ov_row(x, 54, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
+	ov_row(x, 66, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
 	ov_flush();
 }
 static void draw_overlay(int flush_count, unsigned spin_ms)
@@ -863,6 +931,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (g_p8_spike) p8_spike_draw();          /* SPIKE: validate P8+palette+swizzle */
 	if (g_overlay_on) draw_overlay(flush, spin_d);
 	draw_corner();                            /* PERMANENT: FPS + RAM (top-right) */
+	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
 	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
