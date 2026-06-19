@@ -172,14 +172,16 @@ static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy, int
 	pgxp_gte_rtps(px, py, pz, sxy, creg);
 }
 
-/* PGXP load/store tracker: Lightrec calls this after a word load/store when PGXP
- * is enabled. Operands are read from the synced register file. */
+/* PGXP value tracker: Lightrec calls this after a hooked op when PGXP is enabled.
+ * Operands are read from the synced register file. Memory ops fire in Memory+Full;
+ * the CPU-arithmetic ops only fire in Full (the taint pass flags them). */
 static void pgxp_mem_cb(struct lightrec_state *state, u32 op)
 {
 	struct lightrec_registers *regs = lightrec_get_registers(state);
 	u32 opcode = op >> 26;
 	u32 rs = (op >> 21) & 0x1f;
 	u32 rt = (op >> 16) & 0x1f;
+	u32 rd = (op >> 11) & 0x1f;
 	u32 addr = regs->gpr[rs] + (u32)(s32)(s16)(op & 0xffff);
 
 	switch (opcode) {
@@ -187,6 +189,28 @@ static void pgxp_mem_cb(struct lightrec_state *state, u32 op)
 	case 0x3a: pgxp_mem_swc2(addr, rt, regs->cp2d[rt]);  break;  /* SWC2 RAM<-CP2 */
 	case 0x23: pgxp_mem_lw  (rt, addr, regs->gpr[rt]);   break;  /* LW   GPR<-RAM */
 	case 0x32: pgxp_mem_lwc2(rt, addr, regs->cp2d[rt]);  break;  /* LWC2 CP2<-RAM */
+	case 0x08:                                                   /* ADDI  */
+	case 0x09: pgxp_cpu_addi(rt, rs, regs->gpr[rs],
+	                         (u32)(s32)(s16)(op & 0xffff)); break;/* ADDIU */
+	case 0x00:                                                   /* SPECIAL */
+		switch (op & 0x3f) {
+		case 0x20: case 0x21:                                  /* ADD / ADDU */
+			pgxp_cpu_add(rd, rs, rt, regs->gpr[rs], regs->gpr[rt]); break;
+		case 0x22: case 0x23:                                  /* SUB / SUBU */
+			pgxp_cpu_sub(rd, rs, rt, regs->gpr[rs], regs->gpr[rt]); break;
+		case 0x00:                                             /* SLL  rd=rt<<sh */
+			pgxp_cpu_sll(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f); break;
+		case 0x04:                                             /* SLLV rd=rt<<(rs&31) */
+			pgxp_cpu_sll(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f); break;
+		default: break;
+		}
+		break;
+	case 0x12:                                                   /* COP2 */
+		if (rs == 0) pgxp_cpu_mfc2(rt, rd);                    /* MFC2 (rt<-cp2[rd]) */
+		break;
+	case 0x3c:                                                   /* META (Lightrec) */
+		if ((op & 0x1f) == 0) pgxp_cpu_move(rd, rs, regs->gpr[rs]); /* MOV rd<-rs */
+		break;
 	default: break;
 	}
 }
