@@ -14,8 +14,10 @@
 
 #define PGXP_MAX_Z   65535.0f      /* GTE::MAX_Z */
 
-/* validity flags on a tracked value */
-enum { PV_VALID = 1u };
+/* validity flags on a tracked value. PV_VALID = X/Y precise. PV_ZVALID = the Z
+ * (depth) is a genuine GTE 3D value, not an arithmetic-derived approximation;
+ * the SRA heuristic uses it to decide precise-vs-integer for partial shifts. */
+enum { PV_VALID = 1u, PV_ZVALID = 2u };
 
 typedef struct {
 	float x, y, z;       /* precise PS1-space screen X/Y + view-space depth */
@@ -26,22 +28,56 @@ typedef struct {
 int g_pgxp_mode = PGXP_OFF;
 
 /* Compact direct-mapped vertex cache (DuckStation's full 2048x2048 table is
- * ~80MB -- infeasible here). 2^17 entries * 20B ~= 2.6MB, allocated lazily so OFF
- * costs nothing. Collisions overwrite; a value-tag check rejects wrong hits. */
-#define PGXP_VC_BITS 17
-#define PGXP_VC_SIZE (1u << PGXP_VC_BITS)
-#define PGXP_VC_MASK (PGXP_VC_SIZE - 1u)
+ * ~80MB -- infeasible here), allocated lazily so OFF costs nothing. Collisions
+ * overwrite; a value-tag check rejects wrong hits. Size is mode-adaptive: small
+ * on Geometry (the only tier on a 64MB console, where headroom is scarce), larger
+ * on Memory/Full (128MB only) to cut mid-frame hash collisions that flicker as
+ * thin cracks between adjacent triangles. */
+#define PGXP_VC_BITS_SMALL 17u    /* 2^17 * 20B ~= 2.6MB */
+#define PGXP_VC_BITS_BIG   18u    /* 2^18 * 20B ~= 5.2MB (128MB Memory/Full) */
 static pgxp_value *s_vcache;
+static unsigned int s_vc_bits = PGXP_VC_BITS_SMALL;
+static unsigned int s_vc_mask = (1u << PGXP_VC_BITS_SMALL) - 1u;
 
 /* tolerance (px) between precise and integer coords before a cache hit is
  * trusted; < 0 disables the check. A value-matched hit is already ~exact, so this
  * is a cheap guard against gross cross-frame staleness. */
 static const float s_tolerance = 2.0f;
 
+/* ---- MEMORY/FULL tier shadows ----
+ * A precise value is followed from the GTE through CPU registers and RAM so a
+ * vertex stored into the GP0 command list carries its precise X/Y/Z. The RAM
+ * shadow is address-keyed -> its Z is reliable (unlike the SXY vertex cache), so
+ * MEMORY mode gets true perspective-correct W. Allocated only for mode >= MEMORY. */
+#define PGXP_RAM_BYTES  0x200000u
+#define PGXP_RAM_WORDS  (PGXP_RAM_BYTES / 4u)
+#define PGXP_SCR_WORDS  (0x400u / 4u)
+static pgxp_value *s_ram;            /* [PGXP_RAM_WORDS] */
+static pgxp_value  s_scr[PGXP_SCR_WORDS];
+static pgxp_value  s_gpr[34];        /* CPU GPR shadow */
+static pgxp_value  s_cp2d[32];       /* COP2 data-register shadow */
+static void       *s_ram_base;       /* host base of PS1 RAM (psxM) */
+
+void  pgxp_set_ram_base(void *psxM) { s_ram_base = psxM; }
+void *pgxp_ram_base(void)           { return s_ram_base; }
+
+/* PS1 data address -> shadow slot (RAM + its mirrors, or scratchpad), or NULL. */
+static pgxp_value *shadow_ptr(unsigned int a)
+{
+	if ((a & 0xfffffc00u) == 0x1f800000u)            /* scratchpad (1KB) */
+		return &s_scr[(a & 0x3ffu) >> 2];
+	{
+		unsigned int k = a & 0x1fffffffu;            /* strip KSEG0/1 */
+		if (k < 0x800000u && s_ram)                  /* 2MB RAM mirrored 4x in 8MB */
+			return &s_ram[(k & (PGXP_RAM_BYTES - 1u)) >> 2];
+	}
+	return 0;
+}
+
 static unsigned int vc_index(unsigned int sxy)
 {
 	unsigned int h = sxy * 2654435761u;          /* Knuth multiplicative hash */
-	return (h >> (32 - PGXP_VC_BITS)) & PGXP_VC_MASK;
+	return (h >> (32 - s_vc_bits)) & s_vc_mask;
 }
 
 static int sext11(unsigned int v)
@@ -75,33 +111,350 @@ void pgxp_set_mode(int mode)
 
 	if (mode == PGXP_OFF) {
 		if (s_vcache) { free(s_vcache); s_vcache = 0; }
+		if (s_ram)    { free(s_ram);    s_ram = 0; }
 		return;
 	}
 
-	if (!s_vcache) {
-		s_vcache = (pgxp_value *)malloc(PGXP_VC_SIZE * sizeof(pgxp_value));
+	{
+		/* mode-adaptive cache size: bigger on Memory/Full (128MB-only) to reduce
+		 * collision cracks; small on Geometry so a 64MB console stays bootable. */
+		unsigned int bits = (mode >= PGXP_MEMORY) ? PGXP_VC_BITS_BIG : PGXP_VC_BITS_SMALL;
+		unsigned int n    = 1u << bits;
+		if (!s_vcache || s_vc_bits != bits) {     /* (re)allocate on a size change */
+			if (s_vcache) { free(s_vcache); s_vcache = 0; }
+			s_vcache = (pgxp_value *)malloc(n * sizeof(pgxp_value));
+			s_vc_bits = bits;
+			s_vc_mask = n - 1u;
+		}
 		if (s_vcache)
-			memset(s_vcache, 0, PGXP_VC_SIZE * sizeof(pgxp_value));
+			memset(s_vcache, 0, n * sizeof(pgxp_value));
 		else
-			g_pgxp_mode = PGXP_OFF;              /* OOM -> behave as OFF */
-	} else {
-		memset(s_vcache, 0, PGXP_VC_SIZE * sizeof(pgxp_value));
+			g_pgxp_mode = PGXP_OFF;               /* OOM -> behave as OFF */
 	}
 
-	/* MEMORY/FULL RAM shadow allocation is wired in their stages. */
+	/* MEMORY/FULL: the ~8MB address-keyed RAM shadow (only when needed). */
+	if (mode >= PGXP_MEMORY) {
+		if (!s_ram) s_ram = (pgxp_value *)malloc(PGXP_RAM_WORDS * sizeof(pgxp_value));
+		if (s_ram)  memset(s_ram, 0, PGXP_RAM_WORDS * sizeof(pgxp_value));
+		memset(s_scr, 0, sizeof(s_scr));
+		memset(s_gpr, 0, sizeof(s_gpr));
+		memset(s_cp2d, 0, sizeof(s_cp2d));
+	} else if (s_ram) {
+		free(s_ram); s_ram = 0;
+	}
 }
 
-void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy)
+void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 {
-	pgxp_value *e;
+	pgxp_value v;
 	unsigned int key;
-	if (g_pgxp_mode == PGXP_OFF || !s_vcache)
+	if (g_pgxp_mode == PGXP_OFF)
 		return;
-	key = norm_sxy(sxy);
-	e = &s_vcache[vc_index(key)];
-	e->x = x; e->y = y; e->z = z;
-	e->value = key;
-	e->flags = PV_VALID;
+	(void)key;
+	v.x = x; v.y = y; v.z = z; v.flags = PV_VALID | PV_ZVALID;   /* genuine 3D Z */
+
+	if (s_vcache) {                               /* GEOMETRY: SXY-keyed cache */
+		v.value = norm_sxy(sxy);
+		s_vcache[vc_index(v.value)] = v;
+	}
+	/* MEMORY/FULL: seed the COP2 result register so SWC2/MFC2 can follow the
+	 * precise value into RAM. Tag with the FULL register value (not normalized) so
+	 * the register-tracking Validate() matches the real cp2d register. */
+	if (g_pgxp_mode >= PGXP_MEMORY && creg >= 0 && creg < 32) {
+		v.value = sxy;
+		s_cp2d[creg] = v;
+	}
+}
+
+/* ---- CPU value propagation (FULL mode), ported from DuckStation cpu_pgxp.cpp ----
+ * A register's precise value is a sub-pixel screen position with X in the low
+ * 16 bits and Y in the high 16 bits, so arithmetic is 16-bit-component fixed
+ * point with carry between halves. Shadows are tagged with the full integer
+ * value; Validate() drops a shadow whose tag no longer matches the live register
+ * (i.e. an untracked op overwrote it). */
+static void pv_validate(pgxp_value *p, unsigned int curval)
+{
+	if (p->value != curval) p->flags = 0;
+}
+static double f16_sign(double v)
+{
+	int s = (int)((long long)(v * 65536.0));
+	return (double)s / 65536.0;
+}
+static double f16_unsign(double v)
+{
+	return (v >= 0.0) ? v : (v + 65536.0);
+}
+
+void pgxp_cpu_move(unsigned int rd, unsigned int rs, unsigned int rsVal)
+{
+	if (rd >= 34 || rs >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	s_gpr[rd] = s_gpr[rs];
+}
+
+void pgxp_cpu_addi(unsigned int rt, unsigned int rs, unsigned int rsVal, unsigned int imm)
+{
+	pgxp_value v;
+	if (rt >= 34 || rs >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	v = s_gpr[rs];
+	if (imm == 0) { s_gpr[rt] = v; return; }      /* pure move */
+	if (rsVal == 0) {                             /* result IS the immediate */
+		v.x = (float)(short)(imm & 0xffff);
+		v.y = (float)(short)(imm >> 16);
+		v.value = imm; v.flags = PV_VALID;
+		s_gpr[rt] = v; return;
+	}
+	if (!(v.flags & PV_VALID)) { s_gpr[rt].flags = 0; return; }
+	{
+		double x  = f16_unsign((double)v.x) + (double)(unsigned short)(imm & 0xffff);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)v.y + (double)(short)(imm >> 16) + of;
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.value = rsVal + imm;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rt] = v;
+}
+
+void pgxp_cpu_add(unsigned int rd, unsigned int rs, unsigned int rt,
+                  unsigned int rsVal, unsigned int rtVal)
+{
+	pgxp_value v;
+	if (rd >= 34 || rs >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	pv_validate(&s_gpr[rt], rtVal);
+	if (rtVal == 0) { s_gpr[rd] = s_gpr[rs]; return; }   /* move rs */
+	if (rsVal == 0) { s_gpr[rd] = s_gpr[rt]; return; }   /* move rt */
+	if (!(s_gpr[rs].flags & PV_VALID) || !(s_gpr[rt].flags & PV_VALID)) {
+		s_gpr[rd].flags = 0; return;
+	}
+	{
+		double x  = f16_unsign((double)s_gpr[rs].x) + f16_unsign((double)s_gpr[rt].x);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)s_gpr[rs].y + (double)s_gpr[rt].y + of;
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.z = s_gpr[rs].z;            /* carry depth (coord math doesn't change it) */
+		v.value = rsVal + rtVal;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rd] = v;
+}
+
+static double f16_overflow(double v)
+{
+	return (double)((long long)v >> 16);
+}
+
+void pgxp_cpu_sub(unsigned int rd, unsigned int rs, unsigned int rt,
+                  unsigned int rsVal, unsigned int rtVal)
+{
+	pgxp_value v;
+	if (rd >= 34 || rs >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	pv_validate(&s_gpr[rt], rtVal);
+	if (rtVal == 0) { s_gpr[rd] = s_gpr[rs]; return; }   /* subtract 0 = move rs */
+	if (!(s_gpr[rs].flags & PV_VALID) || !(s_gpr[rt].flags & PV_VALID)) {
+		s_gpr[rd].flags = 0; return;
+	}
+	{
+		double x  = f16_unsign((double)s_gpr[rs].x) - f16_unsign((double)s_gpr[rt].x);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)s_gpr[rs].y - ((double)s_gpr[rt].y - of);
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.z = s_gpr[rs].z;
+		v.value = rsVal - rtVal;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rd] = v;
+}
+
+/* rd = rt << sh. Left shift scales/relocates the 16:16 components; the precise
+ * value tracks it (DuckStation CPU_SLL). Requires a fully-precise input. */
+void pgxp_cpu_sll(unsigned int rd, unsigned int rt, unsigned int rtVal, unsigned int sh)
+{
+	pgxp_value v;
+	if (rd >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rt], rtVal);
+	if (!(s_gpr[rt].flags & PV_VALID)) { s_gpr[rd].flags = 0; return; }
+	v = s_gpr[rt];                         /* carry z */
+	v.value = rtVal << sh;
+	v.flags = PV_VALID;
+	if (sh >= 32) {
+		v.x = 0.0f; v.y = 0.0f;
+	} else if (sh == 16) {
+		v.y = s_gpr[rt].x; v.x = 0.0f;     /* low half -> high half */
+	} else if (sh > 16) {
+		v.y = (float)f16_sign(f16_unsign((double)s_gpr[rt].x * (double)(1u << (sh - 16))));
+		v.x = 0.0f;
+	} else {
+		double x = f16_unsign((double)s_gpr[rt].x) * (double)(1u << sh);
+		double y = f16_unsign((double)s_gpr[rt].y) * (double)(1u << sh) + f16_overflow(x);
+		v.x = (float)f16_sign(x);
+		v.y = (float)f16_sign(y);
+	}
+	s_gpr[rd] = v;
+}
+
+/* rd = rt >> sh, arithmetic (sign=1, SRA) or logical (sign=0, SRL). The right
+ * shift can pull the high (Y) component down into the low (X) component, so it
+ * needs the full component-shift test (ported from DuckStation CPU_SRx). For an
+ * arithmetic-derived value (no genuine Z) shifted by a partial SRA, fall back to
+ * the integer -- the precise path has too many false positives there. */
+void pgxp_cpu_srx(unsigned int rd, unsigned int rt, unsigned int rtVal,
+                  unsigned int sh, int sign)
+{
+	pgxp_value v;
+	double x, y;
+	unsigned int iX, iY, rdVal;
+	int dX, dY, hiX;
+	if (rd >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rt], rtVal);
+	if (!(s_gpr[rt].flags & PV_VALID)) { s_gpr[rd].flags = 0; return; }
+
+	rdVal = sign ? (unsigned int)((int)rtVal >> sh) : (rtVal >> sh);
+
+	if (sign && !(s_gpr[rt].flags & PV_ZVALID) && sh < 16) {   /* heuristic fallback */
+		v.x = (float)(short)(unsigned short)rdVal;
+		v.y = (float)(short)(unsigned short)(rdVal >> 16);
+		v.z = 0.0f; v.value = rdVal; v.flags = PV_VALID;
+		s_gpr[rd] = v;
+		return;
+	}
+
+	x = (double)s_gpr[rt].x;
+	y = sign ? (double)s_gpr[rt].y : f16_unsign((double)s_gpr[rt].y);
+
+	iX  = (unsigned int)(int)(short)(unsigned short)rtVal;       /* sign-ext low 16 */
+	iY  = (rtVal & 0xffff0000u) | (unsigned short)(iX >> 16);    /* hi16 | sign-of-x */
+	dX  = (int)iX >> sh;
+	dY  = sign ? ((int)iY >> sh) : (int)(iY >> sh);
+	hiX = (short)(unsigned short)(iX >> 16);                     /* HIWORD_S16(iX) */
+
+	if ((short)(unsigned short)dX != hiX)
+		x = x / (double)(1u << sh);
+	else
+		x = (double)(short)(unsigned short)dX;                   /* only sign bits left */
+
+	if ((short)(unsigned short)dY != hiX) {
+		if (sh == 16)
+			x = y;
+		else if (sh < 16) {
+			x += y * (double)(1u << (16 - sh));
+			if (s_gpr[rt].x < 0.0f) x += (double)(1u << (16 - sh));
+		} else {
+			x += y / (double)(1u << (sh - 16));
+		}
+	}
+
+	{
+		int hidY = (short)(unsigned short)(dY >> 16);            /* HIWORD_S16(dY) */
+		if (hidY == 0 || hidY == -1)
+			y = (double)hidY;
+		else
+			y = y / (double)(1u << sh);
+	}
+
+	v.x = (float)f16_sign(x);
+	v.y = (float)f16_sign(y);
+	v.z = s_gpr[rt].z;
+	v.value = rdVal;
+	v.flags = PV_VALID;
+	s_gpr[rd] = v;
+}
+
+/* ---- value-tracking hooks (MEMORY/FULL) ---- */
+void pgxp_cpu_mfc2(unsigned int reg, unsigned int creg)
+{
+	if (reg < 34 && creg < 32) s_gpr[reg] = s_cp2d[creg];
+}
+void pgxp_cpu_mtc2(unsigned int creg, unsigned int reg)
+{
+	if (creg < 32 && reg < 34) s_cp2d[creg] = s_gpr[reg];
+}
+/* On a store, copy the source's precise value into the RAM shadow, but only trust
+ * it if the source shadow's tracked integer matches the value actually stored.
+ * That Validate makes Full-mode over-tainting harmless: a SW flagged for a reg the
+ * (untracked) code overwrote just lands an invalid shadow slot, never bad geometry. */
+void pgxp_mem_sw(unsigned int addr, unsigned int reg, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (!m || reg >= 34) return;
+	*m = s_gpr[reg];
+	if (m->value != val) m->flags = 0;        /* stale GPR shadow -> don't trust */
+	else                 m->value = norm_sxy(val);
+}
+void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (!m || creg >= 32) return;
+	*m = s_cp2d[creg];
+	if (m->value != val) m->flags = 0;
+	else                 m->value = norm_sxy(val);
+}
+void pgxp_mem_lw(unsigned int reg, unsigned int addr, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (reg < 34) {
+		if (m) s_gpr[reg] = *m; else s_gpr[reg].flags = 0;
+		(void)val;
+	}
+}
+void pgxp_mem_lwc2(unsigned int creg, unsigned int addr, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (creg < 32) {
+		if (m) s_cp2d[creg] = *m; else s_cp2d[creg].flags = 0;
+		(void)val;
+	}
+}
+
+int pgxp_get_vertex_at(unsigned int addr, unsigned int value,
+                       float *ox, float *oy, float *ow)
+{
+	const pgxp_value *m;
+	unsigned int key;
+	float z;
+	if (g_pgxp_mode < PGXP_MEMORY)
+		return 0;
+	m = shadow_ptr(addr);
+	if (!m) return 0;
+	key = norm_sxy(value);
+	if (!(m->flags & PV_VALID) || m->value != key)
+		return 0;
+	*ox = truncate_pos(m->x);
+	*oy = truncate_pos(m->y);
+
+	/* reject a precise position that diverges wildly from the integer (a garbage
+	 * arithmetic result that still tag-matched) -> prevents stretched geometry. */
+	if (s_tolerance >= 0.0f) {
+		float dx = *ox - (float)sext11(value);
+		float dy = *oy - (float)sext11(value >> 16);
+		if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
+		if (dx > s_tolerance || dy > s_tolerance)
+			return 0;
+	}
+
+	/* Perspective W ONLY for a genuine 3D depth (un-modified GTE vertex). After CPU
+	 * arithmetic the Z is an approximation (PV_ZVALID cleared) -> w = 1 so the vertex
+	 * de-wobbles but never warps, and 2D elements that pass through tracked math
+	 * stay flat. Matches DuckStation's VALID_Z handling. */
+	if (m->flags & PV_ZVALID) {
+		z = m->z;
+		if (z < 1.0f) z = 1.0f;
+		*ow = z / PGXP_MAX_Z;
+		if (*ow > 1.0f) *ow = 1.0f;
+	} else {
+		*ow = 1.0f;
+	}
+	return 1;
 }
 
 int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow)

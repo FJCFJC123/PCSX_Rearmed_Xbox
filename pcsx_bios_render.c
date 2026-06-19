@@ -32,6 +32,7 @@ extern void xbox_gpu_wire(void);
 extern void xbox_spu_wire(void);  /* dfsound + Xbox DirectSound */
 extern void xbox_frametime_set_enabled(int on);  /* wall-clock master clock toggle */
 extern void xbox_dx8_overlay(int on);             /* diag overlay toggle */
+extern int  xbox_dx8_ram_mb(void);                /* total console RAM (MB) */
 extern int  cdra_init(void);   /* xbox_cdra.c */
 extern void SetIsoFile(const char *);  /* xbox_cdra.c */
 extern int  cdra_open(void);
@@ -167,8 +168,15 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 		xbox_frametime_set_enabled(g_gui_settings.master_clock == 0);  /* 0 = wall-clock on */
 		xbox_dx8_overlay(g_gui_settings.diag_overlay);
 		/* Video category: PGXP anti-wobble. Set before the CPU runs (fresh JIT, no
-		 * blocks to flush yet). */
-		pgxp_set_mode(g_gui_settings.pgxp);
+		 * blocks to flush yet). Memory/Full need the ~8MB address-keyed RAM shadow,
+		 * which a stock 64MB console has no headroom for -> downgrade to Geometry
+		 * there (128MB consoles keep the full address-matched depth). */
+		{
+			int pmode = g_gui_settings.pgxp;
+			if (pmode >= PGXP_MEMORY && xbox_dx8_ram_mb() < 96)
+				pmode = PGXP_GEOMETRY;
+			pgxp_set_mode(pmode);
+		}
 	}
 
 	if (psxInit() != 0)

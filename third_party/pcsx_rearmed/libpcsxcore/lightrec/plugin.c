@@ -143,7 +143,7 @@ static char cache_buf[64 * 1024];
  * truncation), keyed on the integer packed SXY the GTE just produced. Mirrors
  * the integer transform in gte.c (gteRTPS) -- see DuckStation gte.cpp:788-882.
  * vi selects the input vector V0/V1/V2 (cp2d[vi*2] lo/hi + cp2d[vi*2+1] lo). */
-static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy)
+static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy, int creg)
 {
 	float vx = (float)(s16)(regs->cp2d[vi * 2] & 0xffff);
 	float vy = (float)(s16)(regs->cp2d[vi * 2] >> 16);
@@ -169,7 +169,58 @@ static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy)
 	q = H / pz;
 	px = ofx / 65536.0f + mac1 * q;
 	py = ofy / 65536.0f + mac2 * q;
-	pgxp_gte_rtps(px, py, pz, sxy);
+	pgxp_gte_rtps(px, py, pz, sxy, creg);
+}
+
+/* PGXP value tracker: Lightrec calls this after a hooked op when PGXP is enabled.
+ * Operands are read from the synced register file. Memory ops fire in Memory+Full;
+ * the CPU-arithmetic ops only fire in Full (the taint pass flags them). */
+static void pgxp_mem_cb(struct lightrec_state *state, u32 op)
+{
+	struct lightrec_registers *regs = lightrec_get_registers(state);
+	u32 opcode = op >> 26;
+	u32 rs = (op >> 21) & 0x1f;
+	u32 rt = (op >> 16) & 0x1f;
+	u32 rd = (op >> 11) & 0x1f;
+	u32 addr = regs->gpr[rs] + (u32)(s32)(s16)(op & 0xffff);
+
+	switch (opcode) {
+	case 0x2b: pgxp_mem_sw  (addr, rt, regs->gpr[rt]);   break;  /* SW   RAM<-GPR */
+	case 0x3a: pgxp_mem_swc2(addr, rt, regs->cp2d[rt]);  break;  /* SWC2 RAM<-CP2 */
+	case 0x23: pgxp_mem_lw  (rt, addr, regs->gpr[rt]);   break;  /* LW   GPR<-RAM */
+	case 0x32: pgxp_mem_lwc2(rt, addr, regs->cp2d[rt]);  break;  /* LWC2 CP2<-RAM */
+	case 0x08:                                                   /* ADDI  */
+	case 0x09: pgxp_cpu_addi(rt, rs, regs->gpr[rs],
+	                         (u32)(s32)(s16)(op & 0xffff)); break;/* ADDIU */
+	case 0x00:                                                   /* SPECIAL */
+		switch (op & 0x3f) {
+		case 0x20: case 0x21:                                  /* ADD / ADDU */
+			pgxp_cpu_add(rd, rs, rt, regs->gpr[rs], regs->gpr[rt]); break;
+		case 0x22: case 0x23:                                  /* SUB / SUBU */
+			pgxp_cpu_sub(rd, rs, rt, regs->gpr[rs], regs->gpr[rt]); break;
+		case 0x00:                                             /* SLL  rd=rt<<sh */
+			pgxp_cpu_sll(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f); break;
+		case 0x04:                                             /* SLLV rd=rt<<(rs&31) */
+			pgxp_cpu_sll(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f); break;
+		case 0x02:                                             /* SRL  (logical) */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f, 0); break;
+		case 0x03:                                             /* SRA  (arithmetic) */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], (op >> 6) & 0x1f, 1); break;
+		case 0x06:                                             /* SRLV */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f, 0); break;
+		case 0x07:                                             /* SRAV */
+			pgxp_cpu_srx(rd, rt, regs->gpr[rt], regs->gpr[rs] & 0x1f, 1); break;
+		default: break;
+		}
+		break;
+	case 0x12:                                                   /* COP2 */
+		if (rs == 0) pgxp_cpu_mfc2(rt, rd);                    /* MFC2 (rt<-cp2[rd]) */
+		break;
+	case 0x3c:                                                   /* META (Lightrec) */
+		if ((op & 0x1f) == 0) pgxp_cpu_move(rd, rs, regs->gpr[rs]); /* MOV rd<-rs */
+		break;
+	default: break;
+	}
 }
 
 static void cop2_op(struct lightrec_state *state, u32 func)
@@ -190,11 +241,11 @@ static void cop2_op(struct lightrec_state *state, u32 func)
 	 * (SXY2); RTPT does three (SXY0/1/2 from V0/V1/V2). */
 	if (g_pgxp_mode >= PGXP_GEOMETRY) {
 		if ((func & 0x3f) == OP_CP2_RTPS) {
-			pgxp_do_vertex(regs, 0, regs->cp2d[14]);
+			pgxp_do_vertex(regs, 0, regs->cp2d[14], 14);
 		} else if ((func & 0x3f) == OP_CP2_RTPT) {
-			pgxp_do_vertex(regs, 0, regs->cp2d[12]);
-			pgxp_do_vertex(regs, 1, regs->cp2d[13]);
-			pgxp_do_vertex(regs, 2, regs->cp2d[14]);
+			pgxp_do_vertex(regs, 0, regs->cp2d[12], 12);
+			pgxp_do_vertex(regs, 1, regs->cp2d[13], 13);
+			pgxp_do_vertex(regs, 2, regs->cp2d[14], 14);
 		}
 	}
 }
@@ -505,11 +556,13 @@ static const struct lightrec_ops lightrec_ops = {
 	.enable_ram = lightrec_enable_ram,
 	.hw_direct = lightrec_can_hw_direct,
 	.code_inv = LIGHTREC_CODE_INV ? lightrec_code_inv : NULL,
+	.pgxp = pgxp_mem_cb,
 };
 
 static int lightrec_plugin_init(void)
 {
 	lightrec_map[PSX_MAP_KERNEL_USER_RAM].address = psxRegs.ptrs.psxM;
+	pgxp_set_ram_base(psxRegs.ptrs.psxM);   /* PGXP: host base for RAM-addr lookups */
 	lightrec_map[PSX_MAP_BIOS].address = psxRegs.ptrs.psxR;
 	lightrec_map[PSX_MAP_SCRATCH_PAD].address = psxRegs.ptrs.psxH;
 	lightrec_map[PSX_MAP_HW_REGISTERS].address = psxRegs.ptrs.psxH + 0x1000;
@@ -805,6 +858,10 @@ static void lightrec_plugin_apply_config()
 	lightrec_set_cycles_per_opcode(lightrec_state, cycles_per_op);
 
 	lightrec_set_unsafe_opt_flags(lightrec_state, lightrec_hacks);
+
+	/* PGXP Memory/Full: emit value-tracking hooks (level = GUI mode; recompiles). */
+	lightrec_set_pgxp(lightrec_state, g_pgxp_mode);
+
 	intApplyConfig();
 }
 

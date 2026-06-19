@@ -155,20 +155,49 @@ static float ty(int fy) { return (float)(fy - g_crop) * g_sy; }  /* sprite y */
 static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
 { return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
 
-/* PGXP: fill a textured vertex from a PS1 vertex word vw, using the precise
- * (sub-pixel) position + perspective W when the GTE produced it, else the integer
- * affine coord (w=1, PS1-native). The OFF check short-circuits before the lookup. */
-static void tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v)
+/* PS1 RAM address of a command-list word, or NOADDR if the list is a copy (GP0
+ * port path) rather than a DMA pointer into RAM. Lets the textured path use the
+ * address-keyed shadow (reliable W) in MEMORY mode. */
+#define PGXP_NOADDR 0xffffffffu
+static unsigned int pgxp_addr_of(const uint32_t *word)
 {
-	float px, py, pw;
-	if (g_pgxp_mode >= PGXP_GEOMETRY && pgxp_get_vertex(vw, &px, &py, &pw)) {
-		o->x = px * g_sx + (float)g_px_off;
-		o->y = (py - (float)g_crop) * g_sy;
-		o->w = pw;
-	} else {
-		o->x = vx(vw); o->y = vy(vw); o->w = 1.0f;
+	const unsigned char *base;
+	if (g_pgxp_mode < PGXP_MEMORY) return PGXP_NOADDR;
+	base = (const unsigned char *)pgxp_ram_base();
+	if (base) {
+		long off = (long)((const unsigned char *)word - base);
+		if (off >= 0 && off < 0x200000) return (unsigned int)off;
 	}
+	return PGXP_NOADDR;
+}
+
+/* PGXP: fill a textured vertex from a PS1 vertex word vw. In MEMORY mode and when
+ * the word's RAM address is known, the address-keyed shadow gives a reliable
+ * perspective W; otherwise the SXY cache gives de-wobble only (w=1); else affine. */
+/* Returns 1 if this vertex got a real perspective W (< 1) -- the caller forces a
+ * whole triangle affine unless ALL three did, since perspective-correct texturing
+ * needs consistent W across the triangle (mixed W warps the UVs). */
+static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, unsigned int addr)
+{
+	float gx, gy, gw, ax, ay, aw;
+	int gh = 0, ah = 0;
+	/* POSITION from the SXY-keyed cache: the same vertex word always maps to the
+	 * same screen position across adjacent triangles -> shared edges line up, no
+	 * sub-pixel cracks. (For a direct GTE vertex this equals the address shadow's
+	 * position anyway, but the cache guarantees consistency.) */
+	if (g_pgxp_mode >= PGXP_GEOMETRY)
+		gh = pgxp_get_vertex(vw, &gx, &gy, &gw);
+	/* PERSPECTIVE W from the address-keyed shadow (reliable, un-modified GTE depth). */
+	if (g_pgxp_mode >= PGXP_MEMORY && addr != PGXP_NOADDR)
+		ah = pgxp_get_vertex_at(addr, vw, &ax, &ay, &aw);
+
+	if (gh)      { o->x = gx * g_sx + (float)g_px_off; o->y = (gy - (float)g_crop) * g_sy; }
+	else if (ah) { o->x = ax * g_sx + (float)g_px_off; o->y = (ay - (float)g_crop) * g_sy; }
+	else         { o->x = vx(vw);    o->y = vy(vw); }
+
+	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
 	o->color = c; o->u = u; o->v = v;
+	return (ah && aw < 0.999f);     /* perspective W applied? */
 }
 
 /* PGXP: flat (untextured) vertex -- precise position de-wobbles, no W needed. */
@@ -394,7 +423,8 @@ static int get_texture(uint32_t tpage, uint32_t clut)
  * per channel is neutral (1.0x) and 0xff doubles -- matching texel*color/128. */
 static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
                     uint32_t c1, uint32_t v1, int u1, int t1,
-                    uint32_t c2, uint32_t v2, int u2, int t2)
+                    uint32_t c2, uint32_t v2, int u2, int t2,
+                    unsigned int a0, unsigned int a1, unsigned int a2)
 {
 	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
 	g_prim_count++;
@@ -416,9 +446,13 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
 	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
-	tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc);
-	tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc);
-	tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc);
+	{
+		int p0 = tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc, a0);
+		int p1 = tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc, a1);
+		int p2 = tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc, a2);
+		/* perspective-correct texturing needs consistent W -> all-or-nothing per tri */
+		if (!(p0 && p1 && p2)) { t[0].w = t[1].w = t[2].w = 1.0f; }
+	}
 	if (paletted) xbox_dx8_draw_tris_pal(t, 1, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(t, 1, slot, g_cur_blend);
 #endif
@@ -610,7 +644,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			g_cur_blend = blend_of(c, p[4] >> 16);
 			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]),
 			             c, p[3], UVU(p[4]), UVV(p[4]),
-			             c, p[5], UVU(p[6]), UVV(p[6]));
+			             c, p[5], UVU(p[6]), UVV(p[6]),
+			             pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
 		} break;
 		/* flat quad (4pt) */
 		case 0x28: case 0x29: case 0x2a: case 0x2b:
@@ -620,8 +655,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x2c: case 0x2d: case 0x2e: case 0x2f: {  /* textured quad */
 			int tex = get_texture(p[4] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[4] >> 16);
-			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]));
-			tri_tex(tex, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]), c, p[7], UVU(p[8]), UVV(p[8]));
+			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]),
+			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
+			tri_tex(tex, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]), c, p[7], UVU(p[8]), UVV(p[8]),
+			        pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]), pgxp_addr_of(&p[7]));
 		} break;
 
 		/* gouraud poly (3pt): c0,v0, c1,v1, c2,v2 */
@@ -631,7 +668,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x34: case 0x35: case 0x36: case 0x37: {  /* gouraud-textured 3pt */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
-			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]));
+			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
 		} break;
 		/* gouraud quad (4pt): c0,v0,c1,v1,c2,v2,c3,v3 */
 		case 0x38: case 0x39: case 0x3a: case 0x3b:
@@ -641,8 +679,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x3c: case 0x3d: case 0x3e: case 0x3f: {  /* gouraud-textured quad */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
-			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]));
-			tri_tex(tex, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]));
+			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
+			tri_tex(tex, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
+			        pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]), pgxp_addr_of(&p[10]));
 		} break;
 
 		/* polylines (0x48-0x4f mono, 0x58-0x5f gouraud): VARIABLE length, ended by
