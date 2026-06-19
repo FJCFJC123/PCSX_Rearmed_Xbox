@@ -22,6 +22,7 @@ extern char g_path_bios[128];     /* BIOS file (full path) */
 
 void xbox_paths_init(void);       /* detect partition, set defaults, load config */
 void xbox_config_save(void);      /* write settings + paths to <root>\ps1emu.cfg */
+void xbox_soft_reset(void);       /* save config, relaunch the XBE -> back to the GUI */
 
 #ifdef __cplusplus
 }
