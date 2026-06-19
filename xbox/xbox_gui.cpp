@@ -746,16 +746,17 @@ static void scrollbar(int x, int y, int w, int h, int total, int vis, int top)
  * Tune AF_EM (size) / AF_YADJ (baseline) if the text looks too big/small/high/low. */
 #define AF_CELL   64    /* atlas cell size (px) */
 #define AF_COLS   16
-#define AF_EM     42    /* GUI 'height' value that maps to scale 1.0 */
-#define AF_TRACK 114    /* per-glyph advance scale % (>100 spreads letters so glows don't merge) */
+#define AF_EM     36    /* maps GUI 'height' to scale: rendered cap height ~= height */
+#define AF_MID    33    /* cell row of the cap-area midpoint -> vertical centering anchor */
+#define AF_TRACK 105    /* per-glyph advance scale % (>100 spreads letters so glows don't merge) */
 static guitex g_tx_font;
-static const unsigned short g_af_adv[95] = {  /* advance*16, ASCII 32..126 */
-	124,181,357,434,460,684,457,192,242,242,398,456,384,308,178,266,
-	458,278,424,428,464,417,434,389,431,434,178,180,456,456,456,406,
-	696,514,437,490,478,424,406,498,488,189,394,490,386,622,496,502,
-	436,502,447,460,441,474,504,697,498,491,438,242,266,242,326,332,
-	229,392,420,392,420,392,286,420,416,188,188,394,188,620,416,408,
-	420,420,280,376,281,416,396,588,378,396,377,326,262,326,456
+static const unsigned short g_af_adv[95] = {  /* advance*16, ASCII 32..126 (baseline-v2 atlas) */
+	215,282,322,519,431,620,540,190,283,283,324,519,784,257,235,226,
+	431,431,431,431,431,431,431,431,431,431,248,248,519,519,519,359,
+	619,479,472,454,514,423,423,508,518,230,230,480,394,616,518,526,
+	454,526,477,446,422,502,479,683,477,448,449,283,226,283,519,310,
+	310,418,443,367,443,420,269,443,441,212,212,412,212,645,441,425,
+	443,443,305,368,296,441,404,572,399,404,360,441,226,441,519
 };
 static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i > 94) ? ('?' - 32) : i; }
 
@@ -776,10 +777,10 @@ static void label(int x, int y, const char *s, unsigned height, D3DCOLOR c, int 
 	cell  = (float)AF_CELL * scale;
 	if (center_w > 0) x += (center_w - af_width(s, height)) / 2;
 	penX = (float)x;
-	/* glyphs are CENTERED inside their 64px cells, so center the cell vertically on
-	 * the [y, y+height] text box and (per glyph below) horizontally on its advance
-	 * slot -- otherwise narrow letters get huge gaps and wide ones overlap. */
-	topY = (float)y + (float)height * 0.5f - cell * 0.5f;
+	/* baseline-packed atlas (v2): every cell shares the same top so glyph baselines
+	 * (cell row 49) line up and descenders hang; glyphs are left-packed so we draw
+	 * each cell straight at the pen. Center the cap area vertically on the text box. */
+	topY = (float)y + (float)height * 0.5f - (float)AF_MID * scale;
 
 	g_dev->SetTexture(0, g_tx_font.t);
 	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_MODULATE);   /* glyph * tint */
@@ -800,13 +801,12 @@ static void label(int x, int y, const char *s, unsigned height, D3DCOLOR c, int 
 		int col = idx % AF_COLS, row = idx / AF_COLS;
 		float u0 = (float)(col * AF_CELL), v0 = (float)(row * AF_CELL);
 		float adv = (float)g_af_adv[idx] / 16.0f * scale * (float)AF_TRACK / 100.0f;
-		float gx  = penX + (adv - cell) * 0.5f;   /* center the cell-centered glyph on its advance slot */
 		if (*s != ' ') {
 			texvert v[4] = {
-				{ gx - 0.5f,        topY - 0.5f,        0.0f, 1.0f, c, u0,           v0           },
-				{ gx + cell - 0.5f, topY - 0.5f,        0.0f, 1.0f, c, u0 + AF_CELL, v0           },
-				{ gx - 0.5f,        topY + cell - 0.5f, 0.0f, 1.0f, c, u0,           v0 + AF_CELL },
-				{ gx + cell - 0.5f, topY + cell - 0.5f, 0.0f, 1.0f, c, u0 + AF_CELL, v0 + AF_CELL },
+				{ penX - 0.5f,        topY - 0.5f,        0.0f, 1.0f, c, u0,           v0           },
+				{ penX + cell - 0.5f, topY - 0.5f,        0.0f, 1.0f, c, u0 + AF_CELL, v0           },
+				{ penX - 0.5f,        topY + cell - 0.5f, 0.0f, 1.0f, c, u0,           v0 + AF_CELL },
+				{ penX + cell - 0.5f, topY + cell - 0.5f, 0.0f, 1.0f, c, u0 + AF_CELL, v0 + AF_CELL },
 			};
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(texvert));
 		}
