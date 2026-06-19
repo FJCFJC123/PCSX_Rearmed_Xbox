@@ -11,11 +11,6 @@ directly instead of falling back to a software blitter. This project wires those
 two facts together and adds the Xbox-specific plumbing needed to make them run on
 a fixed 64 MB (or 128 MB-modded) console.
 
-> **Status:** In active development. Several commercial titles boot and run
-> (Crash Bandicoot, Crash Team Racing, Spyro, Test Drive Off-Road, Medal of
-> Honor, and others); some CPU-heavy titles (e.g. Ape Escape) are not yet
-> full-speed. This is a hobbyist/research port, not a finished product.
-
 ---
 
 ## Table of contents
@@ -250,10 +245,6 @@ W (else affine), avoiding UV seams; positions come from the value-keyed cache so
 shared vertex maps identically across adjacent triangles (no edge cracks); and a
 `Validate` on the store path means the taint analysis erring toward *more* tracking
 can only miss an optimization, never corrupt geometry.
-
-The hard residual — a game re-projecting a "shared" vertex with slightly different
-coordinates per triangle — is the inherent vertex-welding limit of PGXP that even
-desktop emulators exhibit.
 
 ---
 
