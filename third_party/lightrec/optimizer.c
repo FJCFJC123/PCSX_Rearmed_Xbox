@@ -2383,9 +2383,10 @@ static int lightrec_flag_pgxp_taint(struct lightrec_state *state,
 					tainted[c.r.rd] = src;
 				flag = src;
 				handled = true;
-			} else if (c.r.op == OP_SPECIAL_SLL ||
-				   c.r.op == OP_SPECIAL_SLLV) {
-				bool src = tainted[c.r.rt];   /* rd = rt << sh (value = rt) */
+			} else if (c.r.op == OP_SPECIAL_SLL  || c.r.op == OP_SPECIAL_SLLV ||
+				   c.r.op == OP_SPECIAL_SRL  || c.r.op == OP_SPECIAL_SRA  ||
+				   c.r.op == OP_SPECIAL_SRLV || c.r.op == OP_SPECIAL_SRAV) {
+				bool src = tainted[c.r.rt];   /* rd = rt >>/<< sh (value = rt) */
 				if (c.r.rd)
 					tainted[c.r.rd] = src;
 				flag = src;

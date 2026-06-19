@@ -71,6 +71,8 @@ void pgxp_cpu_add (unsigned int rd, unsigned int rs, unsigned int rt,
 void pgxp_cpu_sub (unsigned int rd, unsigned int rs, unsigned int rt,
                    unsigned int rsVal, unsigned int rtVal);
 void pgxp_cpu_sll (unsigned int rd, unsigned int rt, unsigned int rtVal, unsigned int sh);
+void pgxp_cpu_srx (unsigned int rd, unsigned int rt, unsigned int rtVal,
+                   unsigned int sh, int sign);   /* SRL (sign=0) / SRA (sign=1) */
 void pgxp_mem_sw  (unsigned int addr, unsigned int reg,  unsigned int val);  /* RAM <- GPR */
 void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val);  /* RAM <- CP2 */
 void pgxp_mem_lw  (unsigned int reg,  unsigned int addr, unsigned int val);  /* GPR <- RAM */
