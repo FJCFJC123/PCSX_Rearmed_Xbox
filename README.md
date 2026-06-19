@@ -24,6 +24,7 @@ a fixed 64 MB (or 128 MB-modded) console.
 - [Architecture overview](#architecture-overview)
 - [Building the XBE](#building-the-xbe)
 - [The Direct3D 8 / NV2A renderer](#the-direct3d-8--nv2a-renderer)
+- [PGXP (anti-wobble)](#pgxp-anti-wobble)
 - [Xbox-specific techniques](#xbox-specific-techniques)
 - [Front-end and cover art](#front-end-and-cover-art)
 - [Running it](#running-it)
@@ -191,6 +192,71 @@ as a full-screen A1R5G5B5 background so the image still shows.
 
 ---
 
+## PGXP (anti-wobble)
+
+The PS1's GTE projects vertices in fixed point and truncates screen X/Y to 16-bit
+integers with no sub-pixel fraction, and the GPU rasterizes affine (no perspective
+W). That produces the signature PS1 look: polygons jitter/"wobble" as the camera
+moves, and textures swim/warp across triangles. PGXP (Precision Geometry Transform
+Pipeline) recovers the precise, perspective-correct geometry. This is a from-scratch
+implementation adapted from DuckStation, including the dynarec taint analysis, run
+on a 733 MHz CPU.
+
+It's a **four-mode cost ladder** (selectable in Video Settings), each tier paying
+only for what it needs:
+
+| Mode | What it does | Cost |
+|------|--------------|------|
+| **Off** | nothing (byte-identical baseline) | none |
+| **Geometry** | sub-pixel **de-wobble** — recompute the GTE projection in float and use the precise X/Y; textures stay affine | low (JIT-resident) |
+| **Memory** | + **perspective-correct textures** — follow GTE output (`SWC2`) into RAM and look it up by command-list address, where the depth is reliable | medium |
+| **Full** | + **CPU tracking** — follow precision through register arithmetic (`MFC2`/`MOVE`/`ADD`/`SUB`/shifts) for vertices transformed in CPU code | higher |
+
+**Producer.** When PGXP is on, the GTE op (`cop2_op` in the Lightrec plugin)
+recomputes the RTPS/RTPT projection in floating point and caches the precise vertex
+keyed on its packed screen coordinate.
+
+**Geometry tier** is JIT-resident and needs no recompiler changes — Lightrec
+already routes GTE ops through a C callback. The cached depth is ambiguous (two
+vertices can project to the same pixel), so this tier uses precise X/Y only
+(de-wobble), exactly like DuckStation's vertex-cache path.
+
+**Memory tier** gives reliable depth by following the value into RAM: the producer
+seeds the COP2 register shadow, `SWC2` copies it into an address-keyed RAM shadow,
+and the renderer looks the vertex up by the command-list address it came from. Only
+the rare COP2 memory ops (`SWC2`/`LWC2`) are hooked, so it's cheap. The ~8 MB shadow
+means Memory/Full are **gated to 128 MB consoles** (downgraded to Geometry on 64 MB,
+in both the boot path and the menu).
+
+**Full tier — taint analysis.** Following precision through CPU arithmetic naively
+would hook *every* `SW`/`LW`/ALU op — unaffordable at 733 MHz. Instead a
+compile-time **taint pass** in the Lightrec optimizer (modeled on its existing
+flag-setting passes) forward-tracks which registers can hold a vertex value within
+a block and flags **only** the instructions a value actually flows through. The
+emitter hooks just those, so the flood of untracked ops stays free and FPS stays
+near Memory mode. The propagation math (16-bit-component fixed point) is ported from
+DuckStation's `CPU_*` functions.
+
+**Renderer.** Textured primitives are drawn `XYZRHW` with `rhw = 1/W` so the NV2A
+interpolates texcoords perspective-correct; `W = 1` is affine (PS1-native), so Off
+is unchanged.
+
+**Correctness safety nets.** Several guards keep it robust rather than producing
+garbage: perspective is applied only for a genuine GTE depth (a `PV_ZVALID` flag —
+after CPU arithmetic the depth is approximate, so those vertices de-wobble but don't
+warp); a tolerance check rejects a precise position that diverged too far; a
+textured triangle uses perspective only if **all three** vertices have a consistent
+W (else affine), avoiding UV seams; positions come from the value-keyed cache so a
+shared vertex maps identically across adjacent triangles (no edge cracks); and a
+`Validate` on the store path means the taint analysis erring toward *more* tracking
+can only miss an optimization, never corrupt geometry.
+
+The hard residual — a game re-projecting a "shared" vertex with slightly different
+coordinates per triangle — is the inherent vertex-welding limit of PGXP that even
+desktop emulators exhibit.
+
+---
+
 ## Xbox-specific techniques
 
 These are the pieces that make a PS1 emulator actually run inside the Original
@@ -347,20 +413,23 @@ Configuration (paths and settings) is stored in `ps1emu.cfg` on the data root.
 ```
 PS1 Emu.vcxproj         MSBuild project (Release|Win32 -> default.xbe + ISO)
 main.cpp                Entry point: D3D device, prealloc, fast-mem, GUI, boot
-xbox_gpu_dx8.cpp        DX8/NV2A backend (device, batching, texture/palette pools)
-xbox_gpu_dx8_glue.c     gpulib GP0 stream -> transformed vertex batches
-xbox_dx8.h              C ABI between the glue and the backend
-xbox_fastmem.c          PTE-aliased 4x-mirrored PS1 RAM for Lightrec
-xbox_frametime.c        Wall-clock frame limiter (GetTickCount + spin)
-xbox_chd.c              CHD live decode + optional .bin/.cue preload to a slot
-xbox_cover.c            Cover decode (lodepng PNG / stb JPG-BMP)
-xbox_gui.cpp            Front-end GUI, cover matching, layout
-xbox_sound.c            DirectSound output
-xbox_input.c            XInput
-xbox_mcd.c / xbox_file.c  Memory cards + Win32 file I/O
-xbox_paths.c            Data-root detection + config
+xbox/                   Xbox platform layer (the xbox_* files below):
+  xbox_gpu_dx8.cpp        DX8/NV2A backend (device, batching, texture/palette pools)
+  xbox_gpu_dx8_glue.c     gpulib GP0 stream -> transformed vertex batches; PGXP consume
+  xbox_dx8.h              C ABI between the glue and the backend
+  xbox_pgxp.c             PGXP: vertex cache, RAM/register shadows, CPU propagation
+  xbox_fastmem.c          PTE-aliased 4x-mirrored PS1 RAM for Lightrec
+  xbox_frametime.c        Wall-clock frame limiter (GetTickCount + spin)
+  xbox_chd.c              CHD live decode + optional .bin/.cue preload to a slot
+  xbox_cover.c            Cover decode (lodepng PNG / stb JPG-BMP)
+  xbox_gui.cpp            Front-end GUI, cover matching, layout
+  xbox_sound.c            DirectSound output
+  xbox_input.c            XInput
+  xbox_mcd.c / xbox_file.c  Memory cards + Win32 file I/O
+  xbox_paths.c            Data-root detection + config
 Media/gui/              Committed GUI textures (.dds) and SFX (.wav)
-third_party/            Vendored dependencies (see below)
+third_party/            Vendored dependencies (see below); lightrec is locally
+                        modified for the PGXP taint pass + value-tracking hooks
 docs/                   Supplementary notes
 ```
 
