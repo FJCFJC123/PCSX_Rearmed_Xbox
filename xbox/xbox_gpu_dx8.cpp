@@ -70,6 +70,14 @@ static void patch_kernel_128mb(void)
 
 static IDirect3DDevice8 *g_dev;
 static int g_scene;
+/* Persistent off-screen render target the renderer composites into. The swap chain is a
+ * triple-buffered FLIP chain whose back buffers rotate and DON'T preserve their contents,
+ * so the cross-frame persistence the 2D/unified-feed path relies on lives here instead.
+ * present() draws this onto the current back buffer as a 1:1 fullscreen quad (a render-to-
+ * texture present, like blit_vram_bg) rather than CopyRects, whose source/dest can't be the
+ * active render target. g_comp is surface level 0 of g_comp_tex. Phase 1: plain (untiled). */
+static IDirect3DTexture8 *g_comp_tex;
+static IDirect3DSurface8 *g_comp;
 
 
 /* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
@@ -206,6 +214,8 @@ extern "C" void xbox_dx8_shutdown(void)
 			if (g_texmem[i]) { MmFreeContiguousMemory(g_texmem[i]); g_texmem[i] = 0; }
 		g_texpool_n = 0;
 	}
+	if (g_comp) { g_comp->Release(); g_comp = 0; }
+	if (g_comp_tex) { g_comp_tex->Release(); g_comp_tex = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -350,10 +360,12 @@ extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* (reverted; kept
 
 static void begin_frame(void)
 {
-	/* persistent framebuffer via D3DSWAPEFFECT_COPY (set at device create): Present
-	 * preserves the backbuffer, so we DON'T clear -- a PS1 double-buffer flip that
-	 * re-shows an already-presented page keeps its pixels (no black flicker). The
-	 * game's own fill-rects clear where it intends a fresh frame. */
+	/* Composite into the persistent off-screen RT (g_comp), not the back buffer: the FLIP
+	 * chain rotates back buffers and does NOT preserve contents, so the persistence we
+	 * rely on (a PS1 double-buffer flip re-showing an already-presented page, and mid-frame
+	 * 2D uploads) lives in g_comp. We DON'T clear it -- the game's own fill-rects clear
+	 * where it intends a fresh frame. present() copies g_comp to the back buffer and flips. */
+	if (g_comp) g_dev->SetRenderTarget(g_comp, NULL);
 	g_dev->BeginScene();
 	g_scene = 1;
 	set_states();
@@ -368,10 +380,30 @@ extern "C" void xbox_dx8_set_device(void *dev) { g_dev = (IDirect3DDevice8 *)dev
  * is forced into the low 64MB the audio DMA can actually reach. */
 extern "C" void xbox_dx8_prealloc(void) { if (g_dev) create_tex_pool(); }
 
+/* Create the persistent compositing RT as a render-target TEXTURE (full backbuffer size,
+ * back-buffer format) so present() can sample it for the fullscreen-quad blit. g_comp is
+ * its surface level 0 (the SetRenderTarget target). Cleared once so the bars start black.
+ * Phase 1 is plain; Phase 2 swaps in a tiled surface for faster fill. */
+static void ensure_comp_rt(void)
+{
+	if (!g_dev || g_comp_tex) return;
+	/* LINEAR format: the backbuffer sizes (640x480/1280x720/1920x1080) are all non-power-
+	 * of-2, which the NV2A can't store swizzled -- a tiled/swizzled RT texture samples back
+	 * as tile-sized blocks. A LIN target renders and samples row-major (sampled with texel
+	 * UVs, like g_vram_tex), so the present quad is an exact copy. */
+	if (SUCCEEDED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET,
+	                                   D3DFMT_LIN_X8R8G8B8, D3DPOOL_DEFAULT, &g_comp_tex)) && g_comp_tex
+	    && SUCCEEDED(g_comp_tex->GetSurfaceLevel(0, &g_comp)) && g_comp) {
+		g_dev->SetRenderTarget(g_comp, NULL);
+		g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	}
+}
+
 extern "C" int xbox_dx8_init(void)
 {
 	if (!g_dev) return -1;
 	create_tex_pool();   /* allocate the texture slots ONCE, outside any scene */
+	ensure_comp_rt();    /* persistent compositing RT (the FLIP chain loses back-buffer contents) */
 	set_ortho();         /* screen-pixel -> clip space (proper HW clipping) */
 	begin_frame();
 	return 0;
@@ -947,6 +979,36 @@ static void p8_spike_draw(void)
 	invalidate_state_cache();
 }
 
+/* Draw the composited frame (g_comp_tex) onto the CURRENT render target as a 1:1 fullscreen
+ * quad. Same size as the back buffer, so point-sampled clamp = an exact copy. This is the
+ * present path (vs CopyRects, which can't involve the active render target on Xbox) and it
+ * matches how the GUI reaches the screen (draw + flip), so interlaced 1080i behaves too. */
+static void present_comp_quad(void)
+{
+	DXVT q[6];
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	int i;
+	/* LIN texture -> TEXEL UVs (0..w, 0..h), not normalized. */
+	q[0].x = 0; q[0].y = 0; q[0].u = 0; q[0].v = 0;
+	q[1].x = W; q[1].y = 0; q[1].u = W; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = W; q[2].v = H;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0; q[5].v = H;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_comp_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -972,6 +1034,19 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
-	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
-	begin_frame();   /* open scene for the next frame (no clear) */
+	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
+	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
+	 * ahead instead of stalling a whole vblank when a frame overruns one refresh. */
+	if (g_comp_tex) {
+		IDirect3DSurface8 *bb = 0;
+		if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+			g_dev->SetRenderTarget(bb, NULL);
+			g_dev->BeginScene();
+			present_comp_quad();
+			g_dev->EndScene();
+			bb->Release();
+		}
+	}
+	g_dev->Present(NULL, NULL, NULL, NULL);
+	begin_frame();   /* re-bind g_comp + open the next frame's scene (no clear) */
 }
