@@ -33,6 +33,9 @@ typedef struct {
 	int gui_sfx;      /* 0/1 menu sound effects + ambient loop */
 	/* video */
 	int pgxp;         /* PGXP anti-wobble: 0 off, 1 geometry, 2 memory, 3 full/cpu */
+	int video_mode;   /* output resolution: 0 = SD 480, 1 = 720p, 2 = 1080i.
+	                   * Applied at boot (device create) from the saved value; a change
+	                   * in the GUI takes effect via a soft reset. Forced to 0 on 64MB. */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;
