@@ -28,12 +28,16 @@ typedef struct {
 int g_pgxp_mode = PGXP_OFF;
 
 /* Compact direct-mapped vertex cache (DuckStation's full 2048x2048 table is
- * ~80MB -- infeasible here). 2^17 entries * 20B ~= 2.6MB, allocated lazily so OFF
- * costs nothing. Collisions overwrite; a value-tag check rejects wrong hits. */
-#define PGXP_VC_BITS 17
-#define PGXP_VC_SIZE (1u << PGXP_VC_BITS)
-#define PGXP_VC_MASK (PGXP_VC_SIZE - 1u)
+ * ~80MB -- infeasible here), allocated lazily so OFF costs nothing. Collisions
+ * overwrite; a value-tag check rejects wrong hits. Size is mode-adaptive: small
+ * on Geometry (the only tier on a 64MB console, where headroom is scarce), larger
+ * on Memory/Full (128MB only) to cut mid-frame hash collisions that flicker as
+ * thin cracks between adjacent triangles. */
+#define PGXP_VC_BITS_SMALL 17u    /* 2^17 * 20B ~= 2.6MB */
+#define PGXP_VC_BITS_BIG   18u    /* 2^18 * 20B ~= 5.2MB (128MB Memory/Full) */
 static pgxp_value *s_vcache;
+static unsigned int s_vc_bits = PGXP_VC_BITS_SMALL;
+static unsigned int s_vc_mask = (1u << PGXP_VC_BITS_SMALL) - 1u;
 
 /* tolerance (px) between precise and integer coords before a cache hit is
  * trusted; < 0 disables the check. A value-matched hit is already ~exact, so this
@@ -73,7 +77,7 @@ static pgxp_value *shadow_ptr(unsigned int a)
 static unsigned int vc_index(unsigned int sxy)
 {
 	unsigned int h = sxy * 2654435761u;          /* Knuth multiplicative hash */
-	return (h >> (32 - PGXP_VC_BITS)) & PGXP_VC_MASK;
+	return (h >> (32 - s_vc_bits)) & s_vc_mask;
 }
 
 static int sext11(unsigned int v)
@@ -111,14 +115,21 @@ void pgxp_set_mode(int mode)
 		return;
 	}
 
-	if (!s_vcache) {
-		s_vcache = (pgxp_value *)malloc(PGXP_VC_SIZE * sizeof(pgxp_value));
+	{
+		/* mode-adaptive cache size: bigger on Memory/Full (128MB-only) to reduce
+		 * collision cracks; small on Geometry so a 64MB console stays bootable. */
+		unsigned int bits = (mode >= PGXP_MEMORY) ? PGXP_VC_BITS_BIG : PGXP_VC_BITS_SMALL;
+		unsigned int n    = 1u << bits;
+		if (!s_vcache || s_vc_bits != bits) {     /* (re)allocate on a size change */
+			if (s_vcache) { free(s_vcache); s_vcache = 0; }
+			s_vcache = (pgxp_value *)malloc(n * sizeof(pgxp_value));
+			s_vc_bits = bits;
+			s_vc_mask = n - 1u;
+		}
 		if (s_vcache)
-			memset(s_vcache, 0, PGXP_VC_SIZE * sizeof(pgxp_value));
+			memset(s_vcache, 0, n * sizeof(pgxp_value));
 		else
-			g_pgxp_mode = PGXP_OFF;              /* OOM -> behave as OFF */
-	} else {
-		memset(s_vcache, 0, PGXP_VC_SIZE * sizeof(pgxp_value));
+			g_pgxp_mode = PGXP_OFF;               /* OOM -> behave as OFF */
 	}
 
 	/* MEMORY/FULL: the ~8MB address-keyed RAM shadow (only when needed). */
