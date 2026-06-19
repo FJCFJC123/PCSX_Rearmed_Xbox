@@ -27,6 +27,12 @@
 #include "psxmem.h"
 #include "../include/compiler_features.h"
 
+/* Widescreen horizontal FOV scale (see gte.h). Numerator over a fixed
+ * denominator of 4; default 4 == 1.0 (identity, applied as *4>>2 which is exact
+ * for the multiple-of-4 product). 3 == 3/4 -> 16:9 FOV. */
+int gte_x_num = 4;
+void gteSetWidescreen(int on) { gte_x_num = on ? 3 : 4; }
+
 #define VX(n) (n < 3 ? regs->CP2D.p[n << 1].sw.l : regs->CP2D.p[9].sw.l)
 #define VY(n) (n < 3 ? regs->CP2D.p[n << 1].sw.h : regs->CP2D.p[10].sw.l)
 #define VZ(n) (n < 3 ? regs->CP2D.p[(n << 1) + 1].sw.l : regs->CP2D.p[11].sw.l)
@@ -433,7 +439,11 @@ void gteRTPS(psxCP2Regs *regs) {
 	quotient = limE(DIVIDE(gteH, gteSZ3));
 	gteSXY0 = gteSXY1;
 	gteSXY1 = gteSXY2;
-	gteSX2 = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient)) >> 16);
+	/* X offset-from-center scaled by gte_x_num/4 for widescreen FOV (16:9 = 3/4,
+	 * off = 4/4 identity). >>2 instead of /4: the product is a multiple of 4 only
+	 * for the identity case, but a 1-LSB truncation on the widescreen path is well
+	 * below sub-pixel and matched by the PGXP producer's float scale. */
+	gteSX2 = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient * gte_x_num >> 2)) >> 16);
 	gteSY2 = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
 
 	tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
@@ -465,7 +475,7 @@ void gteRTPT(psxCP2Regs *regs) {
 		gteIR3 = limB3(gteMAC3, 0);
 		fSZ(v) = limD(gteMAC3);
 		quotient = limE(DIVIDE(gteH, fSZ(v)));
-		fSX(v) = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient)) >> 16);
+		fSX(v) = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient * gte_x_num >> 2)) >> 16); /* widescreen X scale */
 		fSY(v) = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
 	}
 

@@ -32,6 +32,9 @@ typedef struct {
 	int chd_live;     /* 0 = preload (extract to X/Y/Z), 1 = live decode via cdriso */
 	int gui_sfx;      /* 0/1 menu sound effects + ambient loop */
 	/* video */
+	int aspect;       /* display aspect: 0 = 4:3 (pillarbox), 1 = Stretch (anamorphic),
+	                   * 2 = 16:9 (true widescreen: GTE FOV scale + 16:9 image area).
+	                   * Applied at boot; no soft reset needed. */
 	int pgxp;         /* PGXP anti-wobble: 0 off, 1 geometry, 2 memory, 3 full/cpu */
 	int video_mode;   /* output resolution: 0 = SD 480, 1 = 720p, 2 = 1080i.
 	                   * Applied at boot (device create) from the saved value; a change

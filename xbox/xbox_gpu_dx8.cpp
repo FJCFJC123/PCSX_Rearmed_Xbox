@@ -86,26 +86,57 @@ struct DXVT { float x, y, z, rhw; DWORD color; float u, v; };
 #define FVF_TEX  (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
 
 /* Output geometry (set once by main() via xbox_dx8_set_screen). The full backbuffer
- * is g_fb_w x g_fb_h; the PS1 picture is rendered into a 4:3 area of g_img_w x g_img_h
- * pillarboxed at x=g_img_x (full height). Defaults = 640x480 SD == whole screen. */
+ * is g_fb_w x g_fb_h; the PS1 picture is rendered into an image area of g_img_w x
+ * g_img_h at (g_img_x, g_img_y). The aspect (g_aspect) decides the area:
+ *   0 = 4:3      pillarboxed (height-bound 4:3, centered horizontally) -- default
+ *   1 = Stretch  whole backbuffer (anamorphic fill)
+ *   2 = 16:9     full width, height-bound to 16:9 (letterboxed on a 4:3 backbuffer;
+ *                whole screen on a 16:9 HD backbuffer). Pairs with the GTE FOV scale.
+ * Defaults = 640x480 SD 4:3 == whole screen. */
 static int g_fb_w = 640, g_fb_h = 480;
-static int g_img_w = 640, g_img_h = 480, g_img_x = 0;
+static int g_img_w = 640, g_img_h = 480, g_img_x = 0, g_img_y = 0;
+static int g_aspect = 0;
+
+/* Recompute the image area from the stored backbuffer size for the given aspect.
+ * No device state changes -> safe to call at boot after the GUI choice is known
+ * (unlike the resolution change, which needs a device recreate / soft reset). */
+extern "C" void xbox_dx8_set_aspect(int aspect)
+{
+	if (aspect < 0 || aspect > 2) aspect = 0;
+	g_aspect = aspect;
+	switch (aspect) {
+	default: /* 4:3 */
+		g_img_h = g_fb_h;
+		g_img_w = g_fb_h * 4 / 3;
+		if (g_img_w > g_fb_w) g_img_w = g_fb_w;
+		break;
+	case 1:  /* Stretch: anamorphic full-screen fill */
+		g_img_w = g_fb_w;
+		g_img_h = g_fb_h;
+		break;
+	case 2:  /* 16:9: full width, height bound to 16:9 */
+		g_img_w = g_fb_w;
+		g_img_h = g_fb_w * 9 / 16;
+		if (g_img_h > g_fb_h) g_img_h = g_fb_h;
+		break;
+	}
+	g_img_x = (g_fb_w - g_img_w) / 2;   /* center -> side bars */
+	g_img_y = (g_fb_h - g_img_h) / 2;   /* center -> top/bottom bars (16:9 on 4:3) */
+	/* One-time wipe so the border bars start black (the renderer never clears the
+	 * content; bars are then kept black per-frame by the present path). */
+	if (g_dev) g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+}
 
 extern "C" void xbox_dx8_set_screen(int fb_w, int fb_h)
 {
 	if (fb_w <= 0 || fb_h <= 0) return;
 	g_fb_w = fb_w; g_fb_h = fb_h;
-	g_img_h = fb_h;                 /* fill full height */
-	g_img_w = fb_h * 4 / 3;         /* 4:3 picture */
-	if (g_img_w > fb_w) g_img_w = fb_w;
-	g_img_x = (fb_w - g_img_w) / 2; /* center -> side pillarbox bars */
-	/* One-time wipe so the side bars start black (the renderer never clears the
-	 * content; bars are then kept black per-frame by the present path). */
-	if (g_dev) g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	xbox_dx8_set_aspect(g_aspect);  /* derive the image area (defaults to 4:3) */
 }
 extern "C" int xbox_dx8_img_w(void) { return g_img_w; }
 extern "C" int xbox_dx8_img_h(void) { return g_img_h; }
 extern "C" int xbox_dx8_img_x(void) { return g_img_x; }
+extern "C" int xbox_dx8_img_y(void) { return g_img_y; }
 
 static int g_req_vmode;   /* DIAG: video_mode main() loaded from cfg (what was REQUESTED) */
 extern "C" void xbox_dx8_set_req_mode(int vm) { g_req_vmode = vm; }
@@ -129,15 +160,22 @@ static void set_ortho(void)
 	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
 }
 
-/* keep the pillarbox bars black without touching the persistent content area:
- * clear only the two side strips outside the 4:3 image. No-op when not pillarboxed. */
+/* keep the border bars black without touching the persistent content area: clear
+ * the strips outside the image area. Side strips for 4:3 pillarbox; top/bottom for
+ * a 16:9 letterbox on a 4:3 backbuffer. No-op when the image fills the screen. */
 static void clear_pillarbox_bars(void)
 {
-	D3DRECT r[2];
-	if (g_img_x <= 0) return;
-	r[0].x1 = 0;                 r[0].y1 = 0; r[0].x2 = g_img_x;          r[0].y2 = g_fb_h;
-	r[1].x1 = g_img_x + g_img_w; r[1].y1 = 0; r[1].x2 = g_fb_w;          r[1].y2 = g_fb_h;
-	g_dev->Clear(2, r, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	D3DRECT r[4];
+	int n = 0;
+	if (g_img_x > 0) {   /* left + right pillarbox */
+		r[n].x1 = 0;                 r[n].y1 = 0; r[n].x2 = g_img_x; r[n].y2 = g_fb_h; n++;
+		r[n].x1 = g_img_x + g_img_w; r[n].y1 = 0; r[n].x2 = g_fb_w;  r[n].y2 = g_fb_h; n++;
+	}
+	if (g_img_y > 0) {   /* top + bottom letterbox */
+		r[n].x1 = 0; r[n].y1 = 0;                 r[n].x2 = g_fb_w; r[n].y2 = g_img_y; n++;
+		r[n].x1 = 0; r[n].y1 = g_img_y + g_img_h; r[n].x2 = g_fb_w; r[n].y2 = g_fb_h;  n++;
+	}
+	if (n) g_dev->Clear(n, r, D3DCLEAR_TARGET, 0, 1.0f, 0);
 }
 
 /* 16bpp FALLBACK texture pool (A1R5G5B5, 128KB/slot): backs 15-bit direct-color
@@ -464,10 +502,10 @@ extern "C" void xbox_dx8_blit_vram_bg(const unsigned short *src, int w, int h)
 			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * w, w * 2);
 		g_vram_tex->UnlockRect(0);
 	}
-	/* fill the 4:3 image area (pillarboxed); LIN textures use texel (not normalized) UVs */
+	/* fill the image area (pillar/letterboxed); LIN textures use texel (not normalized) UVs */
 	{
 	float x0 = (float)g_img_x, x1 = (float)(g_img_x + g_img_w);
-	float y0 = 0.0f,           y1 = (float)g_img_h;
+	float y0 = (float)g_img_y, y1 = (float)(g_img_y + g_img_h);
 	q[0].x = x0; q[0].y = y0; q[0].u = 0;        q[0].v = 0;
 	q[1].x = x1; q[1].y = y0; q[1].u = (float)w; q[1].v = 0;
 	q[2].x = x1; q[2].y = y1; q[2].u = (float)w; q[2].v = (float)h;

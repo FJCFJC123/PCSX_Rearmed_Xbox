@@ -69,6 +69,14 @@ struct psxCP2Regs;
 
 extern const unsigned char gte_cycletab[64];
 
+/* Widescreen (16:9) FOV: horizontal projection scale numerator over a fixed
+ * denominator of 4. Default 4 == 1.0 (no change); 3 == 3/4 widens the GTE's
+ * horizontal field of view so the game renders more world to the sides. Read by
+ * the RTPS/RTPT projection AND the PGXP precise producer (lightrec/plugin.c) so
+ * the integer and precise vertex X stay in sync. */
+extern int gte_x_num;
+void gteSetWidescreen(int on);   /* on -> gte_x_num = 3 (16:9); off -> 4 (1.0) */
+
 void gteCheckStall(u32 op);
 
 u32  MFC2(struct psxCP2Regs *regs, int reg);

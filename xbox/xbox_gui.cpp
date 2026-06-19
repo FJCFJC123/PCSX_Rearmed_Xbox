@@ -261,6 +261,7 @@ static void gui_load_settings(void)
 	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
+	vid_rows[0].val  = clampi(g_gui_settings.aspect,       0, 2);   /* aspect ratio */
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
 	vid_rows[VID_RES_ROW].val = g_is128 ? clampi(g_gui_settings.video_mode, 0, 2) : 0; /* HD needs 128MB */
 	/* Memory/Full need the 128MB upper-bank RAM shadow -> on a 64MB console only
@@ -294,6 +295,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.diag_overlay = xbox_rows[1].val;
 	g_gui_settings.chd_live     = xbox_rows[2].val;
 	g_gui_settings.gui_sfx      = xbox_rows[3].val;
+	g_gui_settings.aspect       = vid_rows[0].val;   /* 4:3 / Stretch / 16:9 */
 	g_gui_settings.pgxp         = vid_rows[5].val;
 	g_gui_settings.video_mode   = g_is128 ? vid_rows[VID_RES_ROW].val : 0;  /* HD locked on 64MB */
 	xbox_config_save();

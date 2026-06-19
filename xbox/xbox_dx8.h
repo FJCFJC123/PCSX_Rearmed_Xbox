@@ -26,9 +26,15 @@ void xbox_dx8_set_device(void *dev);   /* IDirect3DDevice8* from main() */
  * glue scales PS1 coords into that area. SD (640x480) -> image == whole screen,
  * offset 0, i.e. byte-for-byte the old behavior. */
 void xbox_dx8_set_screen(int fb_w, int fb_h);
-int  xbox_dx8_img_w(void);             /* width of the 4:3 image area (pixels) */
-int  xbox_dx8_img_h(void);             /* height of the 4:3 image area (== fb_h) */
+/* Aspect: 0 = 4:3 (pillarbox, default), 1 = Stretch (anamorphic fill), 2 = 16:9
+ * (full width, letterboxed on a 4:3 backbuffer). Recomputes the image area from
+ * the stored backbuffer size; no device recreate, so safe to call at boot. 16:9
+ * is paired with the GTE horizontal FOV scale (gteSetWidescreen) for true widescreen. */
+void xbox_dx8_set_aspect(int aspect);
+int  xbox_dx8_img_w(void);             /* width of the image area (pixels) */
+int  xbox_dx8_img_h(void);             /* height of the image area (pixels) */
 int  xbox_dx8_img_x(void);             /* left edge of the image area (pillarbox offset) */
+int  xbox_dx8_img_y(void);             /* top edge of the image area (letterbox offset) */
 void xbox_dx8_set_req_mode(int vm);    /* DIAG: the video_mode main() loaded from cfg (0/1/2) */
 void xbox_dx8_set_vf(int bits);        /* DIAG: XGetVideoFlags HD bits (1=480p 2=720p 4=1080i 8=wide) */
 void xbox_dx8_shutdown(void);          /* release the device before a soft-reset relaunch */

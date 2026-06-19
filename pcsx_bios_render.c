@@ -33,6 +33,8 @@ extern void xbox_spu_wire(void);  /* dfsound + Xbox DirectSound */
 extern void xbox_frametime_set_enabled(int on);  /* wall-clock master clock toggle */
 extern void xbox_dx8_overlay(int on);             /* diag overlay toggle */
 extern int  xbox_dx8_ram_mb(void);                /* total console RAM (MB) */
+extern void xbox_dx8_set_aspect(int aspect);      /* image area: 0=4:3 1=Stretch 2=16:9 */
+extern void gteSetWidescreen(int on);             /* gte.c: 16:9 horizontal FOV scale */
 extern int  cdra_init(void);   /* xbox_cdra.c */
 extern void SetIsoFile(const char *);  /* xbox_cdra.c */
 extern int  cdra_open(void);
@@ -177,6 +179,13 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 				pmode = PGXP_GEOMETRY;
 			pgxp_set_mode(pmode);
 		}
+		/* Aspect ratio: display image area + (for 16:9) the GTE horizontal FOV scale.
+		 * Read once here -- the image area recomputes from the stored backbuffer size
+		 * and the GTE scale is a per-vertex global, so no device recreate / soft reset
+		 * is needed (unlike resolution). 16:9 widens the FOV so the game submits more
+		 * world; Stretch is anamorphic only; 4:3 is the unchanged default. */
+		gteSetWidescreen(g_gui_settings.aspect == 2);
+		xbox_dx8_set_aspect(g_gui_settings.aspect);
 	}
 
 	if (psxInit() != 0)
