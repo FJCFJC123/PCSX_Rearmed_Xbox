@@ -71,6 +71,7 @@ struct guivert { float x, y, z, rhw; D3DCOLOR color; };
 
 static IDirect3DDevice8 *g_dev;
 static XFONT            *g_font;
+static long              g_font_hr = 1;   /* DIAG: XFONT_OpenDefaultFont result (1=not called yet) */
 static int               g_w = 640, g_h = 480;
 static HANDLE            g_pad;
 static int               g_pad_inited;
@@ -114,6 +115,12 @@ static const char *clock_v[]  = { "Wall-clock", "Audio-driven" };
 static const char *sort_v[]   = { "Name", "Recent" };
 static const char *chd_v[]    = { "Preload", "Live" };
 static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
+static const char *res_v[]    = { "480 (SD)", "720p", "1080i" };  /* output resolution */
+
+/* Output resolution is the last Video row. HD (720p/1080i) needs the 128MB upper
+ * bank for the bigger framebuffer; on a 64MB console the row is locked to SD. */
+#define VID_RES_ROW 6
+static int g_is128;   /* set in xbox_gui_run from GlobalMemoryStatus */
 
 static setrow sys_rows[] = {
 	{ "CPU Core",   ROW_CHOICE, cpu_v,    2, 0, 0 },
@@ -128,6 +135,7 @@ static setrow vid_rows[] = {
 	{ "Scanlines",    ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "PGXP",         ROW_CHOICE, pgxp_v,   4, 0, 0 },
+	{ "Resolution",   ROW_CHOICE, res_v,    3, 0, 0 },   /* VID_RES_ROW; HD locked on 64MB */
 };
 static setrow aud_rows[] = {
 	{ "Volume",        ROW_SLIDER, 0, 0, 100, 0 },
@@ -152,7 +160,7 @@ static setrow dir_rows[] = {
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
-	{ "Video Settings",  vid_rows,  6 },
+	{ "Video Settings",  vid_rows,  7 },
 	{ "Audio Settings",  aud_rows,  6 },
 	{ "Xbox Settings",   xbox_rows, 4 },
 	{ "Directory Setup", dir_rows,  4 },
@@ -252,6 +260,7 @@ static void gui_load_settings(void)
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
+	vid_rows[VID_RES_ROW].val = g_is128 ? clampi(g_gui_settings.video_mode, 0, 2) : 0; /* HD needs 128MB */
 	dir_rows[0].disp = g_path_roms;
 	dir_rows[1].disp = g_path_covers;
 	dir_rows[2].disp = g_path_bios;
@@ -276,6 +285,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.chd_live     = xbox_rows[2].val;
 	g_gui_settings.gui_sfx      = xbox_rows[3].val;
 	g_gui_settings.pgxp         = vid_rows[5].val;
+	g_gui_settings.video_mode   = g_is128 ? vid_rows[VID_RES_ROW].val : 0;  /* HD locked on 64MB */
 	xbox_config_save();
 }
 
@@ -718,39 +728,97 @@ static void scrollbar(int x, int y, int w, int h, int total, int vis, int top)
 	int ty = y + (h - th) * top / (total - vis);
 	quad(x, ty, w, th, COL_FOCUS);                   /* thumb */
 }
+/* ---------------------- atlas bitmap font (relaunch-proof) -----------------------
+ * Replaces XFONT, whose TextOut-to-surface state is left corrupt by the warm
+ * XLaunchNewImage relaunch. Themed 16-col x 6-row ASCII atlas (codepoints 32..126),
+ * 64px cells, drawn as textured quads -- the same path as the rest of the GUI art,
+ * so it always renders. Per-glyph proportional advance is baked below (stored x16).
+ * Tune AF_EM (size) / AF_YADJ (baseline) if the text looks too big/small/high/low. */
+#define AF_CELL   64    /* atlas cell size (px) */
+#define AF_COLS   16
+#define AF_EM     42    /* GUI 'height' value that maps to scale 1.0 */
+#define AF_TRACK 114    /* per-glyph advance scale % (>100 spreads letters so glows don't merge) */
+static guitex g_tx_font;
+static const unsigned short g_af_adv[95] = {  /* advance*16, ASCII 32..126 */
+	124,181,357,434,460,684,457,192,242,242,398,456,384,308,178,266,
+	458,278,424,428,464,417,434,389,431,434,178,180,456,456,456,406,
+	696,514,437,490,478,424,406,498,488,189,394,490,386,622,496,502,
+	436,502,447,460,441,474,504,697,498,491,438,242,266,242,326,332,
+	229,392,420,392,420,392,286,420,416,188,188,394,188,620,416,408,
+	420,420,280,376,281,416,396,588,378,396,377,326,262,326,456
+};
+static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i > 94) ? ('?' - 32) : i; }
+
+/* total pixel width of string s at the given height (integer math: the RXDK runtime
+ * has no __ftol2_sse, so we avoid float->int casts entirely) */
+static int af_width(const char *s, unsigned height)
+{
+	int sum = 0;   /* sum of advance*16 */
+	for (; *s; s++) sum += g_af_adv[af_idx((unsigned char)*s)];
+	return sum * (int)height * AF_TRACK / (16 * AF_EM * 100);
+}
+
 static void label(int x, int y, const char *s, unsigned height, D3DCOLOR c, int center_w)
 {
-	wchar_t w[160]; int i;
-	for (i = 0; s[i] && i < 159; i++) w[i] = (wchar_t)(unsigned char)s[i];
-	w[i] = 0;
-	g_font->SetTextHeight(height);
-	g_font->SetTextColor(c);
-	g_font->SetBkColor(0x00000000);
-	if (center_w > 0) {
-		unsigned tw = 0;
-		g_font->GetTextExtent(w, i, &tw);
-		x += (center_w - (int)tw) / 2;
-	}
-	IDirect3DSurface8 *surf = 0;
-	if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &surf)) && surf) {
-		g_font->TextOut(surf, w, (unsigned)i, x, y);
-		surf->Release();
+	float scale, cell, penX, topY;
+	if (!g_tx_font.t || !s) return;
+	scale = (float)height / (float)AF_EM;
+	cell  = (float)AF_CELL * scale;
+	if (center_w > 0) x += (center_w - af_width(s, height)) / 2;
+	penX = (float)x;
+	/* glyphs are CENTERED inside their 64px cells, so center the cell vertically on
+	 * the [y, y+height] text box and (per glyph below) horizontally on its advance
+	 * slot -- otherwise narrow letters get huge gaps and wide ones overlap. */
+	topY = (float)y + (float)height * 0.5f - cell * 0.5f;
+
+	g_dev->SetTexture(0, g_tx_font.t);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_MODULATE);   /* glyph * tint */
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_MODULATE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU,  D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV,  D3DTADDRESS_CLAMP);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	g_dev->SetVertexShader(TEXFVF);
+
+	for (; *s; s++) {
+		int idx = af_idx((unsigned char)*s);
+		int col = idx % AF_COLS, row = idx / AF_COLS;
+		float u0 = (float)(col * AF_CELL), v0 = (float)(row * AF_CELL);
+		float adv = (float)g_af_adv[idx] / 16.0f * scale * (float)AF_TRACK / 100.0f;
+		float gx  = penX + (adv - cell) * 0.5f;   /* center the cell-centered glyph on its advance slot */
+		if (*s != ' ') {
+			texvert v[4] = {
+				{ gx - 0.5f,        topY - 0.5f,        0.0f, 1.0f, c, u0,           v0           },
+				{ gx + cell - 0.5f, topY - 0.5f,        0.0f, 1.0f, c, u0 + AF_CELL, v0           },
+				{ gx - 0.5f,        topY + cell - 0.5f, 0.0f, 1.0f, c, u0,           v0 + AF_CELL },
+				{ gx + cell - 0.5f, topY + cell - 0.5f, 0.0f, 1.0f, c, u0 + AF_CELL, v0 + AF_CELL },
+			};
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(texvert));
+		}
+		penX += adv;
 	}
 }
 
-/* like label() but truncates with ".." when the text would exceed max_w. Uses a
- * char-count estimate (GetTextExtent under-reports on this font, can't trust it). */
+/* like label() but truncates with ".." when the text would exceed max_w (integer math) */
 static void label_clip(int x, int y, const char *s, unsigned height, D3DCOLOR c, int max_w)
 {
-	int charw = (int)height * 72 / 100; if (charw < 1) charw = 1;
-	int maxch = max_w / charw; if (maxch < 1) maxch = 1;
-	int n = 0; while (s[n]) n++;
-	if (n <= maxch) { label(x, y, s, height, c, 0); return; }
+	if (af_width(s, height) <= max_w) { label(x, y, s, height, c, 0); return; }
 	{
-		char buf[80]; int k = maxch - 2, i;
-		if (k < 1) k = 1; if (k > 76) k = 76;
-		for (i = 0; i < k; i++) buf[i] = s[i];
-		buf[k] = '.'; buf[k+1] = '.'; buf[k+2] = 0;
+		char buf[96]; int n = 0;
+		int wsum = 0;                              /* accumulated advance*16 */
+		int dots = g_af_adv[af_idx('.')] * 2;      /* ".." advance*16 */
+		int limit = height ? max_w * (16 * AF_EM * 100) / ((int)height * AF_TRACK) : 0; /* max_w in advance*16 units */
+		while (s[n] && n < 93) {
+			int aw = g_af_adv[af_idx((unsigned char)s[n])];
+			if (wsum + aw + dots > limit) break;
+			buf[n] = s[n]; wsum += aw; n++;
+		}
+		buf[n] = '.'; buf[n+1] = '.'; buf[n+2] = 0;
 		label(x, y, buf, height, c, 0);
 	}
 }
@@ -967,14 +1035,18 @@ static void render_overlay(void)
 		int idx = g_ov_top + r; if (idx >= cat->nrows) break;
 		setrow *row = &cat->rows[idx];
 		int yy = ry + r * rowh + (rowh - (int)fhr)/2;
-		D3DCOLOR nc = (idx == g_ov_sel) ? COL_TEXT : COL_TEXT_DIM;
+		int locked = (g_ov_cat == 1 && idx == VID_RES_ROW && !g_is128);  /* HD needs 128MB */
+		D3DCOLOR nc = locked ? COL_BTN_BRD : (idx == g_ov_sel) ? COL_TEXT : COL_TEXT_DIM;
 		label(rx, yy, row->name, fhr, nc, 0);
 		if (row->type == ROW_CHOICE) {
 			char line[48]; int j = 0; const char *v = row->choices[row->val];
-			line[j++] = '<'; line[j++] = ' ';
-			while (*v && j < 44) line[j++] = *v++;
-			line[j++] = ' '; line[j++] = '>'; line[j] = 0;
-			label(vx, yy, line, fhr, COL_TEXT, vw);
+			/* locked row: no < > arrows, append a "(128MB)" hint, muted color */
+			if (!locked) { line[j++] = '<'; line[j++] = ' '; }
+			while (*v && j < 36) line[j++] = *v++;
+			if (!locked) { line[j++] = ' '; line[j++] = '>'; }
+			else { const char *h = "  (128MB only)"; while (*h && j < 46) line[j++] = *h++; }
+			line[j] = 0;
+			label(vx, yy, line, fhr, locked ? COL_BTN_BRD : COL_TEXT, vw);
 		} else if (row->type == ROW_ACTION) {
 			label_clip(vx, yy, row->disp ? row->disp : "Press A", fhr, COL_TEXT, vw);
 		} else { /* slider value number, to the right of the bar */
@@ -1189,11 +1261,13 @@ extern "C" const char *xbox_gui_run(void *device)
 			bb->GetDesc(&d); g_w = d.Width; g_h = d.Height; bb->Release();
 		}
 	}
+	{ MEMORYSTATUS ms; GlobalMemoryStatus(&ms);
+	  g_is128 = ms.dwTotalPhys > (80u << 20); }   /* HD resolution row needs 128MB */
 	gui_layout(g_w, g_h);
 	gui_load_settings();   /* reflect persisted config (ps1emu.cfg) in the rows */
 	scan_games();          /* scan the configured ROM folder -> library + view */
 
-	if (!g_font) XFONT_OpenDefaultFont(&g_font);
+	if (!g_font) g_font_hr = XFONT_OpenDefaultFont(&g_font);   /* DIAG: capture result */
 
 	if (!g_tex_loaded) {
 		g_tex_loaded = 1;
@@ -1207,6 +1281,7 @@ extern "C" const char *xbox_gui_run(void *device)
 		load_dds("D:\\gui\\directory_frame.dds",  &g_tx_dir);
 		load_dds("D:\\gui\\directory_frame_hover.dds", &g_tx_dir_h);
 		load_dds("D:\\gui\\title_strip.dds",      &g_tx_title);
+		load_dds("D:\\gui\\font_large.dds",       &g_tx_font);   /* atlas bitmap font */
 	}
 
 	g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
@@ -1256,11 +1331,12 @@ extern "C" const char *xbox_gui_run(void *device)
 			if (up   && g_ov_sel > 0)             { g_ov_sel--; if (g_ov_sel < g_ov_top) g_ov_top = g_ov_sel; }
 			if (down && g_ov_sel < cat->nrows-1)  { g_ov_sel++; if (g_ov_sel >= g_ov_top + vis) g_ov_top = g_ov_sel - vis + 1; }
 			setrow *row = &cat->rows[g_ov_sel];
-			if (left) {
+			int row_locked = (g_ov_cat == 1 && g_ov_sel == VID_RES_ROW && !g_is128); /* HD needs 128MB */
+			if (left && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + row->nchoices - 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val -= 5; if (row->val < 0) row->val = 0; }
 			}
-			if (right) {
+			if (right && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val += 5; if (row->val > 100) row->val = 100; }
 			}
@@ -1268,7 +1344,15 @@ extern "C" const char *xbox_gui_run(void *device)
 				if (g_ov_sel <= 2) pick_open(g_ov_sel);
 				else scan_games();                    /* Rescan Library */
 			}
-			if (b_press) g_overlay = 0;
+			if (b_press) {
+				/* Resolution changed -> persist all settings and soft-reset so the new
+				 * output mode applies (the relaunch recreates the device + GUI at it). */
+				if (g_ov_cat == 1 && vid_rows[VID_RES_ROW].val != g_gui_settings.video_mode) {
+					gui_commit_settings();
+					xbox_soft_reset();                /* saves + relaunches; does not return */
+				}
+				g_overlay = 0;
+			}
 		} else if (g_gutter) {
 			if (up   && g_gut_sel > 0)         { g_gut_sel--; if (g_gut_sel < g_gut_top) g_gut_top = g_gut_sel; }
 			if (down && g_gut_sel < N_FILT-1)  { g_gut_sel++; if (g_gut_sel >= g_gut_top + GUT_VIS) g_gut_top = g_gut_sel - GUT_VIS + 1; }

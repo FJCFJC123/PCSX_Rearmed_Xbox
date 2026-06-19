@@ -19,6 +19,14 @@
 
 #define ANALOG_THRESH 30      /* analog-button pressure -> "pressed" */
 
+/* In-app soft reset: hold L-trigger + R-trigger + White + Black together for
+ * ~1s to save config and relaunch back to the GUI. Four deliberate analog inputs
+ * + a time-based hold so it can't fire by accident mid-game. Time-based (not a
+ * frame counter) so it's robust to the game's pad-poll rate. */
+#define RESET_COMBO_HOLD_MS 1000
+extern void xbox_soft_reset(void);   /* xbox_paths.c */
+int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
+
 static int    g_inited;
 static HANDLE g_pad;
 
@@ -62,6 +70,26 @@ static void read_gamepad(struct PadDataS *pad)
 
 	w = st.Gamepad.wButtons;
 	a = st.Gamepad.bAnalogButtons;
+
+	/* soft-reset combo (L-trig + R-trig + White + Black, held ~1s) -> back to GUI */
+	{
+		static DWORD combo_t0;   /* tick when the combo first went fully down (0 = not held) */
+		int combo = a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_WHITE]         > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_BLACK]         > ANALOG_THRESH;
+		if (combo) {
+			DWORD now = GetTickCount();
+			if (combo_t0 == 0) combo_t0 = now;
+			g_reset_hold_ms = (int)(now - combo_t0);   /* DIAG: climbs while held */
+			if (g_reset_hold_ms >= RESET_COMBO_HOLD_MS)
+				xbox_soft_reset();   /* saves config + relaunches; does not return */
+		} else {
+			combo_t0 = 0;
+			g_reset_hold_ms = 0;
+		}
+	}
+
 #define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)
 #define ANA(idx, dkey)   do { if (a[idx] > ANALOG_THRESH) b &= ~(1u << (dkey)); } while (0)
 	DIG(XINPUT_GAMEPAD_DPAD_UP,    DKEY_UP);

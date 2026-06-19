@@ -19,6 +19,20 @@ typedef struct { float x, y; unsigned long color; } dx8_vert;
 typedef struct { float x, y; unsigned long color; float u, v, w; } dx8_tvert;
 
 void xbox_dx8_set_device(void *dev);   /* IDirect3DDevice8* from main() */
+
+/* Output geometry. main() creates the backbuffer at fb_w x fb_h (640x480 SD,
+ * 1280x720, or 1920x1080) and calls this once. The backend derives the 4:3
+ * "image" area pillarboxed inside it (full height, centered horizontally); the
+ * glue scales PS1 coords into that area. SD (640x480) -> image == whole screen,
+ * offset 0, i.e. byte-for-byte the old behavior. */
+void xbox_dx8_set_screen(int fb_w, int fb_h);
+int  xbox_dx8_img_w(void);             /* width of the 4:3 image area (pixels) */
+int  xbox_dx8_img_h(void);             /* height of the 4:3 image area (== fb_h) */
+int  xbox_dx8_img_x(void);             /* left edge of the image area (pillarbox offset) */
+void xbox_dx8_set_req_mode(int vm);    /* DIAG: the video_mode main() loaded from cfg (0/1/2) */
+void xbox_dx8_set_vf(int bits);        /* DIAG: XGetVideoFlags HD bits (1=480p 2=720p 4=1080i 8=wide) */
+void xbox_dx8_shutdown(void);          /* release the device before a soft-reset relaunch */
+
 void xbox_dx8_prealloc(void);          /* allocate the texture pool early (before audio) */
 int  xbox_dx8_init(void);              /* create the 1024x512 render target */
 void xbox_dx8_finish(void);

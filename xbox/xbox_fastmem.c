@@ -29,6 +29,11 @@ ULONG WINAPI MmIsAddressValid(PVOID Base);
 
 static void *g_ram;          /* 8MB mirrored window base (RAM lives at +0) */
 static int   g_status;       /* 0 untried, 1 ok, <0 = failure stage */
+/* originals of the upper-6MB (3 mirrors x 512 pages) PTEs we overwrite, so we can
+ * UN-alias before a warm relaunch -- otherwise title teardown frees each aliased
+ * physical frame up to 4x (free-list corruption -> the next instance gets garbage
+ * memory; observed as XFONT text vanishing after a soft-reset relaunch). */
+static unsigned int g_orig_pte[3 * (RAM_BYTES / PAGE_4K)];
 
 int   xbox_fastmem_status(void) { return g_status; }
 void *xbox_fastmem_ram(void)    { return g_ram; }
@@ -70,12 +75,16 @@ int xbox_fastmem_init(void)
 		g_status = -2; return -2;               /* PTE base wrong -> bail safely */
 	}
 
-	/* point each upper-mirror page's PTE at the matching lower-2MB frame */
+	/* point each upper-mirror page's PTE at the matching lower-2MB frame, saving the
+	 * original PTE first so xbox_fastmem_teardown() can restore it before a relaunch */
 	for (i = 0; i < pages; i++) {
 		unsigned int src = *pte_of((char *)base + i * PAGE_4K);
 		unsigned int frame = src & ~0xFFFu, flags = src & 0xFFFu;
-		for (m = 1; m <= 3; m++)
-			*pte_of((char *)base + m * RAM_BYTES + i * PAGE_4K) = frame | flags;
+		for (m = 1; m <= 3; m++) {
+			unsigned int *dst = pte_of((char *)base + m * RAM_BYTES + i * PAGE_4K);
+			g_orig_pte[(m - 1) * pages + i] = *dst;
+			*dst = frame | flags;
+		}
 	}
 	__asm { mov eax, cr3   /* flush TLB so the new aliases take effect */
 	        mov cr3, eax }
@@ -89,4 +98,19 @@ int xbox_fastmem_init(void)
 	g_ram = base;
 	g_status = 1;
 	return 0;
+}
+
+/* Restore the aliased upper-6MB PTEs to their originals so a subsequent title
+ * teardown (XLaunchNewImage warm relaunch) frees each physical frame exactly once.
+ * Call right before relaunching. No-op if aliasing never succeeded. */
+void xbox_fastmem_teardown(void)
+{
+	unsigned int i, m, pages = RAM_BYTES / PAGE_4K;
+	if (g_status != 1 || !g_ram) return;
+	for (i = 0; i < pages; i++)
+		for (m = 1; m <= 3; m++)
+			*pte_of((char *)g_ram + m * RAM_BYTES + i * PAGE_4K) = g_orig_pte[(m - 1) * pages + i];
+	__asm { mov eax, cr3   /* flush TLB so the restored (un-aliased) mappings take effect */
+	        mov cr3, eax }
+	g_status = 0;
 }
