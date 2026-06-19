@@ -32,15 +32,40 @@ void pgxp_set_mode(int mode);
 
 /* GTE producer: precise projected screen coords (PS1 space, pre-truncation) for
  * the vertex whose integer packed SXY (16:16) the GTE just produced. Called from
- * cop2_op() after RTPS/RTPT. z is the view-space depth (SZ3). */
-void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy);
+ * cop2_op() after RTPS/RTPT. z is the view-space depth (SZ3). creg is the COP2
+ * data register the result landed in (12/13/14 = SXY0/1/2) so MEMORY mode can
+ * follow it through SWC2/MFC2. */
+void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg);
 
-/* Consumer: look up the precise vertex for an integer packed SXY (16:16).
- * On success returns 1 and fills *ox,*oy (precise PS1-space screen coords, the
- * caller applies the same scaling it uses for integer coords) and *ow (the
- * homogeneous W in (0,1] for perspective-correct interpolation). Returns 0 ->
- * caller falls back to the integer coord with w = 1. */
+/* Consumer (GEOMETRY tier): look up the precise vertex for an integer packed SXY
+ * (16:16) via the SXY-keyed cache. On success returns 1 and fills *ox,*oy (precise
+ * PS1-space screen coords) and *ow (= 1 here: the cache Z is depth-ambiguous, so
+ * de-wobble only). Returns 0 -> caller uses the integer coord with w = 1. */
 int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow);
+
+/* Consumer (MEMORY/FULL tier): look up the precise vertex by the RAM address the
+ * GP0 command word came from. The address-keyed shadow has a RELIABLE Z, so *ow
+ * is the real perspective W in (0,1]. 'value' is the integer command word, matched
+ * against the shadow tag. Returns 1 on a validated hit, else 0. */
+int pgxp_get_vertex_at(unsigned int addr, unsigned int value,
+                       float *ox, float *oy, float *ow);
+
+/* Host base of PS1 RAM (psxM), set by the core so the renderer can turn a DMA
+ * command-list host pointer into a PS1 address for pgxp_get_vertex_at(). */
+void pgxp_set_ram_base(void *psxM);
+void *pgxp_ram_base(void);
+
+/* ---- value-tracking hooks (MEMORY/FULL), called from Lightrec-emitted code ----
+ * reg = MIPS GPR index (0..33); creg = COP2 data-reg index (0..31); addr = PS1
+ * data address; val = the integer value moved (so the shadow tag matches the GP0
+ * word later). These shadow precise values through registers and RAM so a vertex
+ * stored to the command list carries its precise X/Y/Z. */
+void pgxp_cpu_mfc2(unsigned int reg, unsigned int creg);              /* GPR  <- CP2 */
+void pgxp_cpu_mtc2(unsigned int creg, unsigned int reg);             /* CP2  <- GPR */
+void pgxp_mem_sw  (unsigned int addr, unsigned int reg,  unsigned int val);  /* RAM <- GPR */
+void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val);  /* RAM <- CP2 */
+void pgxp_mem_lw  (unsigned int reg,  unsigned int addr, unsigned int val);  /* GPR <- RAM */
+void pgxp_mem_lwc2(unsigned int creg, unsigned int addr, unsigned int val);  /* CP2 <- RAM */
 
 #ifdef __cplusplus
 }

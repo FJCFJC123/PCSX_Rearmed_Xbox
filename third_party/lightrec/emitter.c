@@ -1630,6 +1630,30 @@ static void rec_store_direct(struct lightrec_cstate *cstate, const struct block 
 	lightrec_free_reg(reg_cache, tmp2);
 }
 
+/* PGXP (Memory/Full mode): after a load/store, hand the opcode to the C tracker.
+ * Operands are read from the register file, so clean the base (rs) and -- for GPR
+ * loads/stores -- the data reg (rt) first; CP2 regs already live in state->regs. */
+static void emit_pgxp_hook(struct lightrec_cstate *state,
+			   const struct block *block, u16 offset)
+{
+	union code c = block->opcode_list[offset].c;
+	u8 lvl = state->state->pgxp_level;
+	u8 op = c.i.op;
+	_Bool cop2 = (op == OP_SWC2 || op == OP_LWC2);   /* GTE<->RAM: cheap, common path */
+	_Bool gpr  = (op == OP_SW   || op == OP_LW);     /* general: many, Full only */
+
+	/* COP2 mem (SWC2/LWC2) carries GTE output straight to the command list and is
+	 * rare, so MEMORY mode hooks only those. General SW/LW are ~30x more frequent
+	 * and only matter for GPR-routed vertices -> Full mode only. */
+	if (!((lvl >= 2 && cop2) || (lvl >= 3 && gpr)))
+		return;
+
+	lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rs, false);
+	if (c.i.op != OP_SWC2 && c.i.op != OP_LWC2)
+		lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rt, false);
+	call_to_c_wrapper(state, block, c.opcode, C_WRAPPER_PGXP);
+}
+
 static void rec_store(struct lightrec_cstate *state,
 		      const struct block *block, u16 offset,
 		      jit_code_t code, jit_code_t swap_code)
@@ -1680,6 +1704,8 @@ static void rec_store(struct lightrec_cstate *state,
 
 	if (is_swc2)
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
+
+	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_SB(struct lightrec_cstate *state,
@@ -2002,6 +2028,8 @@ static void rec_load(struct lightrec_cstate *state, const struct block *block,
 		rec_cp2_do_mtc2(state, block, offset, op->i.rt, REG_TEMP);
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
 	}
+
+	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_LB(struct lightrec_cstate *state, const struct block *block, u16 offset)

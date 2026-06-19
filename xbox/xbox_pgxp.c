@@ -38,6 +38,36 @@ static pgxp_value *s_vcache;
  * is a cheap guard against gross cross-frame staleness. */
 static const float s_tolerance = 2.0f;
 
+/* ---- MEMORY/FULL tier shadows ----
+ * A precise value is followed from the GTE through CPU registers and RAM so a
+ * vertex stored into the GP0 command list carries its precise X/Y/Z. The RAM
+ * shadow is address-keyed -> its Z is reliable (unlike the SXY vertex cache), so
+ * MEMORY mode gets true perspective-correct W. Allocated only for mode >= MEMORY. */
+#define PGXP_RAM_BYTES  0x200000u
+#define PGXP_RAM_WORDS  (PGXP_RAM_BYTES / 4u)
+#define PGXP_SCR_WORDS  (0x400u / 4u)
+static pgxp_value *s_ram;            /* [PGXP_RAM_WORDS] */
+static pgxp_value  s_scr[PGXP_SCR_WORDS];
+static pgxp_value  s_gpr[34];        /* CPU GPR shadow */
+static pgxp_value  s_cp2d[32];       /* COP2 data-register shadow */
+static void       *s_ram_base;       /* host base of PS1 RAM (psxM) */
+
+void  pgxp_set_ram_base(void *psxM) { s_ram_base = psxM; }
+void *pgxp_ram_base(void)           { return s_ram_base; }
+
+/* PS1 data address -> shadow slot (RAM + its mirrors, or scratchpad), or NULL. */
+static pgxp_value *shadow_ptr(unsigned int a)
+{
+	if ((a & 0xfffffc00u) == 0x1f800000u)            /* scratchpad (1KB) */
+		return &s_scr[(a & 0x3ffu) >> 2];
+	{
+		unsigned int k = a & 0x1fffffffu;            /* strip KSEG0/1 */
+		if (k < 0x800000u && s_ram)                  /* 2MB RAM mirrored 4x in 8MB */
+			return &s_ram[(k & (PGXP_RAM_BYTES - 1u)) >> 2];
+	}
+	return 0;
+}
+
 static unsigned int vc_index(unsigned int sxy)
 {
 	unsigned int h = sxy * 2654435761u;          /* Knuth multiplicative hash */
@@ -75,6 +105,7 @@ void pgxp_set_mode(int mode)
 
 	if (mode == PGXP_OFF) {
 		if (s_vcache) { free(s_vcache); s_vcache = 0; }
+		if (s_ram)    { free(s_ram);    s_ram = 0; }
 		return;
 	}
 
@@ -88,20 +119,93 @@ void pgxp_set_mode(int mode)
 		memset(s_vcache, 0, PGXP_VC_SIZE * sizeof(pgxp_value));
 	}
 
-	/* MEMORY/FULL RAM shadow allocation is wired in their stages. */
+	/* MEMORY/FULL: the ~8MB address-keyed RAM shadow (only when needed). */
+	if (mode >= PGXP_MEMORY) {
+		if (!s_ram) s_ram = (pgxp_value *)malloc(PGXP_RAM_WORDS * sizeof(pgxp_value));
+		if (s_ram)  memset(s_ram, 0, PGXP_RAM_WORDS * sizeof(pgxp_value));
+		memset(s_scr, 0, sizeof(s_scr));
+		memset(s_gpr, 0, sizeof(s_gpr));
+		memset(s_cp2d, 0, sizeof(s_cp2d));
+	} else if (s_ram) {
+		free(s_ram); s_ram = 0;
+	}
 }
 
-void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy)
+void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 {
-	pgxp_value *e;
+	pgxp_value v;
 	unsigned int key;
-	if (g_pgxp_mode == PGXP_OFF || !s_vcache)
+	if (g_pgxp_mode == PGXP_OFF)
 		return;
 	key = norm_sxy(sxy);
-	e = &s_vcache[vc_index(key)];
-	e->x = x; e->y = y; e->z = z;
-	e->value = key;
-	e->flags = PV_VALID;
+	v.x = x; v.y = y; v.z = z; v.value = key; v.flags = PV_VALID;
+
+	if (s_vcache)                                 /* GEOMETRY: SXY-keyed cache */
+		s_vcache[vc_index(key)] = v;
+	/* MEMORY/FULL: seed the COP2 result register so SWC2/MFC2 can follow the
+	 * precise value into RAM (with the reliable Z). */
+	if (g_pgxp_mode >= PGXP_MEMORY && creg >= 0 && creg < 32)
+		s_cp2d[creg] = v;
+}
+
+/* ---- value-tracking hooks (MEMORY/FULL) ---- */
+void pgxp_cpu_mfc2(unsigned int reg, unsigned int creg)
+{
+	if (reg < 34 && creg < 32) s_gpr[reg] = s_cp2d[creg];
+}
+void pgxp_cpu_mtc2(unsigned int creg, unsigned int reg)
+{
+	if (creg < 32 && reg < 34) s_cp2d[creg] = s_gpr[reg];
+}
+void pgxp_mem_sw(unsigned int addr, unsigned int reg, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (m && reg < 34) { *m = s_gpr[reg]; m->value = norm_sxy(val); }
+}
+void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (m && creg < 32) { *m = s_cp2d[creg]; m->value = norm_sxy(val); }
+}
+void pgxp_mem_lw(unsigned int reg, unsigned int addr, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (reg < 34) {
+		if (m) s_gpr[reg] = *m; else s_gpr[reg].flags = 0;
+		(void)val;
+	}
+}
+void pgxp_mem_lwc2(unsigned int creg, unsigned int addr, unsigned int val)
+{
+	pgxp_value *m = shadow_ptr(addr);
+	if (creg < 32) {
+		if (m) s_cp2d[creg] = *m; else s_cp2d[creg].flags = 0;
+		(void)val;
+	}
+}
+
+int pgxp_get_vertex_at(unsigned int addr, unsigned int value,
+                       float *ox, float *oy, float *ow)
+{
+	const pgxp_value *m;
+	unsigned int key;
+	float z;
+	if (g_pgxp_mode < PGXP_MEMORY)
+		return 0;
+	m = shadow_ptr(addr);
+	if (!m) return 0;
+	key = norm_sxy(value);
+	if (!(m->flags & PV_VALID) || m->value != key)
+		return 0;
+	*ox = truncate_pos(m->x);
+	*oy = truncate_pos(m->y);
+	/* address-keyed Z is reliable -> real perspective W. Clamp to a sane range so
+	 * 1/w can't explode (the producer already clamps z >= H/2). */
+	z = m->z;
+	if (z < 1.0f) z = 1.0f;
+	*ow = z / PGXP_MAX_Z;
+	if (*ow > 1.0f) *ow = 1.0f;
+	return 1;
 }
 
 int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow)
