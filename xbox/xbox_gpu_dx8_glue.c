@@ -24,6 +24,7 @@ static int g_off_x, g_off_y;       /* GP0(E5) drawing offset */
  * the 4:3 pillarbox in HD modes. SD: img == 640x480, offset 0 (unchanged). */
 static float g_sx = 2.0f, g_sy = 2.0f;   /* img_w/w, img_h/h  (default 320x240) */
 static int   g_px_off = 0;               /* pillarbox X offset baked into every vertex */
+static int   g_py_off = 0;               /* letterbox Y offset (16:9 on a 4:3 backbuffer); 0 otherwise */
 static int   g_img_w_px = 640, g_img_h_px = 480; /* output image area (pixels) */
 static int   g_ox = 0,    g_oy = 0;      /* visible-region origin in VRAM (display) */
 static int   g_crop = 0;                 /* overscan crop (screen-relative rows hidden top & bottom) */
@@ -145,13 +146,13 @@ static float vy(uint32_t w)
 {
 	/* screen-relative coord, shifted up by the overscan crop then zoomed:
 	 * the visible band [crop, h-crop] maps to [0,480] (hides top+bottom overscan) */
-	float r = (float)(sext11(w >> 16) - g_crop) * g_sy;
+	float r = (float)(sext11(w >> 16) - g_crop) * g_sy + (float)g_py_off;
 	if (r < g_geo_miny) g_geo_miny = r;
 	if (r > g_geo_maxy) g_geo_maxy = r;
 	return r;
 }
 static float tx(int fx) { return (float)fx * g_sx + (float)g_px_off; }  /* sprite x */
-static float ty(int fy) { return (float)(fy - g_crop) * g_sy; }  /* sprite y */
+static float ty(int fy) { return (float)(fy - g_crop) * g_sy + (float)g_py_off; }  /* sprite y */
 static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
 { return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
 
@@ -191,8 +192,8 @@ static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, u
 	if (g_pgxp_mode >= PGXP_MEMORY && addr != PGXP_NOADDR)
 		ah = pgxp_get_vertex_at(addr, vw, &ax, &ay, &aw);
 
-	if (gh)      { o->x = gx * g_sx + (float)g_px_off; o->y = (gy - (float)g_crop) * g_sy; }
-	else if (ah) { o->x = ax * g_sx + (float)g_px_off; o->y = (ay - (float)g_crop) * g_sy; }
+	if (gh)      { o->x = gx * g_sx + (float)g_px_off; o->y = (gy - (float)g_crop) * g_sy + (float)g_py_off; }
+	else if (ah) { o->x = ax * g_sx + (float)g_px_off; o->y = (ay - (float)g_crop) * g_sy + (float)g_py_off; }
 	else         { o->x = vx(vw);    o->y = vy(vw); }
 
 	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
@@ -206,7 +207,7 @@ static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
 	float px, py, pw;
 	if (g_pgxp_mode >= PGXP_GEOMETRY && pgxp_get_vertex(vw, &px, &py, &pw)) {
 		o->x = px * g_sx + (float)g_px_off;
-		o->y = (py - (float)g_crop) * g_sy;
+		o->y = (py - (float)g_crop) * g_sy + (float)g_py_off;
 	} else {
 		o->x = vx(vw); o->y = vy(vw);
 	}
@@ -528,9 +529,9 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 		int sw = ix1 - ix0, sh = iy1 - iy0, row, col;
 		if (sw > 0 && sh > 0) {
 			int dx  = (ix0 - g_ox) * g_img_w_px / g_scr_w + g_px_off; /* VRAM -> screen (geometry's map) */
-			int dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h;
+			int dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 			int dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
-			int dy2 = (iy1 - g_oy) * g_img_h_px / g_scr_h;
+			int dy2 = (iy1 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 			if (sw > 1024) sw = 1024;
 			if (sh > 512)  sh = 512;
 			for (row = 0; row < sh; row++) {
@@ -631,7 +632,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			int fx = p[1] & 0xffff, fy = (p[1] >> 16) & 0x1ff;
 			int fw = p[2] & 0xffff, fh = (p[2] >> 16) & 0x1ff;
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
-			                    (fy - g_oy) * g_img_h_px / g_scr_h,           /* no float->int  */
+			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
 			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
 		} break;
 
@@ -817,7 +818,8 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	g_crop = crop;                                            /* vy() shifts geometry up by this */
 	/* output image geometry (640x480 in SD, pillarboxed 4:3 in HD) -> scale PS1 coords
 	 * into it; g_px_off is the horizontal pillarbox shift baked into every vertex. */
-	g_img_w_px = xbox_dx8_img_w(); g_img_h_px = xbox_dx8_img_h(); g_px_off = xbox_dx8_img_x();
+	g_img_w_px = xbox_dx8_img_w(); g_img_h_px = xbox_dx8_img_h();
+	g_px_off = xbox_dx8_img_x();   g_py_off = xbox_dx8_img_y();   /* letterbox offset (16:9 on 4:3) */
 	g_sx = (float)g_img_w_px / w; g_sy = (float)g_img_h_px / (float)(h - 2 * crop); /* zoom past the seam */
 	g_ox = src_x; g_oy = src_y + crop;
 	g_scr_w = w; g_scr_h = h - 2 * crop;

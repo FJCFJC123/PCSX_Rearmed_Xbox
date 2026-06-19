@@ -167,7 +167,10 @@ static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy, int
 	if (pz <= 0.0f)
 		return;                               /* behind camera / div-by-zero */
 	q = H / pz;
-	px = ofx / 65536.0f + mac1 * q;
+	/* Scale the X offset-from-center by gte_x_num/4 to match the integer GTE's
+	 * widescreen FOV (16:9 = 0.75, off = 1.0) -- keeps the precise X consistent
+	 * with the integer SX it is keyed to, so PGXP-hit and -miss verts don't tear. */
+	px = ofx / 65536.0f + mac1 * q * (gte_x_num * 0.25f);
 	py = ofy / 65536.0f + mac2 * q;
 	pgxp_gte_rtps(px, py, pz, sxy, creg);
 }
