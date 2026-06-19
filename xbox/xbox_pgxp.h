@@ -62,6 +62,15 @@ void *pgxp_ram_base(void);
  * stored to the command list carries its precise X/Y/Z. */
 void pgxp_cpu_mfc2(unsigned int reg, unsigned int creg);              /* GPR  <- CP2 */
 void pgxp_cpu_mtc2(unsigned int creg, unsigned int reg);             /* CP2  <- GPR */
+/* CPU arithmetic propagation (FULL mode): follow the precise value through
+ * register math. rsVal/rtVal are the live integer operands. */
+void pgxp_cpu_move(unsigned int rd, unsigned int rs, unsigned int rsVal);
+void pgxp_cpu_addi(unsigned int rt, unsigned int rs, unsigned int rsVal, unsigned int imm);
+void pgxp_cpu_add (unsigned int rd, unsigned int rs, unsigned int rt,
+                   unsigned int rsVal, unsigned int rtVal);
+void pgxp_cpu_sub (unsigned int rd, unsigned int rs, unsigned int rt,
+                   unsigned int rsVal, unsigned int rtVal);
+void pgxp_cpu_sll (unsigned int rd, unsigned int rt, unsigned int rtVal, unsigned int sh);
 void pgxp_mem_sw  (unsigned int addr, unsigned int reg,  unsigned int val);  /* RAM <- GPR */
 void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val);  /* RAM <- CP2 */
 void pgxp_mem_lw  (unsigned int reg,  unsigned int addr, unsigned int val);  /* GPR <- RAM */

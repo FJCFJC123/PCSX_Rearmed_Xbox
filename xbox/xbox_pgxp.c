@@ -137,15 +137,157 @@ void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 	unsigned int key;
 	if (g_pgxp_mode == PGXP_OFF)
 		return;
-	key = norm_sxy(sxy);
-	v.x = x; v.y = y; v.z = z; v.value = key; v.flags = PV_VALID;
+	(void)key;
+	v.x = x; v.y = y; v.z = z; v.flags = PV_VALID;
 
-	if (s_vcache)                                 /* GEOMETRY: SXY-keyed cache */
-		s_vcache[vc_index(key)] = v;
+	if (s_vcache) {                               /* GEOMETRY: SXY-keyed cache */
+		v.value = norm_sxy(sxy);
+		s_vcache[vc_index(v.value)] = v;
+	}
 	/* MEMORY/FULL: seed the COP2 result register so SWC2/MFC2 can follow the
-	 * precise value into RAM (with the reliable Z). */
-	if (g_pgxp_mode >= PGXP_MEMORY && creg >= 0 && creg < 32)
+	 * precise value into RAM. Tag with the FULL register value (not normalized) so
+	 * the register-tracking Validate() matches the real cp2d register. */
+	if (g_pgxp_mode >= PGXP_MEMORY && creg >= 0 && creg < 32) {
+		v.value = sxy;
 		s_cp2d[creg] = v;
+	}
+}
+
+/* ---- CPU value propagation (FULL mode), ported from DuckStation cpu_pgxp.cpp ----
+ * A register's precise value is a sub-pixel screen position with X in the low
+ * 16 bits and Y in the high 16 bits, so arithmetic is 16-bit-component fixed
+ * point with carry between halves. Shadows are tagged with the full integer
+ * value; Validate() drops a shadow whose tag no longer matches the live register
+ * (i.e. an untracked op overwrote it). */
+static void pv_validate(pgxp_value *p, unsigned int curval)
+{
+	if (p->value != curval) p->flags = 0;
+}
+static double f16_sign(double v)
+{
+	int s = (int)((long long)(v * 65536.0));
+	return (double)s / 65536.0;
+}
+static double f16_unsign(double v)
+{
+	return (v >= 0.0) ? v : (v + 65536.0);
+}
+
+void pgxp_cpu_move(unsigned int rd, unsigned int rs, unsigned int rsVal)
+{
+	if (rd >= 34 || rs >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	s_gpr[rd] = s_gpr[rs];
+}
+
+void pgxp_cpu_addi(unsigned int rt, unsigned int rs, unsigned int rsVal, unsigned int imm)
+{
+	pgxp_value v;
+	if (rt >= 34 || rs >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	v = s_gpr[rs];
+	if (imm == 0) { s_gpr[rt] = v; return; }      /* pure move */
+	if (rsVal == 0) {                             /* result IS the immediate */
+		v.x = (float)(short)(imm & 0xffff);
+		v.y = (float)(short)(imm >> 16);
+		v.value = imm; v.flags = PV_VALID;
+		s_gpr[rt] = v; return;
+	}
+	if (!(v.flags & PV_VALID)) { s_gpr[rt].flags = 0; return; }
+	{
+		double x  = f16_unsign((double)v.x) + (double)(unsigned short)(imm & 0xffff);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)v.y + (double)(short)(imm >> 16) + of;
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.value = rsVal + imm;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rt] = v;
+}
+
+void pgxp_cpu_add(unsigned int rd, unsigned int rs, unsigned int rt,
+                  unsigned int rsVal, unsigned int rtVal)
+{
+	pgxp_value v;
+	if (rd >= 34 || rs >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	pv_validate(&s_gpr[rt], rtVal);
+	if (rtVal == 0) { s_gpr[rd] = s_gpr[rs]; return; }   /* move rs */
+	if (rsVal == 0) { s_gpr[rd] = s_gpr[rt]; return; }   /* move rt */
+	if (!(s_gpr[rs].flags & PV_VALID) || !(s_gpr[rt].flags & PV_VALID)) {
+		s_gpr[rd].flags = 0; return;
+	}
+	{
+		double x  = f16_unsign((double)s_gpr[rs].x) + f16_unsign((double)s_gpr[rt].x);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)s_gpr[rs].y + (double)s_gpr[rt].y + of;
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.z = s_gpr[rs].z;            /* carry depth (coord math doesn't change it) */
+		v.value = rsVal + rtVal;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rd] = v;
+}
+
+static double f16_overflow(double v)
+{
+	return (double)((long long)v >> 16);
+}
+
+void pgxp_cpu_sub(unsigned int rd, unsigned int rs, unsigned int rt,
+                  unsigned int rsVal, unsigned int rtVal)
+{
+	pgxp_value v;
+	if (rd >= 34 || rs >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rs], rsVal);
+	pv_validate(&s_gpr[rt], rtVal);
+	if (rtVal == 0) { s_gpr[rd] = s_gpr[rs]; return; }   /* subtract 0 = move rs */
+	if (!(s_gpr[rs].flags & PV_VALID) || !(s_gpr[rt].flags & PV_VALID)) {
+		s_gpr[rd].flags = 0; return;
+	}
+	{
+		double x  = f16_unsign((double)s_gpr[rs].x) - f16_unsign((double)s_gpr[rt].x);
+		double of = (x > 65535.0) ? 1.0 : (x < 0.0) ? -1.0 : 0.0;
+		double yy = (double)s_gpr[rs].y - ((double)s_gpr[rt].y - of);
+		if (yy > 32767.0) yy -= 65536.0; else if (yy < -32768.0) yy += 65536.0;
+		v.x = (float)f16_sign(x);
+		v.y = (float)yy;
+		v.z = s_gpr[rs].z;
+		v.value = rsVal - rtVal;
+		v.flags = PV_VALID;
+	}
+	s_gpr[rd] = v;
+}
+
+/* rd = rt << sh. Left shift scales/relocates the 16:16 components; the precise
+ * value tracks it (DuckStation CPU_SLL). Requires a fully-precise input. */
+void pgxp_cpu_sll(unsigned int rd, unsigned int rt, unsigned int rtVal, unsigned int sh)
+{
+	pgxp_value v;
+	if (rd >= 34 || rt >= 34) return;
+	pv_validate(&s_gpr[rt], rtVal);
+	if (!(s_gpr[rt].flags & PV_VALID)) { s_gpr[rd].flags = 0; return; }
+	v = s_gpr[rt];                         /* carry z */
+	v.value = rtVal << sh;
+	v.flags = PV_VALID;
+	if (sh >= 32) {
+		v.x = 0.0f; v.y = 0.0f;
+	} else if (sh == 16) {
+		v.y = s_gpr[rt].x; v.x = 0.0f;     /* low half -> high half */
+	} else if (sh > 16) {
+		v.y = (float)f16_sign(f16_unsign((double)s_gpr[rt].x * (double)(1u << (sh - 16))));
+		v.x = 0.0f;
+	} else {
+		double x = f16_unsign((double)s_gpr[rt].x) * (double)(1u << sh);
+		double y = f16_unsign((double)s_gpr[rt].y) * (double)(1u << sh) + f16_overflow(x);
+		v.x = (float)f16_sign(x);
+		v.y = (float)f16_sign(y);
+	}
+	s_gpr[rd] = v;
 }
 
 /* ---- value-tracking hooks (MEMORY/FULL) ---- */
@@ -157,15 +299,25 @@ void pgxp_cpu_mtc2(unsigned int creg, unsigned int reg)
 {
 	if (creg < 32 && reg < 34) s_cp2d[creg] = s_gpr[reg];
 }
+/* On a store, copy the source's precise value into the RAM shadow, but only trust
+ * it if the source shadow's tracked integer matches the value actually stored.
+ * That Validate makes Full-mode over-tainting harmless: a SW flagged for a reg the
+ * (untracked) code overwrote just lands an invalid shadow slot, never bad geometry. */
 void pgxp_mem_sw(unsigned int addr, unsigned int reg, unsigned int val)
 {
 	pgxp_value *m = shadow_ptr(addr);
-	if (m && reg < 34) { *m = s_gpr[reg]; m->value = norm_sxy(val); }
+	if (!m || reg >= 34) return;
+	*m = s_gpr[reg];
+	if (m->value != val) m->flags = 0;        /* stale GPR shadow -> don't trust */
+	else                 m->value = norm_sxy(val);
 }
 void pgxp_mem_swc2(unsigned int addr, unsigned int creg, unsigned int val)
 {
 	pgxp_value *m = shadow_ptr(addr);
-	if (m && creg < 32) { *m = s_cp2d[creg]; m->value = norm_sxy(val); }
+	if (!m || creg >= 32) return;
+	*m = s_cp2d[creg];
+	if (m->value != val) m->flags = 0;
+	else                 m->value = norm_sxy(val);
 }
 void pgxp_mem_lw(unsigned int reg, unsigned int addr, unsigned int val)
 {

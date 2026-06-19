@@ -2337,6 +2337,94 @@ static int lightrec_test_preload_pc(struct lightrec_state *state, struct block *
 	return 0;
 }
 
+/* PGXP Full mode: forward taint analysis. Track which GPRs can hold a precise
+ * vertex value within the block and flag only the ops a value actually flows
+ * through (MFC2 seed; ADD/ADDU/ADDI/ADDIU/MOV propagation; a store of a tainted
+ * reg), so the emitter hooks just those and skips the flood of untracked ops.
+ * Cross-block flow is covered by the address-keyed RAM shadow, so taint starts
+ * clear at each block. Phase 1 set: MFC2, MOVE, ADD(U), ADDI(U), SW. */
+static int lightrec_flag_pgxp_taint(struct lightrec_state *state,
+				    struct block *block)
+{
+	struct opcode *list = block->opcode_list;
+	bool tainted[34] = { false };
+	unsigned int i;
+	u8 r;
+
+	if (state->pgxp_level < 3)
+		return 0;                                /* FULL only */
+
+	for (i = 0; i < block->nb_ops; i++) {
+		union code c = list[i].c;
+		bool flag = false, handled = false;
+
+		switch (c.i.op) {
+		case OP_CP2:
+			if (c.r.rs == OP_CP2_BASIC_MFC2) {       /* GPR[rt] <- COP2 */
+				if (c.r.rt)
+					tainted[c.r.rt] = true;
+				flag = handled = true;
+			}
+			break;
+		case OP_ADDI:
+		case OP_ADDIU: {                                 /* rt = rs + imm */
+			bool src = tainted[c.i.rs];
+			if (c.i.rt)
+				tainted[c.i.rt] = src;
+			flag = src;
+			handled = true;
+			break;
+		}
+		case OP_SPECIAL:
+			if (c.r.op == OP_SPECIAL_ADD || c.r.op == OP_SPECIAL_ADDU ||
+			    c.r.op == OP_SPECIAL_SUB || c.r.op == OP_SPECIAL_SUBU) {
+				bool src = tainted[c.r.rs] || tainted[c.r.rt];
+				if (c.r.rd)              /* rd = rs +/- rt */
+					tainted[c.r.rd] = src;
+				flag = src;
+				handled = true;
+			} else if (c.r.op == OP_SPECIAL_SLL ||
+				   c.r.op == OP_SPECIAL_SLLV) {
+				bool src = tainted[c.r.rt];   /* rd = rt << sh (value = rt) */
+				if (c.r.rd)
+					tainted[c.r.rd] = src;
+				flag = src;
+				handled = true;
+			}
+			break;
+		case OP_META:
+			if (c.m.op == OP_META_MOV) {             /* rd <- rs */
+				bool src = tainted[c.m.rs];
+				if (c.m.rd)
+					tainted[c.m.rd] = src;
+				flag = src;
+				handled = true;
+			}
+			break;
+		case OP_SW:
+			flag = tainted[c.i.rt];                  /* store a tracked value */
+			handled = true;
+			break;
+		default:
+			break;
+		}
+
+		if (!handled) {
+			/* an op we don't propagate through loses the precise version of
+			 * whatever GPR it writes -> clear taint so the chain breaks safely. */
+			u64 mask = opcode_write_mask(c);
+			for (r = 1; r < 34; r++)
+				if (mask & BIT(r))
+					tainted[r] = false;
+		}
+
+		if (flag)
+			list[i].flags |= LIGHTREC_PGXP_TAINT;
+	}
+
+	return 0;
+}
+
 static int (*lightrec_optimizers[])(struct lightrec_state *state, struct block *) = {
 	IF_OPT(OPT_REMOVE_DIV_BY_ZERO_SEQ, &lightrec_remove_div_by_zero_check_sequence),
 	IF_OPT(OPT_REPLACE_MEMSET, &lightrec_replace_memset),
@@ -2351,6 +2439,7 @@ static int (*lightrec_optimizers[])(struct lightrec_state *state, struct block *
 	IF_OPT(OPT_FLAG_MULT_DIV, &lightrec_flag_mults_divs),
 	IF_OPT(OPT_EARLY_UNLOAD, &lightrec_early_unload),
 	IF_OPT(OPT_PRELOAD_PC, &lightrec_test_preload_pc),
+	&lightrec_flag_pgxp_taint,   /* PGXP Full mode; self-gates on pgxp_level */
 };
 
 int lightrec_optimize(struct lightrec_state *state, struct block *block)
