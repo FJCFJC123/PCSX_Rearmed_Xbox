@@ -243,6 +243,9 @@ static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, u
 
 	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
 	o->color = c; o->u = u; o->v = v;
+	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
+	o->nx = (float)(sext11(vw) + g_off_x);
+	o->ny = (float)(sext11(vw >> 16) + g_off_y);
 	return (ah && aw < 0.999f);     /* perspective W applied? */
 }
 
@@ -257,6 +260,9 @@ static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
 		o->x = vx(vw); o->y = vy(vw);
 	}
 	o->color = c;
+	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
+	o->nx = (float)(sext11(vw) + g_off_x);
+	o->ny = (float)(sext11(vw >> 16) + g_off_y);
 }
 
 /* ----------------------------- textures -------------------------------- */
@@ -542,12 +548,17 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 / -0.5 texel: sample first/last texel CENTERS (avoid edge atlas bleed) */
 	u0 = (u + 0.5f) * sc; v0 = (v + 0.5f) * sc; u1 = (u + w - 0.5f) * sc; v1 = (v + h - 0.5f) * sc;
+	/* native VRAM corners (raw + E5 offset) for the VRAM-RT mirror */
+	{
+	float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);
+	float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
 	/* sprites are 2D screen-aligned: no perspective, w = 1 (affine) */
-	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d; q[0].w = 1.0f;
-	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d; q[1].w = 1.0f;
-	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d; q[2].w = 1.0f;
+	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d; q[0].w = 1.0f; q[0].nx = nx0; q[0].ny = ny0;
+	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d; q[1].w = 1.0f; q[1].nx = nx1; q[1].ny = ny0;
+	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d; q[2].w = 1.0f; q[2].nx = nx1; q[2].ny = ny1;
 	q[3] = q[0]; q[4] = q[2];
-	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d; q[5].w = 1.0f;
+	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d; q[5].w = 1.0f; q[5].nx = nx0; q[5].ny = ny1;
+	}
 	if (paletted) xbox_dx8_draw_tris_pal(q, 2, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(q, 2, slot, g_cur_blend);
 #endif
@@ -679,12 +690,14 @@ static void quad_rect(int x, int y, int w, int h, unsigned long argb)
 {
 	dx8_vert q[6];
 	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
+	float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);       /* native VRAM corners */
+	float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
 	g_prim_count++;
-	q[0].x = x0; q[0].y = y0; q[0].color = argb;
-	q[1].x = x1; q[1].y = y0; q[1].color = argb;
-	q[2].x = x1; q[2].y = y1; q[2].color = argb;
+	q[0].x = x0; q[0].y = y0; q[0].color = argb; q[0].nx = nx0; q[0].ny = ny0;
+	q[1].x = x1; q[1].y = y0; q[1].color = argb; q[1].nx = nx1; q[1].ny = ny0;
+	q[2].x = x1; q[2].y = y1; q[2].color = argb; q[2].nx = nx1; q[2].ny = ny1;
 	q[3] = q[0]; q[4] = q[2];
-	q[5].x = x0; q[5].y = y1; q[5].color = argb;
+	q[5].x = x0; q[5].y = y1; q[5].color = argb; q[5].nx = nx0; q[5].ny = ny1;
 	xbox_dx8_draw_tris(q, 2, g_cur_blend);
 }
 

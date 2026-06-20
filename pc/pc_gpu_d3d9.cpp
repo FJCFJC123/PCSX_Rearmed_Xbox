@@ -156,6 +156,34 @@ static int  g_bslot = -1;
 static int  g_bblend = 0;
 static int  g_flush_count = 0;
 
+/* ---- hybrid VRAM-RT frame geometry (M2) -----------------------------------
+ * As we draw the screen frame, accumulate a parallel copy in NATIVE VRAM coords
+ * (dx8_vert.nx/ny) here, then replay it once into the persistent VRAM-RT at
+ * present (rt_flush). Affine (XYZ+ortho, w=1) -- fine for the 2D feedback content
+ * we care about. Deferred replay assumes texture-cache slots aren't evicted
+ * mid-frame (true for loaders; revisited if it bites complex scenes). */
+struct RTV { float x, y, z; DWORD color; float u, v; };   /* XYZ | DIFFUSE | TEX1 */
+#define RT_FVF (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+#define RT_VTX 16384
+#define RT_CMD 2048
+static RTV g_rtv[RT_VTX];
+static int g_rtn;
+static struct { int start, count, tex, blend; } g_rtcmd[RT_CMD];   /* tex=-1 flat */
+static int g_rtcmdn;
+
+static void rt_push_cmd(int tex, int blend, int start, int count)
+{
+	if (g_rtcmdn > 0) {   /* merge contiguous same-state runs */
+		int k = g_rtcmdn - 1;
+		if (g_rtcmd[k].tex == tex && g_rtcmd[k].blend == blend &&
+		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
+	}
+	if (g_rtcmdn < RT_CMD) {
+		g_rtcmd[g_rtcmdn].start = start; g_rtcmd[g_rtcmdn].count = count;
+		g_rtcmd[g_rtcmdn].tex = tex; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+	}
+}
+
 static void create_tex_pool(void);
 
 static void set_states(void)
@@ -397,6 +425,13 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
 	}
+	/* mirror into the VRAM-RT geometry (native VRAM coords) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f; }
+		rt_push_cmd(-1, blend, start, nv);
+	}
 }
 
 static int g_pool_done;
@@ -551,6 +586,14 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		o->u = v[i].u * (1.0f / 256.0f);
 		o->v = v[i].v * (1.0f / 256.0f);
 	}
+	/* mirror into the VRAM-RT geometry (native VRAM coords, same normalized UVs) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u * (1.0f / 256.0f); o->v = v[k].v * (1.0f / 256.0f); }
+		rt_push_cmd(slot, blend, start, nv);
+	}
 }
 
 /* ---- paletted (P8) path: DISABLED on PC ------------------------------------
@@ -692,6 +735,45 @@ static void draw_overlay(int flush_count)
 	ov_flush();
 }
 
+/* ortho mapping native VRAM space [0,1024]x[0,512] -> clip, for the VRAM-RT pass */
+static void set_rt_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/1024.0f, 0, 0, 0,
+	                   0, -2.0f/512.0f, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* replay the frame's accumulated native-coord geometry into the VRAM-RT */
+static void rt_flush(void)
+{
+	IDirect3DSurface9 *bb = NULL;
+	int i;
+	if (!g_vram_rt_surf) { g_rtn = 0; g_rtcmdn = 0; return; }
+	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtn = 0; g_rtcmdn = 0; return; }
+	g_dev->SetRenderTarget(0, g_vram_rt_surf);
+	g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);   /* M2: clear/frame (M3 -> persist + mirror fills) */
+	set_rt_ortho();
+	g_dev->SetFVF(RT_FVF);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
+	for (i = 0; i < g_rtcmdn; i++) {
+		int tex = g_rtcmd[i].tex;
+		apply_blend(g_rtcmd[i].blend);
+		if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
+		else { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); g_dev->SetTexture(0, g_texpool[tex]); }
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+	}
+	g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
+	bb->Release();
+	set_ortho();                     /* restore backbuffer projection */
+	invalidate_state_cache();        /* RT pass poked stage/blend/texture state */
+	g_rtn = 0; g_rtcmdn = 0;
+}
+
 /* draw a texture across the whole backbuffer (debug: view the VRAM-RT) */
 static void draw_fullscreen_tex(IDirect3DTexture9 *t)
 {
@@ -720,18 +802,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
 
-	/* MILESTONE 1: keep the VRAM-RT alive. For now just clear it to a test color so
-	 * the F8 debug view proves the RT + render-target switch + present path work;
-	 * geometry mirroring into it is M2. */
-	if (g_vram_rt_surf) {
-		IDirect3DSurface9 *bb = NULL;
-		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
-			g_dev->SetRenderTarget(0, g_vram_rt_surf);
-			g_dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 96), 1.0f, 0);
-			g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
-			bb->Release();
-		}
-	}
+	/* M2: replay this frame's geometry into the VRAM-RT (native VRAM coords) */
+	rt_flush();
 	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
 
 	/* FPS over ~500ms windows */
