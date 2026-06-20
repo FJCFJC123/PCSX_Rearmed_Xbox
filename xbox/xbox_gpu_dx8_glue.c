@@ -11,7 +11,20 @@
 #include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; renderer_*; PSX_GPU_STATUS_* */
 #include "xbox_dx8.h"
 #include "xbox_pgxp.h"            /* PGXP precise-vertex lookup ("anti-wobble") */
-#include <xtl.h>                  /* QueryPerformanceCounter (renderer time-share metric) */
+/* QueryPerformanceCounter (renderer time-share metric): xtl.h on Xbox (RXDK),
+ * windows.h on the PC D3D9 debug build (PC_DX8). The renderer logic below is
+ * identical on both; only the device backend (xbox_gpu_dx8.cpp vs pc_gpu_d3d9.cpp)
+ * differs. RXDK builds don't define PC_DX8 -> they take <xtl.h>, unchanged. */
+#ifdef PC_DX8
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int g_feedlog;   /* unified-feed path trace, toggled by F11 (PC debug build only) */
+static int g_primlog;   /* log textured prims for one frame (armed by F10 with the bb dump) */
+#else
+#include <xtl.h>
+#endif
 
 /* ---- PERF DIAGNOSTIC: texture-cache hits/misses per frame -> on-screen bars
  * (the clean stock xemu doesn't surface guest OutputDebugStringA). Read the bar
@@ -454,6 +467,10 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 		/* perspective-correct texturing needs consistent W -> all-or-nothing per tri */
 		if (!(p0 && p1 && p2)) { t[0].w = t[1].w = t[2].w = 1.0f; }
 	}
+#ifdef PC_DX8
+	if (g_primlog) { printf("[prim] TRI scr(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) raw(%d,%d) uv(%d,%d) tex=%08x drawA=(%d,%d) off=(%d,%d) blend=%d\n",
+	                        t[0].x, t[0].y, t[1].x, t[1].y, t[2].x, t[2].y, sext11(v0), sext11(v0>>16), u0, t0, (unsigned)tex, g_draw_x, g_draw_y, g_off_x, g_off_y, g_cur_blend); fflush(stdout); }
+#endif
 	if (paletted) xbox_dx8_draw_tris_pal(t, 1, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(t, 1, slot, g_cur_blend);
 #endif
@@ -464,6 +481,10 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
 	unsigned long d = col(mc);   /* PS1 modulation color -> diffuse (MODULATE2X) */
 	g_prim_count++;
+#ifdef PC_DX8
+	if (g_primlog) { printf("[prim] SPR scr=(%.0f,%.0f %.0fx%.0f) raw=(%d,%d %dx%d) uv=(%d,%d) tex=%08x blend=%d\n",
+	                        x0, y0, x1 - x0, y1 - y0, x, y, w, h, u, v, (unsigned)tex, g_cur_blend); fflush(stdout); }
+#endif
 #if DX8_TEX_DIAG
 	dx8_vert q[6];
 	(void)tex; (void)u; (void)v; (void)d;
@@ -511,6 +532,21 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
 	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
+#ifdef PC_DX8
+	{
+		/* display-region writes (the loader's 2D image upload) are rare and exactly
+		 * what we're hunting -> always log them; the F11 toggle adds the verbose
+		 * per-frame spam (all writes, FLIP geometry). */
+		int hit = (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
+		           x < g_disp_x + g_disp_w && x2 > g_disp_x &&
+		           y < g_disp_y + g_disp_h && y2 > g_disp_y);
+		if (g_feedlog || hit) {
+			printf("[feed] upd wr=(%d,%d %dx%d) disp=(%d,%d %dx%d) hit=%d\n",
+			       x, y, w, h, g_disp_x, g_disp_y, g_disp_w, g_disp_h, hit);
+			fflush(stdout);
+		}
+	}
+#endif
 	/* UNIFIED FEED SPIKE: an upload/blit that lands in the display region is 2D image
 	 * content the game wants to show -> draw it STRAIGHT onto the backbuffer (the same
 	 * surface 3D geometry uses), at its mapped screen position. Uploads to off-screen
@@ -532,6 +568,12 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 			int dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 			int dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
 			int dy2 = (iy1 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+#ifdef PC_DX8
+				printf("[feed]   BLIT src=(%d,%d %dx%d) -> dst=(%d,%d %dx%d)  ox=%d oy=%d scr=%dx%d img=%dx%d off=(%d,%d)\n",
+				       ix0, iy0, sw, sh, dx, dy, dx2 - dx, dy2 - dy,
+				       g_ox, g_oy, g_scr_w, g_scr_h, g_img_w_px, g_img_h_px, g_px_off, g_py_off);
+				fflush(stdout);
+#endif
 			if (sw > 1024) sw = 1024;
 			if (sh > 512)  sh = 512;
 			for (row = 0; row < sh; row++) {
@@ -797,6 +839,30 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 {
 	int w = gpu->screen.w, h = gpu->screen.h;
 	int prims, crop;
+	/* Interlace (480i) reports gpu.screen.h jittering a few px between fields (e.g.
+	 * 478<->472). That re-derives the overscan crop + vertical scale every field and
+	 * shifts all geometry ~6px field-to-field; the two fields then flicker-fuse into
+	 * DOUBLED text (the BIOS disc/license screen). Hold h steady across small per-field
+	 * changes so both fields map to the same screen position and fuse into one image.
+	 * Interlace-only (status bit 22) so progressive content is untouched; a real mode
+	 * change (>16px) still passes through. Shared PC+Xbox: same mechanism on the NV2A. */
+	{
+		static int stable_h;
+		if (!(gpu->status & PSX_GPU_STATUS_INTERLACE)) stable_h = 0;   /* progressive: no smoothing */
+		else { int dh = h - stable_h; if (dh < 0) dh = -dh;
+		       if (stable_h == 0 || dh > 16) stable_h = h; h = stable_h; }
+	}
+#ifdef PC_DX8
+	{ static int prev; int down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+	  if (down && !prev) { g_feedlog = !g_feedlog;
+	      printf("[feed] ==== TRACE %s (F11) ====\n", g_feedlog ? "ON" : "OFF"); fflush(stdout); }
+	  prev = down; }
+	{ static int prev9, st; int d9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+	  extern void xbox_dx8_clear_each(int);
+	  if (d9 && !prev9) { st = !st; xbox_dx8_clear_each(st);
+	      printf("[feed] ==== CLEAR-EACH-FRAME %s (F9) ====\n", st ? "ON" : "OFF"); fflush(stdout); }
+	  prev9 = d9; }
+#endif
 	/* (RT alias removed: gpu.vram is plain cached heap now; geometry draws straight to
 	 * the backbuffer and uploaded 2D images are blitted onto it -- no NV2A alias.) */
 	if (gpu->status & PSX_GPU_STATUS_RGB24) return 0;
@@ -851,6 +917,32 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		{ extern void xbox_dx8_set_diag(int, int, int, int, int, int, int);
 		  xbox_dx8_set_diag(prims, g_tex_draws, g_tc_hit, g_tc_miss, g_upl_count, gpu_pct, g_pal_miss); }
 	}
+#ifdef PC_DX8
+	{
+		/* log every DISPLAY-MODE change always (catches the transient disc screen
+		 * without a keypress); the F11 toggle adds the per-frame firehose. status
+		 * carries the interlace bit -> tells us if the disc screen is 480i. */
+		static int psx = -1, psy = -1, pw = -1, ph = -1; static unsigned pst = 0;
+		int changed = (src_x != psx || src_y != psy || w != pw || h != ph || gpu->status != pst);
+		if (g_feedlog || changed) {
+			printf("[feed] FLIP src=(%d,%d) %dx%d status=%08x prims=%d crop=%d sy=%.3f img=%dx%d off=(%d,%d) upl=%d%s\n",
+			       src_x, src_y, w, h, gpu->status, prims, crop, g_sy, g_img_w_px, g_img_h_px, g_px_off, g_py_off, g_upl_count,
+			       changed ? "  <== MODE CHANGE" : "");
+			fflush(stdout);
+			psx = src_x; psy = src_y; pw = w; ph = h; pst = gpu->status;
+		}
+		if (g_feedlog) xbox_dx8_clear_rect(312, 6, 16, 16, 0xffff0000);   /* REC dot */
+		if (g_primlog) xbox_dx8_clear_rect(286, 6, 16, 16, 0xff00ff00);   /* green dot: prim log on */
+	}
+	/* F10 = dump the rendered backbuffer NOW (manual, so you can grab the exact
+	 * disc-recognized screen with the doubled text -> bb_dump_NN.bmp). */
+	{ extern void xbox_dx8_dump_backbuffer(void); static int prev10;
+	  int d10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+	  if (d10 && !prev10) { extern void xbox_dx8_dump_tex_pool(void);
+	      g_primlog = !g_primlog; if (g_primlog) { xbox_dx8_dump_backbuffer(); xbox_dx8_dump_tex_pool(); }
+	      printf("[prim] ==== PRIMLOG %s (F10) ====\n", g_primlog ? "ON + bb/tex dump" : "OFF"); fflush(stdout); }
+	  prev10 = d10; }
+#endif
 	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = g_pal_binds = 0;
 	g_frame_lru0 = g_lru_clock;   /* next frame's palettes get lru > this -> in-frame eviction guard */
 	xbox_dx8_present(src_x, src_y, w, h);   /* present this frame, open the next */
