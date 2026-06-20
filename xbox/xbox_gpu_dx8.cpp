@@ -808,6 +808,10 @@ extern "C" void xbox_dx8_vram_preview(void)
 extern "C" unsigned int xbox_fl_spin_ms;   /* cumulative busy-spin ms (xbox_frametime.c) */
 
 static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag_gpu, g_diag_pms;
+static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Present()/flip times, microseconds */
+static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
+/* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
+static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg;
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -911,18 +915,21 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 {
 	const int x = 8, y = 8, dy = 12;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(11*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(14*dy + 6), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
-	ov_row(x, y + 1*dy, "GPU", (unsigned)g_diag_gpu,   g_diag_gpu >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame */
-	ov_row(x, y + 2*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
-	ov_row(x, y + 3*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
-	ov_row(x, y + 4*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
-	ov_row(x, y + 5*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);   /* index/decode misses */
-	ov_row(x, y + 6*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);   /* palette-refill misses */
-	ov_row(x, y + 7*dy, "DRW", (unsigned)flush_count,  0xffffff00);   /* GPU draw calls/frame */
-	ov_row(x, y + 8*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
-	ov_row(x, y + 9*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
-	ov_row(x, y +10*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
+	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
+	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
+	ov_row(x, y + 3*dy, "PRS", g_prs_avg,              0xff60ffd0);   /* present copy (comp->bb quad) us, avg */
+	ov_row(x, y + 4*dy, "FLP", g_flp_avg,              0xffb080ff);   /* Present()/flip us, avg (vblank wait) */
+	ov_row(x, y + 5*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
+	ov_row(x, y + 6*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
+	ov_row(x, y + 7*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
+	ov_row(x, y + 8*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);   /* index/decode misses */
+	ov_row(x, y + 9*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);   /* palette-refill misses */
+	ov_row(x, y +10*dy, "DRW", (unsigned)flush_count,  0xffffff00);   /* GPU draw calls/frame */
+	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
+	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
+	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
 	ov_flush();
 }
 
@@ -1012,13 +1019,24 @@ static void present_comp_quad(void)
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
-	unsigned spin_d;
+	unsigned spin_d, cpu_raw;
 	static unsigned last_spin;
+	static LONGLONG s_qpf, s_pend;       /* QPF + QPC at the END of the previous present */
+	LARGE_INTEGER tnow_qpc;
 	(void)src_x; (void)src_y; (void)w; (void)h;
 	if (!g_dev) return;
+	if (!s_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = f.QuadPart ? f.QuadPart : 1; }
+	/* CPU work since the last present ended = emulation + GP0 rendering (resolution-INDEPENDENT
+	 * in instructions). If this grows at 1080i it's UMA bandwidth contention (the larger scanout
+	 * starves the bus); if it stays flat the 1080i cost is purely GPU fill. Idle (limiter spin)
+	 * is subtracted below. */
+	QueryPerformanceCounter(&tnow_qpc);
+	cpu_raw = s_pend ? (unsigned)((tnow_qpc.QuadPart - s_pend) * 1000000 / s_qpf) : 0;
+
 	flush_batch();   /* drain any queued geometry before closing the scene */
 	flush = g_flush_count; g_flush_count = 0;       /* draw calls this frame */
 	spin_d = xbox_fl_spin_ms - last_spin; last_spin = xbox_fl_spin_ms;  /* spin ms this frame */
+	g_cpu_us = (cpu_raw > spin_d * 1000u) ? cpu_raw - spin_d * 1000u : 0;  /* remove limiter idle */
 
 	/* FPS over ~500ms windows (steady readout) */
 	g_fps_frames++;
@@ -1036,17 +1054,47 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
 	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
 	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
-	 * ahead instead of stalling a whole vblank when a frame overruns one refresh. */
-	if (g_comp_tex) {
-		IDirect3DSurface8 *bb = 0;
-		if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
-			g_dev->SetRenderTarget(bb, NULL);
-			g_dev->BeginScene();
-			present_comp_quad();
-			g_dev->EndScene();
-			bb->Release();
+	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
+	 * PROFILING: time the comp->bb copy (PRS) and the Present()/flip (FLP) separately -- these
+	 * are the resolution-dependent costs that grow at 1080i. (3 QPC reads/frame, not a spin.) */
+	{
+		LARGE_INTEGER tp0, tp1, tp2;
+		QueryPerformanceCounter(&tp0);
+		if (g_comp_tex) {
+			IDirect3DSurface8 *bb = 0;
+			if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+				g_dev->SetRenderTarget(bb, NULL);
+				g_dev->BeginScene();
+				present_comp_quad();
+				g_dev->EndScene();
+				bb->Release();
+			}
+		}
+		QueryPerformanceCounter(&tp1);
+		g_dev->Present(NULL, NULL, NULL, NULL);
+		QueryPerformanceCounter(&tp2);
+		g_prs_us = (unsigned)((tp1.QuadPart - tp0.QuadPart) * 1000000 / s_qpf);
+		g_flp_us = (unsigned)((tp2.QuadPart - tp1.QuadPart) * 1000000 / s_qpf);
+	}
+	begin_frame();   /* re-bind g_comp + open the next frame's scene (no clear) */
+	QueryPerformanceCounter(&tnow_qpc);   /* mark present END for next frame's CPU-work timer */
+	s_pend = tnow_qpc.QuadPart;
+
+	/* Smooth the jittery per-frame timings into 500ms averages so they're readable. */
+	{
+		static unsigned w_frames, w_t0;
+		static unsigned long long w_cpu, w_prs, w_flp, w_gpu;
+		unsigned twin = GetTickCount();
+		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu; w_frames++;
+		if (w_t0 == 0) w_t0 = twin;
+		else if (twin - w_t0 >= 500) {
+			if (w_frames) {
+				g_cpu_avg = (unsigned)(w_cpu / w_frames);
+				g_prs_avg = (unsigned)(w_prs / w_frames);
+				g_flp_avg = (unsigned)(w_flp / w_frames);
+				g_gpu_avg = (unsigned)(w_gpu / w_frames);
+			}
+			w_cpu = w_prs = w_flp = w_gpu = 0; w_frames = 0; w_t0 = twin;
 		}
 	}
-	g_dev->Present(NULL, NULL, NULL, NULL);
-	begin_frame();   /* re-bind g_comp + open the next frame's scene (no clear) */
 }
