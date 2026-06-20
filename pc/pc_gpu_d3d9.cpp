@@ -1,0 +1,698 @@
+//-----------------------------------------------------------------------------
+// pc_gpu_d3d9.cpp - PC implementation of the xbox_dx8.h renderer-backend
+// interface, using Direct3D 9.
+//
+// This is the PC twin of xbox/xbox_gpu_dx8.cpp (the NV2A/DX8 backend). The
+// renderer LOGIC lives in the shared xbox_gpu_dx8_glue.c (GP0 parsing, coord
+// transform, batching, texture decode) -- both consoles run the SAME glue and
+// only differ in this file, the device backend. So the PC build exercises the
+// exact submission path the Xbox runs, which is the point: debug renderer logic
+// on PC with a real debugger + PIX/RenderDoc, free of NV2A hardware quirks.
+//
+// Why D3D9 and not PC D3D8: the PC d3d8 headers/libs are not in modern SDKs,
+// but d3d9.h/d3d9.lib ship with the Windows SDK. D3D9 is a near-superset of the
+// Xbox D3D8 API, so the port is mechanical. The deltas vs the Xbox backend:
+//   * IDirect3DDevice8        -> IDirect3DDevice9
+//   * SetVertexShader(FVF)    -> SetFVF(FVF)
+//   * filter/address states   -> SetSamplerState (split out of SetTextureStageState)
+//   * CreateTexture           -> extra trailing NULL (pSharedHandle) arg
+//   * D3DFMT_LIN_*            -> plain (un-tiled) formats
+//   * BLENDCOLOR/CONSTANTCOLOR-> BLENDFACTOR/BLENDFACTOR (exact same semantics,
+//                                so the two PS1 constant-weight blend modes are
+//                                reproduced EXACTLY, unlike plain PC D3D8)
+//   * P8 paletted textures    -> dropped (modern PC GPUs don't expose D3DFMT_P8).
+//                                idx_slots()/pal_slots() return 0, so the glue
+//                                automatically uses its 16bpp expansion path.
+//   * Xbox kernel/UMA tricks  -> dropped (128MB cap patch, contiguous upper-bank
+//                                pool, swizzle): PC has separate VRAM.
+//-----------------------------------------------------------------------------
+
+#include <windows.h>
+#include <d3d9.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "xbox_dx8.h"
+
+static IDirect3DDevice9 *g_dev;
+static int g_scene;
+
+/* untransformed verts (XYZ) through an ortho matrix -> proper frustum clipping. */
+struct DXV  { float x, y, z; DWORD color; };
+/* textured verts are PRE-TRANSFORMED (XYZRHW); rhw = 1/w carries PGXP depth so the
+ * GPU interpolates texcoords perspective-correct. rhw == 1 == affine (PS1-native). */
+struct DXVT { float x, y, z, rhw; DWORD color; float u, v; };
+#define FVF_GEOM (D3DFVF_XYZ | D3DFVF_DIFFUSE)
+#define FVF_TEX  (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+
+/* ---- output geometry (set by the frontend via xbox_dx8_set_screen) ---------
+ * Mirrors the Xbox backend: the PS1 picture is rendered into an image area of
+ * g_img_w x g_img_h at (g_img_x, g_img_y) inside the g_fb_w x g_fb_h backbuffer.
+ * Defaults = 640x480 SD 4:3 == whole screen. */
+static int g_fb_w = 640, g_fb_h = 480;
+static int g_img_w = 640, g_img_h = 480, g_img_x = 0, g_img_y = 0;
+static int g_aspect = 0;
+
+extern "C" void xbox_dx8_set_aspect(int aspect)
+{
+	if (aspect < 0 || aspect > 2) aspect = 0;
+	g_aspect = aspect;
+	switch (aspect) {
+	default: /* 4:3 */
+		g_img_h = g_fb_h;
+		g_img_w = g_fb_h * 4 / 3;
+		if (g_img_w > g_fb_w) g_img_w = g_fb_w;
+		break;
+	case 1:  /* Stretch: anamorphic full-screen fill */
+		g_img_w = g_fb_w;
+		g_img_h = g_fb_h;
+		break;
+	case 2:  /* 16:9: full width, height bound to 16:9 */
+		g_img_w = g_fb_w;
+		g_img_h = g_fb_w * 9 / 16;
+		if (g_img_h > g_fb_h) g_img_h = g_fb_h;
+		break;
+	}
+	g_img_x = (g_fb_w - g_img_w) / 2;
+	g_img_y = (g_fb_h - g_img_h) / 2;
+	if (g_dev) g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+}
+
+extern "C" void xbox_dx8_set_screen(int fb_w, int fb_h)
+{
+	if (fb_w <= 0 || fb_h <= 0) return;
+	g_fb_w = fb_w; g_fb_h = fb_h;
+	xbox_dx8_set_aspect(g_aspect);
+}
+extern "C" int xbox_dx8_img_w(void) { return g_img_w; }
+extern "C" int xbox_dx8_img_h(void) { return g_img_h; }
+extern "C" int xbox_dx8_img_x(void) { return g_img_x; }
+extern "C" int xbox_dx8_img_y(void) { return g_img_y; }
+
+static int g_req_vmode, g_vf_bits;   /* DIAG */
+extern "C" void xbox_dx8_set_req_mode(int vm) { g_req_vmode = vm; }
+extern "C" void xbox_dx8_set_vf(int bits)     { g_vf_bits = bits; }
+extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* link compat */
+
+/* map backbuffer pixels [0,g_fb_w]x[0,g_fb_h] -> clip space; identity world/view.
+ * The glue bakes the pillarbox offset/scale into vertex coords, so this is a plain
+ * full-backbuffer ortho (XYZRHW textured prims use these pixels directly). */
+static void set_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/(float)g_fb_w, 0, 0, 0,
+	                   0, -2.0f/(float)g_fb_h, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* keep the border bars black without touching the persistent content area. */
+static void clear_pillarbox_bars(void)
+{
+	D3DRECT r[4];
+	int n = 0;
+	if (g_img_x > 0) {
+		r[n].x1 = 0;                 r[n].y1 = 0; r[n].x2 = g_img_x; r[n].y2 = g_fb_h; n++;
+		r[n].x1 = g_img_x + g_img_w; r[n].y1 = 0; r[n].x2 = g_fb_w;  r[n].y2 = g_fb_h; n++;
+	}
+	if (g_img_y > 0) {
+		r[n].x1 = 0; r[n].y1 = 0;                 r[n].x2 = g_fb_w; r[n].y2 = g_img_y; n++;
+		r[n].x1 = 0; r[n].y1 = g_img_y + g_img_h; r[n].x2 = g_fb_w; r[n].y2 = g_fb_h;  n++;
+	}
+	if (n) g_dev->Clear(n, r, D3DCLEAR_TARGET, 0, 1.0f, 0);
+}
+
+/* 16bpp texture pool (A1R5G5B5). On PC this is the ONLY pool: the glue's paletted
+ * (P8) path is disabled here (idx/pal slots == 0), so it routes everything through
+ * 16bpp expansion. D3DPOOL_MANAGED so LockRect works and survives device loss. */
+#define TEX_POOL_N 256
+static IDirect3DTexture9 *g_texpool[TEX_POOL_N];
+static int g_texpool_n;
+static IDirect3DTexture9 *g_vram_tex;   /* 1024x512 X1R5G5B5 = 1MB, VRAM background */
+static int g_ram_mb;
+
+// --------------------------- batching state --------------------------------
+#define BATCH_VTX 8190                 /* divisible by 6 (quads) and 3 (tris) */
+static DXV  g_bflat[BATCH_VTX];
+static DXVT g_btex[BATCH_VTX];
+static int  g_bn   = 0;
+static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
+static int  g_bslot = -1;
+static int  g_bblend = 0;
+static int  g_flush_count = 0;
+
+static void create_tex_pool(void);
+
+static void set_states(void)
+{
+	g_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+	g_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	/* invariant texture-stage states (COLOROP toggled per mode in flush_batch) */
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);   /* MODULATE2X (PS1 texel*color/128) */
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	/* filter/address are SAMPLER states in D3D9 (were texture-stage states in D3D8) */
+	g_dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+	g_dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+	g_dev->SetRenderState(D3DRS_ALPHAREF, 0);
+	g_dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+	g_dev->SetTexture(0, NULL);
+}
+
+/* redundant-state cache (mirrors the Xbox backend) */
+static int g_applied_mode  = -1;
+static int g_applied_blend = -1;
+static IDirect3DTexture9 *g_applied_tex = NULL;
+static void invalidate_state_cache(void)
+{ g_applied_mode = -1; g_applied_blend = -1; g_applied_tex = NULL; }
+
+/* PS1 semi-transparency -> D3D9 blend states. b: 0 opaque, 1 avg(.5B+.5F),
+ * 2 add(B+F), 3 sub(B-F), 4 quarter(B+.25F).
+ * D3D9's BLENDFACTOR is the exact equivalent of the Xbox BLENDCOLOR/CONSTANTCOLOR,
+ * so modes 1 and 4 are reproduced exactly (plain PC D3D8 couldn't do this). */
+static void apply_blend(int b)
+{
+	if (b == g_applied_blend) return;
+	g_applied_blend = b;
+	if (b == 0) { g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE); return; }
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	switch (b) {
+	case 1:  /* 0.5*B + 0.5*F */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_BLENDFACTOR, 0x80808080);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
+		break;
+	case 2:  /* B + F (additive) */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	case 3:  /* B - F (subtractive) */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_REVSUBTRACT);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	case 4:  /* B + 0.25*F */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_BLENDFACTOR, 0x40404040);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
+	}
+}
+
+/* emit the queued batch as ONE DrawPrimitiveUP, applying the mode states once */
+static void flush_batch(void)
+{
+	int mode = g_bmode;
+	if (g_bn <= 0) { g_bmode = -1; return; }
+	g_flush_count++;
+	apply_blend(g_bblend);
+	if (mode != g_applied_mode) {
+		if (mode == 0) {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);   /* -> diffuse */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetFVF(FVF_GEOM);
+		} else {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			g_dev->SetFVF(FVF_TEX);
+		}
+		g_applied_mode = mode;
+	}
+	if (mode == 0) {
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
+	} else {                                     /* 16bpp expanded texture */
+		IDirect3DTexture9 *t = g_texpool[g_bslot];
+		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+	}
+	g_bn = 0; g_bmode = -1;
+}
+
+static int g_clear_each;   /* DIAG (F9): clear the backbuffer each frame to test for
+                            * persistent-backbuffer geometry accumulation (text doubling) */
+extern "C" void xbox_dx8_clear_each(int on) { g_clear_each = on; }
+
+/* DIAG: dump the rendered backbuffer to a 24-bit BMP (what we actually present, incl.
+ * geometry the VRAM dump can't see). Used to inspect the disc-screen text doubling. */
+static int g_bb_dump_pending;   /* set by F10; actual dump runs post-EndScene (present) so it
+                                 * captures the fully-flushed frame, not a mid-scene surface */
+static void do_dump_backbuffer(void)
+{
+	static int n;
+	IDirect3DSurface9 *bb = 0, *sys = 0;
+	D3DSURFACE_DESC d; D3DLOCKED_RECT lr;
+	char name[64]; FILE *f; int row, col, pad, imgsz, filesz; unsigned char hdr[54], *line;
+	if (!g_dev) return;
+	if (FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
+	bb->GetDesc(&d);
+	if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { bb->Release(); return; }
+	if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL))) { bb->Release(); return; }
+	if (SUCCEEDED(g_dev->GetRenderTargetData(bb, sys)) && SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+		sprintf(name, "bb_dump_%02d.bmp", n++);
+		f = fopen(name, "wb");
+		if (f) {
+			pad = (4 - (d.Width * 3) % 4) % 4;
+			imgsz = (d.Width * 3 + pad) * d.Height; filesz = 54 + imgsz;
+			memset(hdr, 0, 54);
+			hdr[0] = 'B'; hdr[1] = 'M';
+			*(int *)(hdr + 2) = filesz; *(int *)(hdr + 10) = 54;
+			*(int *)(hdr + 14) = 40; *(int *)(hdr + 18) = (int)d.Width; *(int *)(hdr + 22) = (int)d.Height;
+			hdr[26] = 1; hdr[28] = 24; *(int *)(hdr + 34) = imgsz;
+			fwrite(hdr, 1, 54, f);
+			line = (unsigned char *)malloc(d.Width * 3 + pad);
+			for (row = (int)d.Height - 1; row >= 0; row--) {     /* BMP bottom-up */
+				const unsigned char *s = (const unsigned char *)lr.pBits + row * lr.Pitch;
+				memset(line, 0, d.Width * 3 + pad);
+				for (col = 0; col < (int)d.Width; col++) {       /* X8R8G8B8 mem = B,G,R,X */
+					line[col*3+0] = s[col*4+0];
+					line[col*3+1] = s[col*4+1];
+					line[col*3+2] = s[col*4+2];
+				}
+				fwrite(line, 1, d.Width * 3 + pad, f);
+			}
+			free(line);
+			fclose(f);
+			printf("[feed] dumped %s (%lux%lu)\n", name, (unsigned long)d.Width, (unsigned long)d.Height);
+			fflush(stdout);
+		}
+		sys->UnlockRect();
+	}
+	sys->Release(); bb->Release();
+}
+
+/* F10 entry: defer the dump to post-EndScene (a mid-scene GetRenderTargetData misses
+ * un-flushed draws, e.g. the loader text -> it looked "absent" though it's on screen). */
+extern "C" void xbox_dx8_dump_backbuffer(void) { g_bb_dump_pending = 1; }
+
+static void begin_frame(void)
+{
+	/* persistent framebuffer via D3DSWAPEFFECT_COPY (set at device create): Present
+	 * preserves the backbuffer, so we DON'T clear -- a PS1 double-buffer flip that
+	 * re-shows an already-presented page keeps its pixels. */
+	g_dev->BeginScene();
+	g_scene = 1;
+	if (g_clear_each) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	set_states();
+	invalidate_state_cache();
+	g_bn = 0; g_bmode = -1; g_bslot = -1; g_bblend = 0;
+}
+
+extern "C" void xbox_dx8_set_device(void *dev) { g_dev = (IDirect3DDevice9 *)dev; }
+extern "C" void xbox_dx8_prealloc(void) { if (g_dev) create_tex_pool(); }
+
+/* PC-only: create a windowed D3D9 device on the frontend's HWND and hand it to the
+ * backend. Keeps all D3D9/COM code in this C++ TU so the C frontend never touches
+ * d3d9.h. Mirrors the Xbox main()'s device setup (set_device/screen/aspect/prealloc).
+ * SwapEffect COPY = persistent backbuffer (the renderer never clears between flips). */
+static IDirect3D9 *g_d3d;
+extern "C" int xbox_dx8_pc_create_device(void *hwnd, int w, int h)
+{
+	D3DDISPLAYMODE dm;
+	D3DPRESENT_PARAMETERS pp;
+	IDirect3DDevice9 *dev = NULL;
+	g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
+	if (!g_d3d) return -1;
+	if (FAILED(g_d3d->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &dm))) return -1;
+	ZeroMemory(&pp, sizeof(pp));
+	pp.Windowed            = TRUE;
+	pp.SwapEffect          = D3DSWAPEFFECT_COPY;   /* persistent framebuffer */
+	pp.BackBufferFormat    = dm.Format;
+	pp.BackBufferWidth     = w;
+	pp.BackBufferHeight    = h;
+	pp.BackBufferCount     = 1;
+	pp.hDeviceWindow       = (HWND)hwnd;
+	pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;   /* unpaced debug build */
+	if (FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, (HWND)hwnd,
+	                               D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev) {
+		/* some drivers refuse HW vertex processing -> retry with software T&L */
+		if (FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, (HWND)hwnd,
+		                               D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev)) || !dev)
+			return -1;
+	}
+	g_dev = dev;
+	xbox_dx8_set_screen(w, h);
+	xbox_dx8_set_aspect(0);
+	xbox_dx8_prealloc();
+	return 0;
+}
+
+extern "C" int xbox_dx8_init(void)
+{
+	if (!g_dev) return -1;
+	create_tex_pool();
+	set_ortho();
+	begin_frame();
+	return 0;
+}
+
+extern "C" void xbox_dx8_finish(void) { }
+extern "C" void xbox_dx8_frame_begin(void) { }
+
+extern "C" void xbox_dx8_shutdown(void)
+{
+	int i;
+	flush_batch();
+	for (i = 0; i < g_texpool_n; i++) if (g_texpool[i]) { g_texpool[i]->Release(); g_texpool[i] = 0; }
+	g_texpool_n = 0;
+	if (g_vram_tex) { g_vram_tex->Release(); g_vram_tex = 0; }
+	if (g_dev) { g_dev->Release(); g_dev = 0; }
+}
+
+extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 0 || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 0; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXV *o = &g_bflat[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->color = v[i].color;
+	}
+}
+
+static int g_pool_done;
+
+static void create_tex_pool(void)
+{
+	MEMORYSTATUS ms;
+	int i;
+	if (g_pool_done || !g_dev) return;
+	g_pool_done = 1;
+	GlobalMemoryStatus(&ms);
+	g_ram_mb = (int)(ms.dwTotalPhys >> 20);
+	for (i = 0; i < TEX_POOL_N; i++) {
+		if (FAILED(g_dev->CreateTexture(256, 256, 1, 0, D3DFMT_A1R5G5B5,
+		                                D3DPOOL_MANAGED, &g_texpool[i], NULL)))
+			break;
+		g_texpool_n = i + 1;
+	}
+	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_X1R5G5B5,
+	                     D3DPOOL_MANAGED, &g_vram_tex, NULL);
+}
+
+/* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
+ * screen rect [dx,dy,dw,dh]. Used by the glue's unified-feed path for 2D images. */
+extern "C" void xbox_dx8_blit_vram_rect(const unsigned short *src, int sw, int sh,
+                                        int dx, int dy, int dw, int dh)
+{
+	D3DLOCKED_RECT lr;
+	int y, i;
+	DXVT q[6];
+	float fx0, fy0, fx1, fy1;
+	if (!g_dev || !g_scene || !g_vram_tex) return;
+	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+	if (sw > 1024) sw = 1024;
+	if (sh > 512)  sh = 512;
+	flush_batch();   /* preserve ordering: pending geometry draws before this blit */
+	if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < sh; y++)
+			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * sw, sw * 2);
+		g_vram_tex->UnlockRect(0);
+	}
+	fx0 = (float)dx; fy0 = (float)dy; fx1 = (float)(dx + dw); fy1 = (float)(dy + dh);
+	/* normalized UVs (plain non-tiled texture on D3D9) */
+	q[0].x = fx0; q[0].y = fy0; q[0].u = 0;                  q[0].v = 0;
+	q[1].x = fx1; q[1].y = fy0; q[1].u = (float)sw / 1024.f; q[1].v = 0;
+	q[2].x = fx1; q[2].y = fy1; q[2].u = (float)sw / 1024.f; q[2].v = (float)sh / 512.f;
+	q[3] = q[0];  q[4] = q[2];
+	q[5].x = fx0; q[5].y = fy1; q[5].u = 0;                  q[5].v = (float)sh / 512.f;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetFVF(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;
+	invalidate_state_cache();
+}
+
+extern "C" void xbox_dx8_blit_vram_bg(const unsigned short *src, int w, int h)
+{
+	if (w <= 0 || h <= 0) return;
+	xbox_dx8_blit_vram_rect(src, w, h, g_img_x, g_img_y, g_img_w, g_img_h);
+}
+
+/* DIAG: dump every populated 16bpp texture-pool slot (A1R5G5B5) to tex_NN.bmp so we
+ * can inspect the decoded font texpages behind the disc-screen text doubling. */
+extern "C" void xbox_dx8_dump_tex_pool(void)
+{
+	int s, row, col, pad, imgsz, filesz; D3DLOCKED_RECT lr; FILE *f; char name[64];
+	unsigned char hdr[54], *line; const int W = 256, H = 256;
+	for (s = 0; s < g_texpool_n; s++) {   /* full pool dump (256 slots ~= 50MB, brief freeze) */
+		if (!g_texpool[s] || FAILED(g_texpool[s]->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) continue;
+		sprintf(name, "tex_%02d.bmp", s);
+		f = fopen(name, "wb");
+		if (f) {
+			pad = (4 - (W * 3) % 4) % 4; imgsz = (W * 3 + pad) * H; filesz = 54 + imgsz;
+			memset(hdr, 0, 54); hdr[0] = 'B'; hdr[1] = 'M';
+			*(int *)(hdr + 2) = filesz; *(int *)(hdr + 10) = 54;
+			*(int *)(hdr + 14) = 40; *(int *)(hdr + 18) = W; *(int *)(hdr + 22) = H;
+			hdr[26] = 1; hdr[28] = 24; *(int *)(hdr + 34) = imgsz;
+			fwrite(hdr, 1, 54, f);
+			line = (unsigned char *)malloc(W * 3 + pad);
+			for (row = H - 1; row >= 0; row--) {
+				const unsigned short *sp = (const unsigned short *)((const char *)lr.pBits + row * lr.Pitch);
+				memset(line, 0, W * 3 + pad);
+				for (col = 0; col < W; col++) {
+					unsigned short t = sp[col];
+					line[col*3+0] = (unsigned char)(((t >> 10) & 0x1f) << 3);
+					line[col*3+1] = (unsigned char)(((t >>  5) & 0x1f) << 3);
+					line[col*3+2] = (unsigned char)(( t        & 0x1f) << 3);
+				}
+				fwrite(line, 1, W * 3 + pad, f);
+			}
+			free(line); fclose(f);
+		}
+		g_texpool[s]->UnlockRect(0);
+	}
+	printf("[feed] dumped %d texture slots\n", g_texpool_n); fflush(stdout);
+}
+
+extern "C" int xbox_dx8_tex_slots(void) { return g_texpool_n; }
+extern "C" int xbox_dx8_ram_mb(void)    { return g_ram_mb; }
+/* DIAG getters with no PC analogue (Xbox kernel/UMA introspection) */
+extern "C" int xbox_dx8_phys_lo_mb(void) { return -1; }
+extern "C" int xbox_dx8_phys_hi_mb(void) { return -1; }
+extern "C" int xbox_dx8_pfn_patched(void) { return 0; }
+extern "C" int xbox_dx8_kfn_b0(void)      { return 0; }
+extern "C" int xbox_dx8_kfn_thunk(void)   { return 0; }
+extern "C" int xbox_dx8_pfn_reg(void)     { return -1; }
+extern "C" int xbox_dx8_upper_ok(void)    { return 0; }
+extern "C" int xbox_dx8_take_flush_count(void) { int n = g_flush_count; g_flush_count = 0; return n; }
+
+extern "C" void xbox_dx8_tex_update(int slot, const unsigned short *texels)
+{
+	D3DLOCKED_RECT lr;
+	int y;
+	if (slot < 0 || slot >= g_texpool_n) return;
+	if (g_bmode == 1 && g_bslot == slot) flush_batch();   /* slot may be in-flight */
+	if (SUCCEEDED(g_texpool[slot]->LockRect(0, &lr, NULL, 0))) {
+		for (y = 0; y < 256; y++)
+			memcpy((char *)lr.pBits + y * lr.Pitch, texels + y * 256, 256 * 2);
+		g_texpool[slot]->UnlockRect(0);
+	}
+}
+
+extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || slot < 0 || slot >= g_texpool_n) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 1 || g_bslot != slot || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 1; g_bslot = slot; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
+		o->color = v[i].color;
+		/* The shared glue feeds the 16bpp path TEXEL UVs (0..255), correct for the
+		 * Xbox LIN_A1R5G5B5 format. Plain D3D9 textures sample NORMALIZED (0..1), so
+		 * divide by the 256-texel page size here -- else CLAMP collapses every sprite
+		 * to one edge texel (the "small square" instead of the SCE/glyph texture). */
+		o->u = v[i].u * (1.0f / 256.0f);
+		o->v = v[i].v * (1.0f / 256.0f);
+	}
+}
+
+/* ---- paletted (P8) path: DISABLED on PC ------------------------------------
+ * Modern PC GPUs don't expose D3DFMT_P8. Reporting 0 index/palette slots makes
+ * the glue (get_texture) route all 4/8-bit texpages through 16bpp expansion. */
+extern "C" int  xbox_dx8_idx_slots(void) { return 0; }
+extern "C" int  xbox_dx8_pal_slots(void) { return 0; }
+extern "C" void xbox_dx8_idx_update(int slot, const unsigned char *idx) { (void)slot; (void)idx; }
+extern "C" void xbox_dx8_pal_update(int palslot, const unsigned int *pal, int ncol) { (void)palslot; (void)pal; (void)ncol; }
+extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslot, int palslot, int blend)
+{ (void)v; (void)ntris; (void)idxslot; (void)palslot; (void)blend; }   /* never called (0 slots) */
+
+extern "C" void xbox_dx8_clear_rect(int x, int y, int w, int h, unsigned long argb)
+{
+	D3DRECT r;
+	if (!g_dev || w <= 0 || h <= 0) return;
+	flush_batch();   /* preserve ordering: pending geometry draws before the clear */
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > g_fb_w) w = g_fb_w - x;
+	if (y + h > g_fb_h) h = g_fb_h - y;
+	if (w <= 0 || h <= 0) return;
+	r.x1 = x; r.y1 = y; r.x2 = x + w; r.y2 = y + h;
+	g_dev->Clear(1, &r, D3DCLEAR_TARGET, argb, 1.0f, 0);
+}
+
+/* ============================ DIAGNOSTIC OVERLAY ============================
+ * Ported from the Xbox backend so the PC build shows the same per-frame counters
+ * (FPS, draw calls, cache hit/miss, renderer %%). Self-contained: one batched
+ * DrawPrimitiveUP. The Xbox-only limiter/reset diagnostics read 0 here. */
+static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag_gpu, g_diag_pms;
+extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
+{ g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
+
+static int g_overlay_on = 1;
+extern "C" void xbox_dx8_overlay(int on) { g_overlay_on = on; }
+
+static unsigned int g_fps_frames, g_fps_t0, g_fps_value;
+
+/* 3x5 dot font. bit0=left column, bit1=mid, bit2=right; 5 rows top->bottom. */
+static const char DFONT_CHARS[] = "0123456789FPSRMTEXHIDWULNCAO:/%";
+static const unsigned char DFONT[][5] = {
+	{7,5,5,5,7},{2,3,2,2,7},{7,4,7,1,7},{7,4,7,4,7},{5,5,7,4,4}, /* 0-4 */
+	{7,1,7,4,7},{7,1,7,5,7},{7,4,4,4,4},{7,5,7,5,7},{7,5,7,4,7}, /* 5-9 */
+	{7,1,7,1,1}, /* F */ {7,5,7,1,1}, /* P */ {7,1,7,4,7}, /* S */
+	{7,5,7,3,5}, /* R */ {5,7,5,5,5}, /* M */ {7,2,2,2,2}, /* T */
+	{7,1,7,1,7}, /* E */ {5,5,2,5,5}, /* X */ {5,5,7,5,5}, /* H */
+	{7,2,2,2,7}, /* I */ {3,5,5,5,3}, /* D */ {5,5,5,7,5}, /* W */
+	{5,5,5,5,7}, /* U */ {1,1,1,1,7}, /* L */ {5,7,7,7,5}, /* N */
+	{7,1,1,1,7}, /* C */ {7,5,7,5,5}, /* A */ {7,5,5,5,7}, /* O */
+	{0,2,0,2,0}, /* : */ {4,4,2,1,1}, /* / */ {5,4,2,1,5}  /* % */
+};
+
+static DXV  g_ov[8192];
+static int  g_ov_n;
+static void ov_rect(float x, float y, float w, float h, DWORD c)
+{
+	DXV *q;
+	if (g_ov_n + 6 > 8192) return;
+	q = &g_ov[g_ov_n];
+	q[0].x = x;     q[0].y = y;     q[0].z = 0; q[0].color = c;
+	q[1].x = x + w; q[1].y = y;     q[1].z = 0; q[1].color = c;
+	q[2].x = x + w; q[2].y = y + h; q[2].z = 0; q[2].color = c;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x;     q[5].y = y + h; q[5].z = 0; q[5].color = c;
+	g_ov_n += 6;
+}
+static void ov_text(int x, int y, const char *s, DWORD c)
+{
+	int i, j, row, col;
+	for (i = 0; s[i]; i++) {
+		int gi = (int)(sizeof(DFONT_CHARS) - 1);
+		for (j = 0; DFONT_CHARS[j]; j++) if (DFONT_CHARS[j] == s[i]) { gi = j; break; }
+		if (s[i] == ' ' || gi >= (int)(sizeof(DFONT_CHARS) - 1)) continue;
+		for (row = 0; row < 5; row++)
+			for (col = 0; col < 3; col++)
+				if (DFONT[gi][row] & (1 << col))
+					ov_rect((float)(x + i*8 + col*2), (float)(y + row*2), 2.0f, 2.0f, c);
+	}
+}
+static void ov_u2s(unsigned v, char *out)
+{
+	char tmp[12]; int n = 0, i;
+	if (v == 0) { out[0] = '0'; out[1] = 0; return; }
+	while (v && n < 11) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+	for (i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+	out[n] = 0;
+}
+static void ov_row(int x, int y, const char *label, unsigned val, DWORD c)
+{
+	char num[12];
+	ov_text(x, y, label, 0xffb0b0b0);
+	ov_u2s(val, num);
+	ov_text(x + 4*8, y, num, c);
+}
+static void ov_flush(void)
+{
+	if (g_ov_n <= 0) return;
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetFVF(FVF_GEOM);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_ov_n / 3, g_ov, sizeof(DXV));
+	g_ov_n = 0;
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;
+	invalidate_state_cache();
+}
+
+static void draw_corner(void)
+{
+	MEMORYSTATUS ms;
+	const int x = 552;
+	unsigned usedmb;
+	GlobalMemoryStatus(&ms);
+	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
+	g_ov_n = 0;
+	ov_rect((float)(x - 6), 3.0f, 92.0f, 51.0f, 0xff101018);
+	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);
+	ov_row(x, 30, "RES", (unsigned)g_fb_w, 0xffffd040);
+	ov_row(x, 42, "VM",  (unsigned)g_req_vmode, 0xffff80ff);
+	ov_flush();
+}
+static void draw_overlay(int flush_count)
+{
+	const int x = 8, y = 8, dy = 12;
+	g_ov_n = 0;
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(10*dy + 6), 0xff101018);
+	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(x, y + 1*dy, "GPU", (unsigned)g_diag_gpu,   g_diag_gpu >= 50 ? 0xffff5050 : 0xff00ffff);
+	ov_row(x, y + 2*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
+	ov_row(x, y + 3*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
+	ov_row(x, y + 4*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
+	ov_row(x, y + 5*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);
+	ov_row(x, y + 6*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);
+	ov_row(x, y + 7*dy, "DRW", (unsigned)flush_count,  0xffffff00);
+	ov_row(x, y + 8*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);
+	ov_row(x, y + 9*dy, "SLT", (unsigned)g_texpool_n,  0xffa0a0a0);
+	ov_flush();
+}
+
+extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
+{
+	int flush;
+	(void)src_x; (void)src_y; (void)w; (void)h;
+	if (!g_dev) return;
+	flush_batch();
+	flush = g_flush_count; g_flush_count = 0;
+
+	/* FPS over ~500ms windows */
+	g_fps_frames++;
+	{ unsigned int tnow = GetTickCount();
+	  if (g_fps_t0 == 0) g_fps_t0 = tnow;
+	  else if (tnow - g_fps_t0 >= 500) {
+	      g_fps_value = (g_fps_frames * 1000u) / (tnow - g_fps_t0);
+	      g_fps_frames = 0; g_fps_t0 = tnow; } }
+
+	if (g_overlay_on) draw_overlay(flush);
+	draw_corner();
+	clear_pillarbox_bars();
+
+	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
+	if (g_bb_dump_pending) { g_bb_dump_pending = 0; do_dump_backbuffer(); }   /* capture the flushed frame */
+	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
+	begin_frame();
+}

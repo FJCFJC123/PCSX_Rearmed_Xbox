@@ -25,6 +25,14 @@ extern void xbox_gpu_wire(void);
 extern int  cdra_init(void);
 extern void xbox_spu_wire(void);
 
+#ifdef PC_DX8
+/* DX8/D3D9 hardware-renderer build: the device is created in pc_gpu_d3d9.cpp and
+ * the glue (xbox_gpu_dx8_glue.c) provides vout_* and GPUopen, so this file's
+ * software present path (g_fb/blit/vout_*) is compiled out below. */
+extern int  xbox_dx8_pc_create_device(void *hwnd, int w, int h);
+extern void xbox_dx8_overlay(int on);
+#endif
+
 /* The front-end GUI (and its g_gui_settings definition) is Xbox-only; this PC
  * harness defines the object itself with debug-friendly defaults. Field order
  * matches xbox_gui_settings.h: full volume, live CD decode (no X/Y/Z on PC). */
@@ -42,8 +50,10 @@ xbox_gui_settings_t g_gui_settings = {
 static HWND g_hwnd;
 static volatile int g_quit;
 int g_gp0log = 0;   /* >0 = dump that many GP0 commands to stdout (F12 in vout_update) */
+#ifndef PC_DX8
 static unsigned int g_fb[1024 * 512];   /* 32-bit ARGB scratch framebuffer */
 static int g_fb_w = 320, g_fb_h = 240;
+#endif
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -71,6 +81,7 @@ static void pump_messages(void)
 		psxRegs.stop = 1;   /* break out of psxCpu->Execute */
 }
 
+#ifndef PC_DX8   /* software present path; DX8 build uses the glue's vout_* + GPUopen */
 static void blit_to_window(void)
 {
 	HDC dc = GetDC(g_hwnd);
@@ -163,6 +174,7 @@ long GPUopen(unsigned long *disp, char *cap, char *cfg)
 	return 0;
 }
 long GPUclose(void) { return 0; }
+#endif /* !PC_DX8 */
 
 /* per-frame frontend hook (EmuUpdate in pcsx_stubs.c is a no-op; keep the
  * window responsive even when the display isn't being redrawn) */
@@ -347,7 +359,14 @@ static void create_window(void)
 }
 
 unsigned int xbox_spu_desync;   /* satisfies dfsound spu.c diag ref on this build */
+#ifdef PC_DX8
+/* DX8/D3D9 build: the glue's vout_update doesn't pump Win32 messages (the software
+ * vout_update did), so pump here. EmuUpdate->xbox_frame_limit is called per-frame
+ * from psxcounters on the main thread -> keeps the window responsive. Still unpaced. */
+void xbox_frame_limit(void) { pump_messages(); }
+#else
 void xbox_frame_limit(void) {}  /* PC build runs unpaced; pacing not needed for debug */
+#endif
 
 /* loader-debug globals the misc.c/cdriso.c probes reference (Xbox defines these in
  * pcsx_bios_render.c; the PC build just needs them to exist so it links). */
@@ -389,6 +408,16 @@ int main(int argc, char **argv)
 
 	printf("PS1 Emu PC debug build\n");
 	create_window();
+#ifdef PC_DX8
+	/* bring up the D3D9 HW renderer BEFORE xbox_gpu_wire() (which runs GPUinit ->
+	 * renderer_init -> xbox_dx8_init and needs the device already set). */
+	if (xbox_dx8_pc_create_device(g_hwnd, WIN_W, WIN_H) != 0) {
+		printf("D3D9 device creation failed\n");
+		return 1;
+	}
+	xbox_dx8_overlay(1);
+	printf("D3D9 HW renderer initialized (%dx%d)\n", WIN_W, WIN_H);
+#endif
 
 	{ extern int g_cdlog; g_cdlog = getenv("PS1_CDLOG") ? 1 : 0; }
 	g_biostrace = getenv("PS1_BIOSTRACE") ? 1 : 0;
