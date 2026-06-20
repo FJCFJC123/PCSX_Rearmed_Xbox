@@ -133,6 +133,17 @@ static void clear_pillarbox_bars(void)
 static IDirect3DTexture9 *g_texpool[TEX_POOL_N];
 static int g_texpool_n;
 static IDirect3DTexture9 *g_vram_tex;   /* 1024x512 X1R5G5B5 = 1MB, VRAM background */
+
+/* ---- hybrid VRAM-RT (Phase 1) ---------------------------------------------
+ * A native 1024x512 render target that will mirror rendered geometry so the
+ * game's framebuffer-feedback texture reads see what we drew (fixes the loader
+ * legal-text bleed). MILESTONE 1: just stand it up + an F8 debug view that
+ * presents the RT instead of the frame, to prove the plumbing. Geometry
+ * mirroring (M2), upload mirroring (M3) and feedback routing (M4) come next. */
+static IDirect3DTexture9 *g_vram_rt;
+static IDirect3DSurface9 *g_vram_rt_surf;
+static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
+extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
 static int g_ram_mb;
 
 // --------------------------- batching state --------------------------------
@@ -368,6 +379,8 @@ extern "C" void xbox_dx8_shutdown(void)
 	for (i = 0; i < g_texpool_n; i++) if (g_texpool[i]) { g_texpool[i]->Release(); g_texpool[i] = 0; }
 	g_texpool_n = 0;
 	if (g_vram_tex) { g_vram_tex->Release(); g_vram_tex = 0; }
+	if (g_vram_rt_surf) { g_vram_rt_surf->Release(); g_vram_rt_surf = 0; }
+	if (g_vram_rt) { g_vram_rt->Release(); g_vram_rt = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -404,6 +417,14 @@ static void create_tex_pool(void)
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_X1R5G5B5,
 	                     D3DPOOL_MANAGED, &g_vram_tex, NULL);
+
+	/* hybrid VRAM-RT: native 1024x512 render-target texture, X1R5G5B5 to match PS1
+	 * VRAM; fall back to A8R8G8B8 if 16-bit render targets aren't supported. */
+	if (FAILED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X1R5G5B5,
+	                                D3DPOOL_DEFAULT, &g_vram_rt, NULL)))
+		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+		                     D3DPOOL_DEFAULT, &g_vram_rt, NULL);
+	if (g_vram_rt) g_vram_rt->GetSurfaceLevel(0, &g_vram_rt_surf);
 }
 
 /* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
@@ -671,6 +692,26 @@ static void draw_overlay(int flush_count)
 	ov_flush();
 }
 
+/* draw a texture across the whole backbuffer (debug: view the VRAM-RT) */
+static void draw_fullscreen_tex(IDirect3DTexture9 *t)
+{
+	DXVT q[6]; int i;
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	q[0].x = 0; q[0].y = 0; q[0].u = 0; q[0].v = 0;
+	q[1].x = W; q[1].y = 0; q[1].u = 1; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = 1; q[2].v = 1;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0; q[5].v = 1;
+	for (i = 0; i < 6; i++) { q[i].z = 0; q[i].rhw = 1; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, t);
+	g_dev->SetFVF(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	invalidate_state_cache();
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -678,6 +719,20 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (!g_dev) return;
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
+
+	/* MILESTONE 1: keep the VRAM-RT alive. For now just clear it to a test color so
+	 * the F8 debug view proves the RT + render-target switch + present path work;
+	 * geometry mirroring into it is M2. */
+	if (g_vram_rt_surf) {
+		IDirect3DSurface9 *bb = NULL;
+		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
+			g_dev->SetRenderTarget(0, g_vram_rt_surf);
+			g_dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 96), 1.0f, 0);
+			g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
+			bb->Release();
+		}
+	}
+	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
 
 	/* FPS over ~500ms windows */
 	g_fps_frames++;
