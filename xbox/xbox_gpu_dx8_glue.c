@@ -519,6 +519,8 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1);
 		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2);
 		t[0].w = t[1].w = t[2].w = 1.0f;   /* feedback is 2D -> affine */
+		if (g_feedlog) { printf("[fb] TRI scr(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
+		                        t[0].x, t[0].y, t[1].x, t[1].y, t[2].x, t[2].y, t[0].u, t[0].v, t[2].u, t[2].v, bx, by, g_cur_blend); fflush(stdout); }
 		xbox_dx8_draw_tris_fb(t, 1, g_cur_blend);
 		return;
 	}
@@ -580,6 +582,8 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 		q[3] = q[0]; q[4] = q[2];
 		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1;
 		for (j = 0; j < 6; j++) { q[j].color = d; q[j].w = 1.0f; }
+		if (g_feedlog) { printf("[fb] SPR scr=(%.0f,%.0f %.0fx%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
+		                        x0, y0, x1 - x0, y1 - y0, ru0, rv0, ru1, rv1, bx, by, g_cur_blend); fflush(stdout); }
 		xbox_dx8_draw_tris_fb(q, 2, g_cur_blend);
 		return;
 	}
@@ -907,6 +911,17 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 
 		default:
+#ifdef PC_DX8
+			if (cmd >= 0x80 && cmd <= 0x9f) {   /* VRAM-to-VRAM copy: mirror on the RT (rendered content) */
+				extern void xbox_dx8_rt_copy(int, int, int, int, int, int);
+				int csx = p[1] & 0x3ff, csy = (p[1] >> 16) & 0x1ff;
+				int cdx = p[2] & 0x3ff, cdy = (p[2] >> 16) & 0x1ff;
+				int cw = ((p[3] - 1) & 0x3ff) + 1, ch = (((p[3] >> 16) - 1) & 0x1ff) + 1;
+				if (g_feedlog) { printf("[fb] COPY src=(%d,%d) dst=(%d,%d) %dx%d\n", csx, csy, cdx, cdy, cw, ch); fflush(stdout); }
+				xbox_dx8_rt_copy(csx, csy, cdx, cdy, cw, ch);
+				goto done;
+			}
+#endif
 			if (cmd >= 0x80 && cmd <= 0xdf)   /* VRAM transfers: gpulib handles */
 				goto done;
 			break;   /* lines (0x40-0x5f) etc.: skipped in phase 1 */
