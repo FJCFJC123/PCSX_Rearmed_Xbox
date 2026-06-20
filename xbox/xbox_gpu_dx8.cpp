@@ -70,6 +70,14 @@ static void patch_kernel_128mb(void)
 
 static IDirect3DDevice8 *g_dev;
 static int g_scene;
+/* Persistent off-screen render target the renderer composites into. The swap chain is a
+ * triple-buffered FLIP chain whose back buffers rotate and DON'T preserve their contents,
+ * so the cross-frame persistence the 2D/unified-feed path relies on lives here instead.
+ * present() draws this onto the current back buffer as a 1:1 fullscreen quad (a render-to-
+ * texture present, like blit_vram_bg) rather than CopyRects, whose source/dest can't be the
+ * active render target. g_comp is surface level 0 of g_comp_tex. Phase 1: plain (untiled). */
+static IDirect3DTexture8 *g_comp_tex;
+static IDirect3DSurface8 *g_comp;
 
 
 /* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
@@ -206,6 +214,8 @@ extern "C" void xbox_dx8_shutdown(void)
 			if (g_texmem[i]) { MmFreeContiguousMemory(g_texmem[i]); g_texmem[i] = 0; }
 		g_texpool_n = 0;
 	}
+	if (g_comp) { g_comp->Release(); g_comp = 0; }
+	if (g_comp_tex) { g_comp_tex->Release(); g_comp_tex = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -350,10 +360,12 @@ extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* (reverted; kept
 
 static void begin_frame(void)
 {
-	/* persistent framebuffer via D3DSWAPEFFECT_COPY (set at device create): Present
-	 * preserves the backbuffer, so we DON'T clear -- a PS1 double-buffer flip that
-	 * re-shows an already-presented page keeps its pixels (no black flicker). The
-	 * game's own fill-rects clear where it intends a fresh frame. */
+	/* Composite into the persistent off-screen RT (g_comp), not the back buffer: the FLIP
+	 * chain rotates back buffers and does NOT preserve contents, so the persistence we
+	 * rely on (a PS1 double-buffer flip re-showing an already-presented page, and mid-frame
+	 * 2D uploads) lives in g_comp. We DON'T clear it -- the game's own fill-rects clear
+	 * where it intends a fresh frame. present() copies g_comp to the back buffer and flips. */
+	if (g_comp) g_dev->SetRenderTarget(g_comp, NULL);
 	g_dev->BeginScene();
 	g_scene = 1;
 	set_states();
@@ -368,10 +380,30 @@ extern "C" void xbox_dx8_set_device(void *dev) { g_dev = (IDirect3DDevice8 *)dev
  * is forced into the low 64MB the audio DMA can actually reach. */
 extern "C" void xbox_dx8_prealloc(void) { if (g_dev) create_tex_pool(); }
 
+/* Create the persistent compositing RT as a render-target TEXTURE (full backbuffer size,
+ * back-buffer format) so present() can sample it for the fullscreen-quad blit. g_comp is
+ * its surface level 0 (the SetRenderTarget target). Cleared once so the bars start black.
+ * Phase 1 is plain; Phase 2 swaps in a tiled surface for faster fill. */
+static void ensure_comp_rt(void)
+{
+	if (!g_dev || g_comp_tex) return;
+	/* LINEAR format: the backbuffer sizes (640x480/1280x720/1920x1080) are all non-power-
+	 * of-2, which the NV2A can't store swizzled -- a tiled/swizzled RT texture samples back
+	 * as tile-sized blocks. A LIN target renders and samples row-major (sampled with texel
+	 * UVs, like g_vram_tex), so the present quad is an exact copy. */
+	if (SUCCEEDED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET,
+	                                   D3DFMT_LIN_X8R8G8B8, D3DPOOL_DEFAULT, &g_comp_tex)) && g_comp_tex
+	    && SUCCEEDED(g_comp_tex->GetSurfaceLevel(0, &g_comp)) && g_comp) {
+		g_dev->SetRenderTarget(g_comp, NULL);
+		g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	}
+}
+
 extern "C" int xbox_dx8_init(void)
 {
 	if (!g_dev) return -1;
 	create_tex_pool();   /* allocate the texture slots ONCE, outside any scene */
+	ensure_comp_rt();    /* persistent compositing RT (the FLIP chain loses back-buffer contents) */
 	set_ortho();         /* screen-pixel -> clip space (proper HW clipping) */
 	begin_frame();
 	return 0;
@@ -776,6 +808,10 @@ extern "C" void xbox_dx8_vram_preview(void)
 extern "C" unsigned int xbox_fl_spin_ms;   /* cumulative busy-spin ms (xbox_frametime.c) */
 
 static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag_gpu, g_diag_pms;
+static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Present()/flip times, microseconds */
+static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
+/* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
+static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg;
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -879,18 +915,21 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 {
 	const int x = 8, y = 8, dy = 12;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(11*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(14*dy + 6), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
-	ov_row(x, y + 1*dy, "GPU", (unsigned)g_diag_gpu,   g_diag_gpu >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame */
-	ov_row(x, y + 2*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
-	ov_row(x, y + 3*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
-	ov_row(x, y + 4*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
-	ov_row(x, y + 5*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);   /* index/decode misses */
-	ov_row(x, y + 6*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);   /* palette-refill misses */
-	ov_row(x, y + 7*dy, "DRW", (unsigned)flush_count,  0xffffff00);   /* GPU draw calls/frame */
-	ov_row(x, y + 8*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
-	ov_row(x, y + 9*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
-	ov_row(x, y +10*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
+	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
+	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
+	ov_row(x, y + 3*dy, "PRS", g_prs_avg,              0xff60ffd0);   /* present copy (comp->bb quad) us, avg */
+	ov_row(x, y + 4*dy, "FLP", g_flp_avg,              0xffb080ff);   /* Present()/flip us, avg (vblank wait) */
+	ov_row(x, y + 5*dy, "PRM", (unsigned)g_diag_prims, 0xffffffff);
+	ov_row(x, y + 6*dy, "TEX", (unsigned)g_diag_tex,   0xffffffff);
+	ov_row(x, y + 7*dy, "HIT", (unsigned)g_diag_hit,   0xff80ff80);
+	ov_row(x, y + 8*dy, "MIS", (unsigned)g_diag_miss,  0xffff5050);   /* index/decode misses */
+	ov_row(x, y + 9*dy, "PMS", (unsigned)g_diag_pms,   0xffff50c0);   /* palette-refill misses */
+	ov_row(x, y +10*dy, "DRW", (unsigned)flush_count,  0xffffff00);   /* GPU draw calls/frame */
+	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
+	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
+	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
 	ov_flush();
 }
 
@@ -947,16 +986,57 @@ static void p8_spike_draw(void)
 	invalidate_state_cache();
 }
 
+/* Draw the composited frame (g_comp_tex) onto the CURRENT render target as a 1:1 fullscreen
+ * quad. Same size as the back buffer, so point-sampled clamp = an exact copy. This is the
+ * present path (vs CopyRects, which can't involve the active render target on Xbox) and it
+ * matches how the GUI reaches the screen (draw + flip), so interlaced 1080i behaves too. */
+static void present_comp_quad(void)
+{
+	DXVT q[6];
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	int i;
+	/* LIN texture -> TEXEL UVs (0..w, 0..h), not normalized. */
+	q[0].x = 0; q[0].y = 0; q[0].u = 0; q[0].v = 0;
+	q[1].x = W; q[1].y = 0; q[1].u = W; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = W; q[2].v = H;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0; q[5].v = H;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_comp_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
-	unsigned spin_d;
+	unsigned spin_d, cpu_raw;
 	static unsigned last_spin;
+	static LONGLONG s_qpf, s_pend;       /* QPF + QPC at the END of the previous present */
+	LARGE_INTEGER tnow_qpc;
 	(void)src_x; (void)src_y; (void)w; (void)h;
 	if (!g_dev) return;
+	if (!s_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = f.QuadPart ? f.QuadPart : 1; }
+	/* CPU work since the last present ended = emulation + GP0 rendering (resolution-INDEPENDENT
+	 * in instructions). If this grows at 1080i it's UMA bandwidth contention (the larger scanout
+	 * starves the bus); if it stays flat the 1080i cost is purely GPU fill. Idle (limiter spin)
+	 * is subtracted below. */
+	QueryPerformanceCounter(&tnow_qpc);
+	cpu_raw = s_pend ? (unsigned)((tnow_qpc.QuadPart - s_pend) * 1000000 / s_qpf) : 0;
+
 	flush_batch();   /* drain any queued geometry before closing the scene */
 	flush = g_flush_count; g_flush_count = 0;       /* draw calls this frame */
 	spin_d = xbox_fl_spin_ms - last_spin; last_spin = xbox_fl_spin_ms;  /* spin ms this frame */
+	g_cpu_us = (cpu_raw > spin_d * 1000u) ? cpu_raw - spin_d * 1000u : 0;  /* remove limiter idle */
 
 	/* FPS over ~500ms windows (steady readout) */
 	g_fps_frames++;
@@ -972,6 +1052,49 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
-	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
-	begin_frame();   /* open scene for the next frame (no clear) */
+	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
+	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
+	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
+	 * PROFILING: time the comp->bb copy (PRS) and the Present()/flip (FLP) separately -- these
+	 * are the resolution-dependent costs that grow at 1080i. (3 QPC reads/frame, not a spin.) */
+	{
+		LARGE_INTEGER tp0, tp1, tp2;
+		QueryPerformanceCounter(&tp0);
+		if (g_comp_tex) {
+			IDirect3DSurface8 *bb = 0;
+			if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+				g_dev->SetRenderTarget(bb, NULL);
+				g_dev->BeginScene();
+				present_comp_quad();
+				g_dev->EndScene();
+				bb->Release();
+			}
+		}
+		QueryPerformanceCounter(&tp1);
+		g_dev->Present(NULL, NULL, NULL, NULL);
+		QueryPerformanceCounter(&tp2);
+		g_prs_us = (unsigned)((tp1.QuadPart - tp0.QuadPart) * 1000000 / s_qpf);
+		g_flp_us = (unsigned)((tp2.QuadPart - tp1.QuadPart) * 1000000 / s_qpf);
+	}
+	begin_frame();   /* re-bind g_comp + open the next frame's scene (no clear) */
+	QueryPerformanceCounter(&tnow_qpc);   /* mark present END for next frame's CPU-work timer */
+	s_pend = tnow_qpc.QuadPart;
+
+	/* Smooth the jittery per-frame timings into 500ms averages so they're readable. */
+	{
+		static unsigned w_frames, w_t0;
+		static unsigned long long w_cpu, w_prs, w_flp, w_gpu;
+		unsigned twin = GetTickCount();
+		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu; w_frames++;
+		if (w_t0 == 0) w_t0 = twin;
+		else if (twin - w_t0 >= 500) {
+			if (w_frames) {
+				g_cpu_avg = (unsigned)(w_cpu / w_frames);
+				g_prs_avg = (unsigned)(w_prs / w_frames);
+				g_flp_avg = (unsigned)(w_flp / w_frames);
+				g_gpu_avg = (unsigned)(w_gpu / w_frames);
+			}
+			w_cpu = w_prs = w_flp = w_gpu = 0; w_frames = 0; w_t0 = twin;
+		}
+	}
 }

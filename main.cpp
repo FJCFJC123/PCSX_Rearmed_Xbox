@@ -137,12 +137,17 @@ void __cdecl main()
         pp.BackBufferWidth            = cand[ci].w;
         pp.BackBufferHeight           = cand[ci].h;
         pp.BackBufferFormat           = D3DFMT_X8R8G8B8;
-        pp.BackBufferCount            = 1;
-        pp.SwapEffect                 = D3DSWAPEFFECT_COPY;  /* persistent framebuffer; the renderer never clears */
+        /* Triple-buffered FLIP chain (2 back + 1 front): lets the GPU render ahead so a
+         * frame that overruns one refresh doesn't stall a whole vblank waiting to swap
+         * (the double-buffered COPY cliff that hurt 1080i). FLIP doesn't preserve buffer
+         * contents, so the renderer now composites into its own persistent RT and copies
+         * that to the back buffer each frame (xbox_gpu_dx8.cpp). */
+        pp.BackBufferCount            = 2;
+        pp.SwapEffect                 = D3DSWAPEFFECT_FLIP;
         pp.Flags                      = cand[ci].flags;
         pp.FullScreen_RefreshRateInHz = 60;
-        /* vsync the present: on real 733MHz HW lightrec runs FASTER than realtime, so
-         * INTERVAL_ONE paces the present to the display = correct speed. */
+        /* Keep INTERVAL_ONE for tear-free output; with triple buffering Present no longer
+         * blocks, so the wall-clock limiter (xbox_frametime.c) is the speed pacer. */
         pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
         if (SUCCEEDED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
                                         D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) && dev) {
