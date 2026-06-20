@@ -142,8 +142,15 @@ static IDirect3DTexture9 *g_vram_tex;   /* 1024x512 X1R5G5B5 = 1MB, VRAM backgro
  * mirroring (M2), upload mirroring (M3) and feedback routing (M4) come next. */
 static IDirect3DTexture9 *g_vram_rt;
 static IDirect3DSurface9 *g_vram_rt_surf;
+static IDirect3DTexture9 *g_copy_rt;       /* intermediate for RT->RT VRAM-to-VRAM copies */
+static IDirect3DSurface9 *g_copy_surf;
 static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
+
+/* GP0(80) VRAM-to-VRAM copy on the RENDERED content (the RT), not gpu.vram (which
+ * lacks our rendered geometry). Two-step via g_copy_rt since a surface can't be both
+ * StretchRect source and dest. Immediate: the source is persistent RT content. */
+extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h);
 static int g_ram_mb;
 
 // --------------------------- batching state --------------------------------
@@ -483,6 +490,8 @@ extern "C" void xbox_dx8_shutdown(void)
 	if (g_vram_tex) { g_vram_tex->Release(); g_vram_tex = 0; }
 	if (g_vram_rt_surf) { g_vram_rt_surf->Release(); g_vram_rt_surf = 0; }
 	if (g_vram_rt) { g_vram_rt->Release(); g_vram_rt = 0; }
+	if (g_copy_surf) { g_copy_surf->Release(); g_copy_surf = 0; }
+	if (g_copy_rt) { g_copy_rt->Release(); g_copy_rt = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -545,6 +554,28 @@ static void create_tex_pool(void)
 			g_dev->SetRenderTarget(0, bb); bb->Release();
 		}
 	}
+	if (g_vram_rt) {   /* matching-format intermediate for RT->RT VRAM-to-VRAM copies */
+		D3DSURFACE_DESC sd;
+		g_vram_rt->GetLevelDesc(0, &sd);
+		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, sd.Format,
+		                     D3DPOOL_DEFAULT, &g_copy_rt, NULL);
+		if (g_copy_rt) g_copy_rt->GetSurfaceLevel(0, &g_copy_surf);
+	}
+}
+
+/* VRAM-to-VRAM copy on the RT (rendered content). src region -> g_copy_rt -> dst region. */
+extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
+{
+	RECT sr, dr;
+	if (!g_vram_rt_surf || !g_copy_surf || w <= 0 || h <= 0) return;
+	if (sx + w > 1024) w = 1024 - sx; if (sy + h > 512) h = 512 - sy;
+	if (dx + w > 1024) w = 1024 - dx; if (dy + h > 512) h = 512 - dy;
+	if (w <= 0 || h <= 0 || sx < 0 || sy < 0 || dx < 0 || dy < 0) return;
+	sr.left = sx; sr.top = sy; sr.right = sx + w; sr.bottom = sy + h;
+	dr.left = dx; dr.top = dy; dr.right = dx + w; dr.bottom = dy + h;
+	if (FAILED(g_dev->StretchRect(g_vram_rt_surf, &sr, g_copy_surf, &sr, D3DTEXF_NONE))) return;
+	g_dev->StretchRect(g_copy_surf, &sr, g_vram_rt_surf, &dr, D3DTEXF_NONE);
+	rt_mark_dirty(dx, dy, dx + w, dy + h);
 }
 
 /* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
