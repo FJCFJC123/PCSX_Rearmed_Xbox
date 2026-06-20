@@ -247,7 +247,9 @@ extern "C" void xbox_dx8_clear_each(int on) { g_clear_each = on; }
 
 /* DIAG: dump the rendered backbuffer to a 24-bit BMP (what we actually present, incl.
  * geometry the VRAM dump can't see). Used to inspect the disc-screen text doubling. */
-extern "C" void xbox_dx8_dump_backbuffer(void)
+static int g_bb_dump_pending;   /* set by F10; actual dump runs post-EndScene (present) so it
+                                 * captures the fully-flushed frame, not a mid-scene surface */
+static void do_dump_backbuffer(void)
 {
 	static int n;
 	IDirect3DSurface9 *bb = 0, *sys = 0;
@@ -290,6 +292,10 @@ extern "C" void xbox_dx8_dump_backbuffer(void)
 	}
 	sys->Release(); bb->Release();
 }
+
+/* F10 entry: defer the dump to post-EndScene (a mid-scene GetRenderTargetData misses
+ * un-flushed draws, e.g. the loader text -> it looked "absent" though it's on screen). */
+extern "C" void xbox_dx8_dump_backbuffer(void) { g_bb_dump_pending = 1; }
 
 static void begin_frame(void)
 {
@@ -449,7 +455,7 @@ extern "C" void xbox_dx8_dump_tex_pool(void)
 {
 	int s, row, col, pad, imgsz, filesz; D3DLOCKED_RECT lr; FILE *f; char name[64];
 	unsigned char hdr[54], *line; const int W = 256, H = 256;
-	for (s = 0; s < g_texpool_n; s++) {
+	for (s = 0; s < g_texpool_n; s++) {   /* full pool dump (256 slots ~= 50MB, brief freeze) */
 		if (!g_texpool[s] || FAILED(g_texpool[s]->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) continue;
 		sprintf(name, "tex_%02d.bmp", s);
 		f = fopen(name, "wb");
@@ -686,6 +692,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	clear_pillarbox_bars();
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
+	if (g_bb_dump_pending) { g_bb_dump_pending = 0; do_dump_backbuffer(); }   /* capture the flushed frame */
 	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
 	begin_frame();
 }

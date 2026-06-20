@@ -22,6 +22,38 @@
 #include <string.h>
 static int g_feedlog;   /* unified-feed path trace, toggled by F11 (PC debug build only) */
 static int g_primlog;   /* log textured prims for one frame (armed by F10 with the bb dump) */
+
+/* Dump the raw gpu.vram (1024x512 BGR555) to a 24-bit BMP. Shows what the CORE has in
+ * VRAM vs what the DX8 texture cache decoded -> distinguishes a stale-VRAM (render-to-
+ * VRAM/RTT) bug from a stale texture-cache bug. */
+static void dump_vram_full(void)
+{
+	const unsigned short *vram = (const unsigned short *)gpu.vram;
+	FILE *f; int row, col, pad, imgsz, filesz; unsigned char hdr[54], *line;
+	const int W = 1024, H = 512;
+	if (!vram) return;
+	f = fopen("vram_full.bmp", "wb"); if (!f) return;
+	pad = (4 - (W * 3) % 4) % 4; imgsz = (W * 3 + pad) * H; filesz = 54 + imgsz;
+	memset(hdr, 0, 54); hdr[0] = 'B'; hdr[1] = 'M';
+	*(int *)(hdr + 2) = filesz; *(int *)(hdr + 10) = 54;
+	*(int *)(hdr + 14) = 40; *(int *)(hdr + 18) = W; *(int *)(hdr + 22) = H;
+	hdr[26] = 1; hdr[28] = 24; *(int *)(hdr + 34) = imgsz;
+	fwrite(hdr, 1, 54, f);
+	line = (unsigned char *)malloc(W * 3 + pad);
+	for (row = H - 1; row >= 0; row--) {
+		const unsigned short *s = vram + row * 1024;
+		memset(line, 0, W * 3 + pad);
+		for (col = 0; col < W; col++) {
+			unsigned short t = s[col];
+			line[col*3+0] = (unsigned char)(((t >> 10) & 0x1f) << 3);
+			line[col*3+1] = (unsigned char)(((t >>  5) & 0x1f) << 3);
+			line[col*3+2] = (unsigned char)(( t        & 0x1f) << 3);
+		}
+		fwrite(line, 1, W * 3 + pad, f);
+	}
+	free(line); fclose(f);
+	printf("[feed] dumped vram_full.bmp (1024x512)\n"); fflush(stdout);
+}
 #else
 #include <xtl.h>
 #endif
@@ -412,6 +444,12 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 	int mode = (tpage >> 7) & 3;
 	g_tex_draws++;
 	if (!gpu.vram) return -1;
+#ifdef PC_DX8
+	if (g_primlog) { printf("[prim]   TEXPAGE base=(%d,%d) mode=%d clut=(%d,%d) disp=(%d,%d %dx%d)\n",
+	                        (int)(tpage & 0xf) * 64, (int)((tpage >> 4) & 1) * 256, mode,
+	                        (int)(clut & 0x3f) * 16, (int)((clut >> 6) & 0x1ff),
+	                        g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
+#endif
 	if (g_pal_enable && mode < 2 && xbox_dx8_idx_slots() > 0 && xbox_dx8_pal_slots() > 0) {
 		int ps = get_pal_slot(clut, mode);    /* palette first: -1 = pool full this frame -> 16bpp */
 		if (ps >= 0) {
@@ -673,6 +711,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x02: {  /* fill rect: color, xy, wh (raw VRAM coords) -> screen */
 			int fx = p[1] & 0xffff, fy = (p[1] >> 16) & 0x1ff;
 			int fw = p[2] & 0xffff, fh = (p[2] >> 16) & 0x1ff;
+#ifdef PC_DX8
+			if (g_feedlog) { printf("[feed] FILL raw=(%d,%d %dx%d) color=%06x disp=(%d,%d %dx%d)\n",
+			                        fx, fy, fw, fh, c & 0xffffff, g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
+#endif
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
 			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
 			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
@@ -839,18 +881,21 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 {
 	int w = gpu->screen.w, h = gpu->screen.h;
 	int prims, crop;
-	/* Interlace (480i) reports gpu.screen.h jittering a few px between fields (e.g.
-	 * 478<->472). That re-derives the overscan crop + vertical scale every field and
-	 * shifts all geometry ~6px field-to-field; the two fields then flicker-fuse into
-	 * DOUBLED text (the BIOS disc/license screen). Hold h steady across small per-field
-	 * changes so both fields map to the same screen position and fuse into one image.
-	 * Interlace-only (status bit 22) so progressive content is untouched; a real mode
-	 * change (>16px) still passes through. Shared PC+Xbox: same mechanism on the NV2A. */
+	/* gpu.screen.h jitters between frames on some content and re-derives the overscan
+	 * crop + vertical scale every frame, shifting all geometry; the same content drawn
+	 * on alternate frames then flicker-fuses into DOUBLED text. Two cases seen:
+	 *   - 480i fields, 478<->472 (BIOS disc "Sony Computer Entertainment")
+	 *   - Spyro's double-buffered progressive loaders/gameplay, 240<->256 (the
+	 *     "Insomniac/Universal" loader credits) -- confirmed: same raw Y 182 maps to
+	 *     screen 354 (h=256) vs 379 (h=240).
+	 * Hold h steady across small jitter (<=32px) so alternate frames map to the same
+	 * screen position and fuse into one image. A real resolution change (>32px) re-
+	 * baselines. Applies to ALL modes (a genuinely stable h is a no-op). Shared PC+Xbox. */
 	{
 		static int stable_h;
-		if (!(gpu->status & PSX_GPU_STATUS_INTERLACE)) stable_h = 0;   /* progressive: no smoothing */
-		else { int dh = h - stable_h; if (dh < 0) dh = -dh;
-		       if (stable_h == 0 || dh > 16) stable_h = h; h = stable_h; }
+		int dh = h - stable_h; if (dh < 0) dh = -dh;
+		if (stable_h == 0 || dh > 32) stable_h = h;
+		h = stable_h;
 	}
 #ifdef PC_DX8
 	{ static int prev; int down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
@@ -938,9 +983,9 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	 * disc-recognized screen with the doubled text -> bb_dump_NN.bmp). */
 	{ extern void xbox_dx8_dump_backbuffer(void); static int prev10;
 	  int d10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-	  if (d10 && !prev10) { extern void xbox_dx8_dump_tex_pool(void);
-	      g_primlog = !g_primlog; if (g_primlog) { xbox_dx8_dump_backbuffer(); xbox_dx8_dump_tex_pool(); }
-	      printf("[prim] ==== PRIMLOG %s (F10) ====\n", g_primlog ? "ON + bb/tex dump" : "OFF"); fflush(stdout); }
+	  if (d10 && !prev10) {
+	      g_primlog = !g_primlog; if (g_primlog) { xbox_dx8_dump_backbuffer(); dump_vram_full(); }
+	      printf("[prim] ==== PRIMLOG %s (F10) ====\n", g_primlog ? "ON + bb/vram dump" : "OFF"); fflush(stdout); }
 	  prev10 = d10; }
 #endif
 	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = g_pal_binds = 0;
