@@ -727,6 +727,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #ifdef PC_DX8
 			if (g_feedlog) { printf("[feed] FILL raw=(%d,%d %dx%d) color=%06x disp=(%d,%d %dx%d)\n",
 			                        fx, fy, fw, fh, c & 0xffffff, g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
+			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
+			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT */
 #endif
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
 			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */

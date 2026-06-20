@@ -168,20 +168,34 @@ struct RTV { float x, y, z; DWORD color; float u, v; };   /* XYZ | DIFFUSE | TEX
 #define RT_CMD 2048
 static RTV g_rtv[RT_VTX];
 static int g_rtn;
-static struct { int start, count, tex, blend; } g_rtcmd[RT_CMD];   /* tex=-1 flat */
+/* ordered RT command stream: type 0 = geometry (start,count,tex,blend),
+ * type 1 = fill (fx,fy,fw,fh,fc). Replayed in order so fills clear regions
+ * exactly as the game does -- this is what lets the RT persist without smearing. */
+static struct { int type, start, count, tex, blend, fx, fy, fw, fh; DWORD fc; } g_rtcmd[RT_CMD];
 static int g_rtcmdn;
 
 static void rt_push_cmd(int tex, int blend, int start, int count)
 {
-	if (g_rtcmdn > 0) {   /* merge contiguous same-state runs */
+	if (g_rtcmdn > 0) {   /* merge contiguous same-state geometry runs */
 		int k = g_rtcmdn - 1;
-		if (g_rtcmd[k].tex == tex && g_rtcmd[k].blend == blend &&
+		if (g_rtcmd[k].type == 0 && g_rtcmd[k].tex == tex && g_rtcmd[k].blend == blend &&
 		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
 	}
 	if (g_rtcmdn < RT_CMD) {
+		g_rtcmd[g_rtcmdn].type = 0;
 		g_rtcmd[g_rtcmdn].start = start; g_rtcmd[g_rtcmdn].count = count;
 		g_rtcmd[g_rtcmdn].tex = tex; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
 	}
+}
+
+/* GP0(02) fill: mirror into the RT command stream as a clear-rect (raw VRAM coords). */
+extern "C" void xbox_dx8_rt_fill(int fx, int fy, int fw, int fh, unsigned long argb)
+{
+	if (g_rtcmdn >= RT_CMD || fw <= 0 || fh <= 0) return;
+	g_rtcmd[g_rtcmdn].type = 1;
+	g_rtcmd[g_rtcmdn].fx = fx; g_rtcmd[g_rtcmdn].fy = fy;
+	g_rtcmd[g_rtcmdn].fw = fw; g_rtcmd[g_rtcmdn].fh = fh;
+	g_rtcmd[g_rtcmdn].fc = (DWORD)argb; g_rtcmdn++;
 }
 
 static void create_tex_pool(void);
@@ -460,6 +474,14 @@ static void create_tex_pool(void)
 		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
 		                     D3DPOOL_DEFAULT, &g_vram_rt, NULL);
 	if (g_vram_rt) g_vram_rt->GetSurfaceLevel(0, &g_vram_rt_surf);
+	if (g_vram_rt_surf) {   /* init the persistent RT to black (it is never blanket-cleared after this) */
+		IDirect3DSurface9 *bb = NULL;
+		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
+			g_dev->SetRenderTarget(0, g_vram_rt_surf);
+			g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+			g_dev->SetRenderTarget(0, bb); bb->Release();
+		}
+	}
 }
 
 /* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
@@ -753,19 +775,31 @@ static void rt_flush(void)
 {
 	IDirect3DSurface9 *bb = NULL;
 	int i;
-	if (!g_vram_rt_surf) { g_rtn = 0; g_rtcmdn = 0; return; }
+	if (!g_vram_rt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; return; }  /* nothing to mirror */
 	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtn = 0; g_rtcmdn = 0; return; }
 	g_dev->SetRenderTarget(0, g_vram_rt_surf);
-	g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);   /* M2: clear/frame (M3 -> persist + mirror fills) */
+	/* M3: NO per-frame clear -- the RT persists like real VRAM; the game's own
+	 * fill-rects (type 1 below) clear regions in command order. */
 	set_rt_ortho();
 	g_dev->SetFVF(RT_FVF);
 	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
 	for (i = 0; i < g_rtcmdn; i++) {
-		int tex = g_rtcmd[i].tex;
-		apply_blend(g_rtcmd[i].blend);
-		if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
-		else { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); g_dev->SetTexture(0, g_texpool[tex]); }
-		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		if (g_rtcmd[i].type == 1) {   /* fill: clear the VRAM rect (RT pixels == VRAM pixels) */
+			D3DRECT r;
+			int x0 = g_rtcmd[i].fx, y0 = g_rtcmd[i].fy;
+			int x1 = x0 + g_rtcmd[i].fw, y1 = y0 + g_rtcmd[i].fh;
+			if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+			if (x1 > 1024) x1 = 1024; if (y1 > 512) y1 = 512;
+			if (x1 <= x0 || y1 <= y0) continue;
+			r.x1 = x0; r.y1 = y0; r.x2 = x1; r.y2 = y1;
+			g_dev->Clear(1, &r, D3DCLEAR_TARGET, g_rtcmd[i].fc, 1.0f, 0);
+		} else {                      /* geometry */
+			int tex = g_rtcmd[i].tex;
+			apply_blend(g_rtcmd[i].blend);
+			if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
+			else { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); g_dev->SetTexture(0, g_texpool[tex]); }
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		}
 	}
 	g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
 	bb->Release();
