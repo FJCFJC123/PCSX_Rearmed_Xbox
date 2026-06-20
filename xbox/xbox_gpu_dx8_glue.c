@@ -902,6 +902,11 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	  if (down && !prev) { g_feedlog = !g_feedlog;
 	      printf("[feed] ==== TRACE %s (F11) ====\n", g_feedlog ? "ON" : "OFF"); fflush(stdout); }
 	  prev = down; }
+	{ static int prev8, st; int d8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+	  extern void xbox_dx8_show_vram_rt(int);
+	  if (d8 && !prev8) { st = !st; xbox_dx8_show_vram_rt(st);
+	      printf("[feed] ==== SHOW VRAM-RT %s (F8) ====\n", st ? "ON" : "OFF"); fflush(stdout); }
+	  prev8 = d8; }
 	{ static int prev9, st; int d9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
 	  extern void xbox_dx8_clear_each(int);
 	  if (d9 && !prev9) { st = !st; xbox_dx8_clear_each(st);
