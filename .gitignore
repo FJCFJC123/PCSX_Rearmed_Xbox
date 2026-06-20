@@ -59,6 +59,16 @@ gp0*.txt
 biostrace*.txt
 xemu-*.png
 
+# ---- Renderer debug dumps (PC_DX8 F-key captures) ----
+*.bmp
+*.err
+/Old Logs/
+bb_dump_*.png
+vram_full.png
+tex_*.png
+tex_sheet.png
+layer_compare.png
+
 # ---- Visual Studio / Windows junk ----
 .vs/
 *.user
