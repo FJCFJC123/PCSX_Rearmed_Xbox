@@ -171,8 +171,12 @@ static int g_rtn;
 /* ordered RT command stream: type 0 = geometry (start,count,tex,blend),
  * type 1 = fill (fx,fy,fw,fh,fc). Replayed in order so fills clear regions
  * exactly as the game does -- this is what lets the RT persist without smearing. */
-static struct { int type, start, count, tex, blend, fx, fy, fw, fh; DWORD fc; } g_rtcmd[RT_CMD];
+/* type 2 = upload: blit captured pixels (g_rt_upbuf[bufoff], X1R5G5B5) into the RT at (fx,fy,fw,fh). */
+static struct { int type, start, count, tex, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
 static int g_rtcmdn;
+#define RT_UPBUF (1024 * 1024)   /* staging for one frame of upload pixels (shorts) */
+static unsigned short g_rt_upbuf[RT_UPBUF];
+static int g_rt_upn;
 
 static void rt_push_cmd(int tex, int blend, int start, int count)
 {
@@ -188,6 +192,33 @@ static void rt_push_cmd(int tex, int blend, int start, int count)
 	}
 }
 
+/* ---- dirty-region map (M4) -------------------------------------------------
+ * 32x32-px grid over the 1024x512 RT; a cell is "rendered" once geometry or a
+ * fill has written it. The glue queries this to tell framebuffer-FEEDBACK reads
+ * (texpage over a rendered region) apart from plain uploaded-texture reads.
+ * Persistent like the RT (matches its lifetime). */
+#define RT_CW 32   /* cells across (1024/32) */
+#define RT_CH 16   /* cells down  (512/32)  */
+static unsigned char g_rt_dirty[RT_CW * RT_CH];
+
+static void rt_mark_dirty(int x0, int y0, int x1, int y1)
+{
+	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++) g_rt_dirty[cy * RT_CW + cx] = 1;
+}
+
+extern "C" int xbox_dx8_region_rendered(int x, int y, int w, int h)
+{
+	int cx0 = x / 32, cy0 = y / 32, cx1 = (x + w - 1) / 32, cy1 = (y + h - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++)
+		if (g_rt_dirty[cy * RT_CW + cx]) return 1;
+	return 0;
+}
+
 /* GP0(02) fill: mirror into the RT command stream as a clear-rect (raw VRAM coords). */
 extern "C" void xbox_dx8_rt_fill(int fx, int fy, int fw, int fh, unsigned long argb)
 {
@@ -196,6 +227,33 @@ extern "C" void xbox_dx8_rt_fill(int fx, int fy, int fw, int fh, unsigned long a
 	g_rtcmd[g_rtcmdn].fx = fx; g_rtcmd[g_rtcmdn].fy = fy;
 	g_rtcmd[g_rtcmdn].fw = fw; g_rtcmd[g_rtcmdn].fh = fh;
 	g_rtcmd[g_rtcmdn].fc = (DWORD)argb; g_rtcmdn++;
+	rt_mark_dirty(fx, fy, fx + fw, fy + fh);
+}
+
+/* VRAM upload / VRAM-to-VRAM copy: capture the (already-written) gpu.vram region and
+ * mirror it into the RT so framebuffer-feedback reads of uploaded content are correct.
+ * src is PS1 BGR555 with stride 1024; converted to X1R5G5B5 into the staging ring. */
+extern "C" void xbox_dx8_rt_upload(int x, int y, int w, int h, const unsigned short *src)
+{
+	int row, col, off;
+	if (g_rtcmdn >= RT_CMD || w <= 0 || h <= 0 || !src) return;
+	if (w > 1024) w = 1024; if (h > 512) h = 512;
+	if (g_rt_upn + w * h > RT_UPBUF) return;   /* ring full this frame -> drop (transient) */
+	off = g_rt_upn;
+	for (row = 0; row < h; row++) {
+		const unsigned short *s = src + row * 1024;
+		unsigned short *d = g_rt_upbuf + off + row * w;
+		for (col = 0; col < w; col++) {
+			unsigned short t = s[col];                       /* PS1 BGR555 */
+			d[col] = (unsigned short)(((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));  /* -> X1R5G5B5 */
+		}
+	}
+	g_rt_upn += w * h;
+	g_rtcmd[g_rtcmdn].type = 2;
+	g_rtcmd[g_rtcmdn].fx = x; g_rtcmd[g_rtcmdn].fy = y;
+	g_rtcmd[g_rtcmdn].fw = w; g_rtcmd[g_rtcmdn].fh = h;
+	g_rtcmd[g_rtcmdn].bufoff = off; g_rtcmdn++;
+	rt_mark_dirty(x, y, x + w, y + h);
 }
 
 static void create_tex_pool(void);
@@ -279,15 +337,17 @@ static void flush_batch(void)
 			g_dev->SetFVF(FVF_GEOM);
 		} else {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 */
-			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			/* mode 1 = uploaded texture (skip transparent texel 0); mode 2 = framebuffer
+			 * feedback from the VRAM-RT -> copy the whole region (no alpha test). */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, mode == 2 ? FALSE : TRUE);
 			g_dev->SetFVF(FVF_TEX);
 		}
 		g_applied_mode = mode;
 	}
 	if (mode == 0) {
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
-	} else {                                     /* 16bpp expanded texture */
-		IDirect3DTexture9 *t = g_texpool[g_bslot];
+	} else {                                     /* 1 = 16bpp cache texture, 2 = VRAM-RT feedback */
+		IDirect3DTexture9 *t = (mode == 2) ? g_vram_rt : g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
 	}
@@ -439,12 +499,15 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
 	}
-	/* mirror into the VRAM-RT geometry (native VRAM coords) */
+	/* mirror into the VRAM-RT geometry (native VRAM coords) + mark the region rendered */
 	if (g_rtn + nv <= RT_VTX) {
-		int start = g_rtn, k;
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
-			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f; }
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
 		rt_push_cmd(-1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 	}
 }
 
@@ -608,13 +671,36 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		o->u = v[i].u * (1.0f / 256.0f);
 		o->v = v[i].v * (1.0f / 256.0f);
 	}
-	/* mirror into the VRAM-RT geometry (native VRAM coords, same normalized UVs) */
+	/* mirror into the VRAM-RT geometry (native VRAM coords, same normalized UVs) + mark rendered */
 	if (g_rtn + nv <= RT_VTX) {
-		int start = g_rtn, k;
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
 			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
-			o->u = v[k].u * (1.0f / 256.0f); o->v = v[k].v * (1.0f / 256.0f); }
+			o->u = v[k].u * (1.0f / 256.0f); o->v = v[k].v * (1.0f / 256.0f);
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
 		rt_push_cmd(slot, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
+}
+
+/* M4: framebuffer-FEEDBACK draw -- sample the VRAM-RT (rendered content) instead of the
+ * CPU texture cache. v->u,v are RT-normalized (0..1 over the 1024x512 RT), set by the
+ * glue from the texpage base. Drawn to the backbuffer (screen coords) like normal tex. */
+extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || !g_vram_rt) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 2 || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 2; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+		o->color = v[i].color;
+		o->u = v[i].u; o->v = v[i].v;   /* already RT-normalized -- do NOT divide by 256 */
 	}
 }
 
@@ -782,7 +868,6 @@ static void rt_flush(void)
 	 * fill-rects (type 1 below) clear regions in command order. */
 	set_rt_ortho();
 	g_dev->SetFVF(RT_FVF);
-	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
 	for (i = 0; i < g_rtcmdn; i++) {
 		if (g_rtcmd[i].type == 1) {   /* fill: clear the VRAM rect (RT pixels == VRAM pixels) */
 			D3DRECT r;
@@ -793,9 +878,31 @@ static void rt_flush(void)
 			if (x1 <= x0 || y1 <= y0) continue;
 			r.x1 = x0; r.y1 = y0; r.x2 = x1; r.y2 = y1;
 			g_dev->Clear(1, &r, D3DCLEAR_TARGET, g_rtcmd[i].fc, 1.0f, 0);
+		} else if (g_rtcmd[i].type == 2) {   /* upload: stage into g_vram_tex, blit into the RT (opaque copy) */
+			int ux = g_rtcmd[i].fx, uy = g_rtcmd[i].fy, uw = g_rtcmd[i].fw, uh = g_rtcmd[i].fh, row;
+			D3DLOCKED_RECT lr; RECT dst; RTV q[6]; int j;
+			float x0 = (float)ux, y0 = (float)uy, x1 = (float)(ux + uw), y1 = (float)(uy + uh);
+			float u0 = ux / 1024.0f, v0 = uy / 512.0f, u1 = (ux + uw) / 1024.0f, v1 = (uy + uh) / 512.0f;
+			dst.left = ux; dst.top = uy; dst.right = ux + uw; dst.bottom = uy + uh;
+			if (!g_vram_tex || FAILED(g_vram_tex->LockRect(0, &lr, &dst, 0))) continue;
+			for (row = 0; row < uh; row++)
+				memcpy((char *)lr.pBits + row * lr.Pitch, g_rt_upbuf + g_rtcmd[i].bufoff + row * uw, uw * 2);
+			g_vram_tex->UnlockRect(0);
+			q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0;
+			q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0;
+			q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1;
+			q[3] = q[0]; q[4] = q[2];
+			q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1;
+			for (j = 0; j < 6; j++) { q[j].z = 0.0f; q[j].color = 0xffffffff; }
+			apply_blend(0);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+			g_dev->SetTexture(0, g_vram_tex);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
 		} else {                      /* geometry */
 			int tex = g_rtcmd[i].tex;
 			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
 			if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
 			else { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); g_dev->SetTexture(0, g_texpool[tex]); }
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
@@ -805,7 +912,7 @@ static void rt_flush(void)
 	bb->Release();
 	set_ortho();                     /* restore backbuffer projection */
 	invalidate_state_cache();        /* RT pass poked stage/blend/texture state */
-	g_rtn = 0; g_rtcmdn = 0;
+	g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0;
 }
 
 /* draw a texture across the whole backbuffer (debug: view the VRAM-RT) */

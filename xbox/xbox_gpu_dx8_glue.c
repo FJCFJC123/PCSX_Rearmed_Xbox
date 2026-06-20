@@ -306,6 +306,8 @@ static unsigned short conv15(unsigned short t)
                             * freeze) -- independent of the cache so a big cache can't bind
                             * >192/frame; the 193rd distinct palette this frame -> 16bpp */
 #define TEX_PALETTED 0x40000000
+#define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
+                                   * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
 static struct { uint32_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
@@ -456,6 +458,17 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 	                        (int)(clut & 0x3f) * 16, (int)((clut >> 6) & 0x1ff),
 	                        g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
 #endif
+#ifdef PC_DX8
+	/* framebuffer FEEDBACK: a 15-bit-direct (mode 2) read whose texpage sits over a
+	 * region we've RENDERED into -> sample the VRAM-RT (rendered content) instead of the
+	 * stale CPU cache. Fixes loader bleed. Conservative: only mode 2 + rendered region. */
+	if (mode == 2) {
+		extern int xbox_dx8_region_rendered(int, int, int, int);
+		int bx = (int)(tpage & 0xf) * 64, by = (int)((tpage >> 4) & 1) * 256;
+		if (xbox_dx8_region_rendered(bx, by, 256, 256))
+			return TEX_FROMRT | (tpage & 0x1f);
+	}
+#endif
 	if (g_pal_enable && mode < 2 && xbox_dx8_idx_slots() > 0 && xbox_dx8_pal_slots() > 0) {
 		int ps = get_pal_slot(clut, mode);    /* palette first: -1 = pool full this frame -> 16bpp */
 		if (ps >= 0) {
@@ -498,6 +511,18 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	dx8_tvert t[3];
 	int paletted, slot, palslot; float sc;
 	if (tex < 0) return;
+#ifdef PC_DX8
+	if (tex & TEX_FROMRT) {   /* framebuffer feedback: sample the VRAM-RT (UV in RT space) */
+		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
+		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
+		tvert(&t[0], v0, col(c0), (bx + u0 + 0.5f) * (1.0f/1024.0f), (by + t0 + 0.5f) * (1.0f/512.0f), a0);
+		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1);
+		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2);
+		t[0].w = t[1].w = t[2].w = 1.0f;   /* feedback is 2D -> affine */
+		xbox_dx8_draw_tris_fb(t, 1, g_cur_blend);
+		return;
+	}
+#endif
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;          /* swizzled P8 -> normalized UVs */
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
@@ -542,6 +567,23 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	dx8_tvert q[6];
 	int paletted, slot, palslot; float sc, u0, v0, u1, v1;
 	if (tex < 0) return;
+#ifdef PC_DX8
+	if (tex & TEX_FROMRT) {   /* framebuffer feedback sprite: sample the VRAM-RT */
+		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
+		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
+		float ru0 = (bx + u + 0.5f) * (1.0f/1024.0f), rv0 = (by + v + 0.5f) * (1.0f/512.0f);
+		float ru1 = (bx + u + w - 0.5f) * (1.0f/1024.0f), rv1 = (by + v + h - 0.5f) * (1.0f/512.0f);
+		int j;
+		q[0].x = x0; q[0].y = y0; q[0].u = ru0; q[0].v = rv0;
+		q[1].x = x1; q[1].y = y0; q[1].u = ru1; q[1].v = rv0;
+		q[2].x = x1; q[2].y = y1; q[2].u = ru1; q[2].v = rv1;
+		q[3] = q[0]; q[4] = q[2];
+		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1;
+		for (j = 0; j < 6; j++) { q[j].color = d; q[j].w = 1.0f; }
+		xbox_dx8_draw_tris_fb(q, 2, g_cur_blend);
+		return;
+	}
+#endif
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
@@ -582,6 +624,12 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
 #ifdef PC_DX8
+	/* mirror the VRAM write (upload / VRAM-to-VRAM copy) into the VRAM-RT so
+	 * framebuffer-feedback reads of uploaded content are correct (M3b). */
+	if (gpu.vram && w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512) {
+		extern void xbox_dx8_rt_upload(int, int, int, int, const unsigned short *);
+		xbox_dx8_rt_upload(x, y, w, h, (const unsigned short *)gpu.vram + y * 1024 + x);
+	}
 	{
 		/* display-region writes (the loader's 2D image upload) are rare and exactly
 		 * what we're hunting -> always log them; the F11 toggle adds the verbose
