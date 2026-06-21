@@ -37,6 +37,11 @@ extern "C" unsigned char *xbox_cover_decode(const char *path, int *w, int *h);  
 extern "C" void xbox_cover_free(unsigned char *px);
 extern "C" int  xbox_dx8_ram_mb(void);   /* console RAM: gate PGXP Memory/Full to 128MB */
 
+/* SPIKE (cd-loading): raw physical-disc probe; results shown in the list header */
+extern "C" void xbox_physcd_run(void);
+extern "C" unsigned int xbox_physcd_open, xbox_physcd_toc, xbox_physcd_ntrk,
+                        xbox_physcd_read, xbox_physcd_xfer, xbox_physcd_sec0;
+
 extern "C" const char *xbox_gui_run(void *device);
 
 /* GUI audio (xbox_gui_audio.c) */
@@ -158,6 +163,7 @@ static setrow dir_rows[] = {
 	{ "Cover Folder",   ROW_ACTION, 0, 0, 0, "D:\\covers" },
 	{ "BIOS File",      ROW_ACTION, 0, 0, 0, "D:\\SCPH1001.BIN" },
 	{ "Rescan Library", ROW_ACTION, 0, 0, 0, "Press A" },
+	{ "Test Disc Drive",ROW_ACTION, 0, 0, 0, "Off" },   /* SPIKE: physical-CD probe toggle */
 };
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
@@ -165,7 +171,7 @@ static setcat g_cats[N_BTN] = {
 	{ "Video Settings",  vid_rows,  7 },
 	{ "Audio Settings",  aud_rows,  6 },
 	{ "Xbox Settings",   xbox_rows, 4 },
-	{ "Directory Setup", dir_rows,  4 },
+	{ "Directory Setup", dir_rows,  5 },
 };
 
 /* ---- game library (scanned from the configured ROM folder) ---- */
@@ -193,6 +199,7 @@ static int g_gutter, g_gut_sel, g_gut_top;
 
 /* settings overlay */
 static int g_overlay, g_ov_cat, g_ov_sel, g_ov_top;
+static int g_dvd_diag;   /* SPIKE: physical-CD probe overlay on/off (Directory Setup > Test Disc Drive) */
 
 /* folder/file picker (opened from Directory Setup rows) */
 #define PICK_MAX 64
@@ -1053,6 +1060,15 @@ static void render_main(int focus)
 		int hh = g_h / 30, gy = g_filter.y + g_filter.h;
 		int hy = gy + (g_list.y - gy - hh) / 2;
 		label(g_list.x + g_w/64, hy, "Game Directory", (unsigned)hh, COL_TEXT_DIM, 0);
+		/* SPIKE (cd-loading): physical-disc probe result, shown only while toggled on
+		 * via Directory Setup > Test Disc Drive. o=open t=READtoc trk=first|last
+		 * r=READcd x=bytes s=sector[0]. NT_SUCCESS = small/zero; 0xC0000000+ = error. */
+		if (g_dvd_diag) {
+			char d[80]; sprintf(d, "DVD o=%X t=%X trk=%04X r=%X x=%d s=%08X",
+			    xbox_physcd_open, xbox_physcd_toc, xbox_physcd_ntrk,
+			    xbox_physcd_read, xbox_physcd_xfer, xbox_physcd_sec0);
+			label(g_list.x + g_w/5, hy, d, (unsigned)hh, 0xff80ffd0, 0);
+		}
 	}
 
 	/* filter box shows the active filter (or the prompt) */
@@ -1465,9 +1481,14 @@ extern "C" const char *xbox_gui_run(void *device)
 				if (row->type == ROW_CHOICE) row->val = (row->val + 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val += 5; if (row->val > 100) row->val = 100; }
 			}
-			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan */
+			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan / disc test */
 				if (g_ov_sel <= 2) pick_open(g_ov_sel);
-				else scan_games();                    /* Rescan Library */
+				else if (g_ov_sel == 3) scan_games();           /* Rescan Library */
+				else {                                           /* Test Disc Drive: toggle + probe */
+					g_dvd_diag = !g_dvd_diag;
+					if (g_dvd_diag) xbox_physcd_run();
+					dir_rows[4].disp = g_dvd_diag ? "On" : "Off";
+				}
 			}
 			if (b_press) {
 				/* Resolution changed -> persist all settings and soft-reset so the new
