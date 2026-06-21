@@ -347,7 +347,8 @@ extern "C" void xbox_dx8_shutdown(void)
  * hardware palettes built from the CLUT. 2x more textures fit in the same RAM ->
  * far less cache thrash (the old all-16bpp pool evicted 40-90 texpages/frame). The
  * 16bpp pool above is the 15-bit-direct + paletted-overflow fallback. */
-#define IDX_POOL_N 192   /* working set is ~30-60 texpages; 192 is ample + frees ~8MB for the JIT */
+#define IDX_POOL_N  288  /* P8 index array size = 128MB count (was 192; +6MB at 64KB/slot). 64KB/slot */
+#define IDX_POOL_64 240  /* 64MB index count (was 192; +3MB), funded by the 16bpp fallback trim below */
 static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
 static int g_idxpool_n;
 /* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
@@ -358,7 +359,8 @@ static int g_idxpool_n;
  * (under the ~256 NV2A per-frame freeze), so the pool can hold more palettes for
  * camera-revisit hits (Spyro spin churn) without binding >192/frame. 320 stays
  * under the ~384 object-resource limit that froze the 64MB console. */
-#define PAL_POOL_N 320
+#define PAL_POOL_N 1024  /* palette objects = PCACHE_MAX (10-bit palslot max). Tiny (P32=128B each)
+                          * so ~128KB-1MB total; raised 320->1024 to kill PMS thrash. */
 static D3DPalette *g_palpool[PAL_POOL_N];
 static unsigned char g_palsize[PAL_POOL_N];   /* current D3DPALETTESIZE per slot (size-aware palettes) */
 static int g_palpool_n;
@@ -633,7 +635,7 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 		 * masses of free upper bank, so we give it a generous 296 slots (37MB) for ~zero
 		 * fallback miss; the P8 index + palettes go in low RAM. Cuts the 16bpp (texpage,clut)
 		 * re-decode thrash the old all-16bpp 128MB path suffered (MIS ~40 -> ~5). */
-		for (i = 0; i < 296; i++) {
+		for (i = 0; i < 208; i++) {   /* 16bpp fallback, upper bank: 296->208 (37MB->26MB), frees 11MB; index grows in low RAM */
 			ULONG pa;
 			/* upper-restricted: confined to the free upper bank, off the low 64MB
 			 * the audio DMA needs. Write-combine for coherent GPU texture reads. */
@@ -663,8 +665,8 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 		 * (-7MB, 56*128KB) to restore booting after the VRAM-RT pushed init past 64MB.
 		 * The eviction guard keeps overflow safe (skip prim, never freeze); watch MIS if a
 		 * heavy-CLUT scene thrashes -- can nudge back up once headroom allows. */
-		create_low_pool(48);
-		create_idx_pool(IDX_POOL_N);
+		create_low_pool(16);            /* 16bpp fallback: 48->16 (6MB->2MB); keeps the 15-bit-direct working set */
+		create_idx_pool(IDX_POOL_64);   /* P8 index: 192->240 (+3MB), funded by the trim above */
 		create_pal_pool(PAL_POOL_N);
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_LIN_A1R5G5B5,

@@ -301,12 +301,12 @@ static unsigned short conv15(unsigned short t)
  * 16bpp results are just the slot. -1 = no texture. */
 #define TCACHE_MAX   512
 #define ICACHE_MAX   384
-#define PCACHE_MAX   320   /* palette CACHE size (cross-frame, for camera-revisit hits) */
-#define PAL_MAX_BINDS 320  /* per-frame distinct-palette BIND ceiling. Raised 192->320 (= cache
-                            * size) now that main.cpp enlarges the GPU push-buffer to 2MB before
-                            * CreateDevice: the old "~256 freeze" was push-buffer exhaustion, not a
-                            * palette-HW wall (palette-research.md). Cheaper P32 loads (size-aware
-                            * palettes) make the extra binds affordable; fewer overflows into 16bpp. */
+#define PCACHE_MAX   1024  /* palette CACHE size. Raised 320->1024 (the 10-bit palslot field max) to
+                            * kill PMS (palette-refill) thrash on big-CLUT-working-set scenes. Palettes
+                            * are tiny (size-aware: P32=128B), so 1024 slots is only ~128KB-1MB. */
+#define PAL_MAX_BINDS 1024 /* per-frame distinct-palette BIND ceiling = cache size, backed by the 2MB
+                            * push-buffer (main.cpp). The old "~256 freeze" was push-buffer exhaustion,
+                            * not a palette-HW wall (palette-research.md); cheap P32 loads make it free. */
 #define TEX_PALETTED 0x40000000
 #define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
                                    * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
