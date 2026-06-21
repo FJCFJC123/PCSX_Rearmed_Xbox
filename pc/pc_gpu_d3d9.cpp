@@ -733,6 +733,20 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;   /* already RT-normalized -- do NOT divide by 256 */
 	}
+	/* On real HW a feedback draw WRITES the framebuffer (VRAM); mirror it into the RT
+	 * at the dest native coords (RT->RT via the rt_flush snapshot) so a later feedback
+	 * read of this region sees the composited result -- fixes loader feedback chains. */
+	if (g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u; o->v = v[k].v;   /* dest = native pos, UV = RT source region */
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
 }
 
 /* ---- paletted (P8) path: DISABLED on PC ------------------------------------
@@ -891,9 +905,13 @@ static void set_rt_ortho(void)
 static void rt_flush(void)
 {
 	IDirect3DSurface9 *bb = NULL;
-	int i;
+	int i, have_fb = 0;
 	if (!g_vram_rt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; return; }  /* nothing to mirror */
 	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtn = 0; g_rtcmdn = 0; return; }
+	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
+	 * surface). Take it now, while the RT isn't the active target. */
+	for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 4) { have_fb = 1; break; }
+	if (have_fb && g_copy_surf) g_dev->StretchRect(g_vram_rt_surf, NULL, g_copy_surf, NULL, D3DTEXF_NONE);
 	g_dev->SetRenderTarget(0, g_vram_rt_surf);
 	/* M3: NO per-frame clear -- the RT persists like real VRAM; the game's own
 	 * fill-rects (type 1 below) clear regions in command order. */
@@ -930,6 +948,13 @@ static void rt_flush(void)
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
 			g_dev->SetTexture(0, g_vram_tex);
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
+		} else if (g_rtcmd[i].type == 4) {   /* feedback write-back: sample the RT snapshot -> write the RT dest */
+			if (!g_copy_rt) continue;
+			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			g_dev->SetTexture(0, g_copy_rt);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
 		} else {                      /* geometry */
 			int tex = g_rtcmd[i].tex;
 			apply_blend(g_rtcmd[i].blend);
