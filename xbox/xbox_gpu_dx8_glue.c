@@ -458,17 +458,16 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 	                        (int)(clut & 0x3f) * 16, (int)((clut >> 6) & 0x1ff),
 	                        g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
 #endif
-#ifdef PC_DX8
 	/* framebuffer FEEDBACK: a 15-bit-direct (mode 2) read whose texpage sits over a
 	 * region we've RENDERED into -> sample the VRAM-RT (rendered content) instead of the
-	 * stale CPU cache. Fixes loader bleed. Conservative: only mode 2 + rendered region. */
+	 * stale CPU cache. Fixes loader bleed. Conservative: only mode 2 + rendered region.
+	 * Shared PC + NV2A. */
 	if (mode == 2) {
 		extern int xbox_dx8_region_rendered(int, int, int, int);
 		int bx = (int)(tpage & 0xf) * 64, by = (int)((tpage >> 4) & 1) * 256;
 		if (xbox_dx8_region_rendered(bx, by, 256, 256))
 			return TEX_FROMRT | (tpage & 0x1f);
 	}
-#endif
 	if (g_pal_enable && mode < 2 && xbox_dx8_idx_slots() > 0 && xbox_dx8_pal_slots() > 0) {
 		int ps = get_pal_slot(clut, mode);    /* palette first: -1 = pool full this frame -> 16bpp */
 		if (ps >= 0) {
@@ -511,20 +510,20 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	dx8_tvert t[3];
 	int paletted, slot, palslot; float sc;
 	if (tex < 0) return;
-#ifdef PC_DX8
-	if (tex & TEX_FROMRT) {   /* framebuffer feedback: sample the VRAM-RT (UV in RT space) */
+	if (tex & TEX_FROMRT) {   /* framebuffer feedback: sample the VRAM-RT (normalized UV; backend scales) */
 		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
 		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
 		tvert(&t[0], v0, col(c0), (bx + u0 + 0.5f) * (1.0f/1024.0f), (by + t0 + 0.5f) * (1.0f/512.0f), a0);
 		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1);
 		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2);
 		t[0].w = t[1].w = t[2].w = 1.0f;   /* feedback is 2D -> affine */
+#ifdef PC_DX8
 		if (g_feedlog) { printf("[fb] TRI scr(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
 		                        t[0].x, t[0].y, t[1].x, t[1].y, t[2].x, t[2].y, t[0].u, t[0].v, t[2].u, t[2].v, bx, by, g_cur_blend); fflush(stdout); }
+#endif
 		xbox_dx8_draw_tris_fb(t, 1, g_cur_blend);
 		return;
 	}
-#endif
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;          /* swizzled P8 -> normalized UVs */
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
@@ -569,7 +568,6 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	dx8_tvert q[6];
 	int paletted, slot, palslot; float sc, u0, v0, u1, v1;
 	if (tex < 0) return;
-#ifdef PC_DX8
 	if (tex & TEX_FROMRT) {   /* framebuffer feedback sprite: sample the VRAM-RT */
 		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
 		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
@@ -586,12 +584,13 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 		q[3] = q[0]; q[4] = q[2];
 		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1; q[5].nx = nx0; q[5].ny = ny1;
 		for (j = 0; j < 6; j++) { q[j].color = d; q[j].w = 1.0f; }
+#ifdef PC_DX8
 		if (g_feedlog) { printf("[fb] SPR scr=(%.0f,%.0f %.0fx%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
 		                        x0, y0, x1 - x0, y1 - y0, ru0, rv0, ru1, rv1, bx, by, g_cur_blend); fflush(stdout); }
+#endif
 		xbox_dx8_draw_tris_fb(q, 2, g_cur_blend);
 		return;
 	}
-#endif
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
