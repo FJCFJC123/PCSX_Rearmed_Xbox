@@ -313,6 +313,100 @@ static int ci_cmp(const char *a, const char *b)
 	return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
+/* case-insensitive compare of the first n chars (0 == equal prefix) */
+static int ci_cmp_n(const char *a, const char *b, int n)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		char x = a[i], y = b[i];
+		if (x >= 'a' && x <= 'z') x -= 32;
+		if (y >= 'a' && y <= 'z') y -= 32;
+		if (x != y) return (int)(unsigned char)x - (int)(unsigned char)y;
+		if (!x) break;
+	}
+	return 0;
+}
+
+/* ---- multi-track .cue handling ----
+ * A multi-track PS1 rip is one .cue plus several track image files
+ * (e.g. "Game (Track 01).bin", "Game (Track 02).bin", ...). Only the .cue is
+ * worth listing; the referenced tracks must not appear as separate games.
+ * While scanning .cue files we record every FILE "..." they reference here,
+ * then skip those names when scanning the raw image extensions. */
+#define MAX_CLAIMED 1024
+static char g_claimed[MAX_CLAIMED][96];
+static int  g_nclaimed;
+
+/* basename of a (possibly path-qualified) cue FILE entry into out[cap] */
+static void path_basename(const char *p, char *out, int cap)
+{
+	const char *b = p, *s;
+	for (s = p; *s; s++) if (*s == '/' || *s == '\\') b = s + 1;
+	strncpy(out, b, cap - 1); out[cap - 1] = 0;
+}
+
+static int is_claimed(const char *fname)
+{
+	int i;
+	for (i = 0; i < g_nclaimed; i++)
+		if (!ci_cmp(g_claimed[i], fname)) return 1;
+	return 0;
+}
+
+/* parse a .cue's FILE "..." lines and claim each referenced track file.
+ * Reads via Win32 (CreateFile/ReadFile) -- the RXDK CRT fopen does not work
+ * for the ROM volumes on Xbox; the rest of the GUI reads files the same way. */
+static void cue_claim_files(const char *dir, const char *cuefname)
+{
+	char path[260], name[256], bn[96];
+	HANDLE f;
+	DWORD sz, rd = 0;
+	char *buf, *p, *end, *s;
+	sprintf(path, "%s\\%s", dir, cuefname);
+	f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	sz = GetFileSize(f, NULL);
+	if (sz == 0 || sz == INVALID_FILE_SIZE) { CloseHandle(f); return; }
+	buf = (char *)malloc(sz + 1);
+	if (!buf) { CloseHandle(f); return; }
+	if (!ReadFile(f, buf, sz, &rd, NULL)) rd = 0;
+	CloseHandle(f);
+	buf[rd] = 0;
+
+	p = buf; end = buf + rd;
+	while (p < end) {                                   /* walk the buffer line by line */
+		char *line = p, *q, *a, *nstart, *nend;
+		int len;
+		while (p < end && *p != '\n') p++;
+		q = p;                                          /* end of line content */
+		if (p < end) p++;                               /* step past '\n' for next iter */
+		if (q > line && q[-1] == '\r') q--;             /* trim trailing CR */
+		*q = 0;
+		s = line;
+		while (*s == ' ' || *s == '\t') s++;
+		if (ci_cmp_n(s, "FILE", 4) != 0) continue;      /* only FILE lines */
+		/* extract the name manually (no sscanf scanset): "quoted name" or bare token */
+		a = s + 4;
+		while (*a == ' ' || *a == '\t') a++;
+		if (*a == '"') {
+			nstart = ++a;
+			while (*a && *a != '"') a++;
+			nend = a;
+		} else {
+			nstart = a;
+			while (*a && *a != ' ' && *a != '\t') a++;
+			nend = a;
+		}
+		len = (int)(nend - nstart);
+		if (len <= 0 || len >= (int)sizeof(name)) continue;
+		memcpy(name, nstart, len); name[len] = 0;
+		path_basename(name, bn, sizeof(bn));
+		if (g_nclaimed < MAX_CLAIMED && !is_claimed(bn))
+			strcpy(g_claimed[g_nclaimed++], bn);
+	}
+	free(buf);
+}
+
 static void add_game(const char *dir, const char *fname)
 {
 	char base[48]; int i, L, dot = -1;
@@ -335,17 +429,36 @@ static void scan_ext(const char *dir, const char *ext)
 	sprintf(pat, "%s\\%s", dir, ext);
 	h = FindFirstFile(pat, &fd);
 	if (h == INVALID_HANDLE_VALUE) return;
-	do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) add_game(dir, fd.cFileName); }
+	do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !is_claimed(fd.cFileName)) add_game(dir, fd.cFileName); }
 	while (FindNextFile(h, &fd));
 	FindClose(h);
 }
 
-/* scan the configured ROM folder into the library (.cue first so .bin dedupes) */
+/* scan all .cue files: list each as one game and claim the track files it
+ * references, so multi-track rips collapse to a single library entry */
+static void scan_cues(const char *dir)
+{
+	char pat[200]; WIN32_FIND_DATA fd; HANDLE h;
+	sprintf(pat, "%s\\*.cue", dir);
+	h = FindFirstFile(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE) return;
+	do {
+		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+			cue_claim_files(dir, fd.cFileName);
+			add_game(dir, fd.cFileName);
+		}
+	} while (FindNextFile(h, &fd));
+	FindClose(h);
+}
+
+/* scan the configured ROM folder into the library (.cue first so the track
+ * files it references are claimed and skipped by the raw-image passes) */
 static void scan_games(void)
 {
 	int i, j;
 	g_ngames = 0;
-	scan_ext(g_path_roms, "*.cue");
+	g_nclaimed = 0;
+	scan_cues(g_path_roms);
 	scan_ext(g_path_roms, "*.bin");
 	scan_ext(g_path_roms, "*.img");
 	scan_ext(g_path_roms, "*.iso");
