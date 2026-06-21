@@ -1089,9 +1089,13 @@ static void ov_rect(float x, float y, float w, float h, DWORD c)
 	q[5].x = x;     q[5].y = y + h; q[5].z = 0; q[5].color = c;
 	g_ov_n += 6;
 }
+/* overlay pixel scale: 1 @ 480-line, 2 @ 720, 3 @ 1080 -> ~constant on-screen size
+ * regardless of backbuffer resolution. All overlay metrics derive from this so the
+ * panels scale + reposition with g_fb_w/g_fb_h (resolution + aspect aware). */
+static int ov_scale(void) { int s = g_fb_h / 360; return s < 1 ? 1 : s; }
 static void ov_text(int x, int y, const char *s, DWORD c)
 {
-	int i, j, row, col;
+	int i, j, row, col, S = ov_scale(), cell = 2 * S, adv = 8 * S;
 	for (i = 0; s[i]; i++) {
 		int gi = (int)(sizeof(DFONT_CHARS) - 1);   /* default: past end -> blank */
 		for (j = 0; DFONT_CHARS[j]; j++) if (DFONT_CHARS[j] == s[i]) { gi = j; break; }
@@ -1099,7 +1103,8 @@ static void ov_text(int x, int y, const char *s, DWORD c)
 		for (row = 0; row < 5; row++)
 			for (col = 0; col < 3; col++)
 				if (DFONT[gi][row] & (1 << col))
-					ov_rect((float)(x + i*8 + col*2), (float)(y + row*2), 2.0f, 2.0f, c);
+					ov_rect((float)(x + i*adv + col*cell), (float)(y + row*cell),
+					        (float)cell, (float)cell, c);
 	}
 }
 static void ov_u2s(unsigned v, char *out)
@@ -1113,9 +1118,10 @@ static void ov_u2s(unsigned v, char *out)
 static void ov_row(int x, int y, const char *label, unsigned val, DWORD c)
 {
 	char num[12];
+	int adv = 8 * ov_scale();
 	ov_text(x, y, label, 0xffb0b0b0);
 	ov_u2s(val, num);
-	ov_text(x + 4*8, y, num, c);
+	ov_text(x + 4*adv, y, num, c);   /* value after the 3-char label + 1 gap */
 }
 static void ov_flush(void)   /* emit the accumulated overlay quads as one draw call */
 {
@@ -1137,26 +1143,31 @@ extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms
 static void draw_corner(void)
 {
 	MEMORYSTATUS ms;
-	char num[12];
-	const int x = 552;
+	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
+	int mx = g_fb_w / 40, my = g_fb_h / 40;        /* ~2.5% overscan-safe inset, scales w/ res */
+	int pw = 11 * adv;                             /* label(3) + gap + ~6-digit value */
+	int px = g_fb_w - mx - pw;                     /* right-aligned to the actual backbuffer width */
+	int tx = px + 3 * S, ty = my + 3 * S;
 	unsigned usedmb;
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)(x - 6), 3.0f, 92.0f, 75.0f, 0xff101018);
-	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
-	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);   /* MB in use */
-	ov_row(x, 30, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
-	ov_row(x, 42, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
-	ov_row(x, 54, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
-	ov_row(x, 66, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
+	ov_rect((float)px, (float)my, (float)pw, (float)(6*dy + 6*S), 0xff101018);
+	ov_row(tx, ty + 0*dy, "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(tx, ty + 1*dy, "RAM", usedmb,      0xff00ffff);   /* MB in use */
+	ov_row(tx, ty + 2*dy, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
+	ov_row(tx, ty + 3*dy, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
+	ov_row(tx, ty + 4*dy, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
+	ov_row(tx, ty + 5*dy, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
 	ov_flush();
 }
 static void draw_overlay(int flush_count, unsigned spin_ms)
 {
-	const int x = 8, y = 8, dy = 12;
+	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
+	int mx = g_fb_w / 40, my = g_fb_h / 40;        /* ~2.5% overscan-safe inset, scales w/ res */
+	int x = mx + 3 * S, y = my + 3 * S;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(15*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect((float)mx, (float)my, (float)(14*adv), (float)(15*dy + 6*S), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
