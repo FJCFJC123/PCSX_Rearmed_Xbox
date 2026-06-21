@@ -448,26 +448,32 @@ static void apply_blend(int b)
 static void flush_batch(void)
 {
 	int mode = g_bmode;
+	/* config id: 0 = flat, 1 = textured + alpha-test, 2 = textured no-alpha-test
+	 * (framebuffer feedback, texkind 2 -> sample the VRAM-RT as a copy). */
+	int cfg = (mode == 0) ? 0 : (g_btexkind == 2 ? 2 : 1);
 	if (g_bn <= 0) { g_bmode = -1; return; }
 	g_flush_count++;
 	apply_blend(g_bblend);                       /* cached: no-op if blend unchanged */
-	if (mode != g_applied_mode) {                /* flat<->textured config: set once per run */
-		if (mode == 0) {
+	if (cfg != g_applied_mode) {                 /* flat/textured/feedback config: set once per run */
+		if (cfg == 0) {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);   /* -> diffuse */
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 			g_dev->SetVertexShader(FVF_GEOM);
 		} else {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 = PS1 texel*color/128 */
-			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, cfg == 2 ? FALSE : TRUE); /* feedback = full copy */
 			g_dev->SetVertexShader(FVF_TEX);
 		}
-		g_applied_mode = mode;
+		g_applied_mode = cfg;
 	}
 	if (mode == 0) {
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
 	} else if (g_btexkind == 0) {                /* 16bpp expanded texture */
 		IDirect3DTexture8 *t = g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }  /* slot usually changes */
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+	} else if (g_btexkind == 2) {                /* framebuffer feedback: sample the VRAM-RT */
+		if (g_frt != g_applied_tex) { g_dev->SetTexture(0, g_frt); g_applied_tex = g_frt; }
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
 	} else {                                     /* paletted: P8 index texture + CLUT palette */
 		IDirect3DTexture8 *t = g_idxpool[g_bslot];
@@ -862,6 +868,41 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 	}
 }
 
+/* framebuffer FEEDBACK draw: sample the VRAM-RT (rendered content) instead of the
+ * cache. The glue passes NORMALIZED UVs (PC convention); LIN textures on the NV2A
+ * sample with TEXEL coords, so scale by the RT size. Drawn to g_comp (display) like
+ * normal tex (texkind 2); ALSO mirrored back INTO the RT (type-4) so a later feedback
+ * read of this region sees the composited result (loader feedback chains). */
+extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || !g_frt) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 1 || g_btexkind != 2 || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 1; g_btexkind = 2; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+		o->color = v[i].color;
+		o->u = v[i].u * 1024.0f; o->v = v[i].v * 512.0f;   /* normalized -> RT texel */
+	}
+	/* write-back into the RT (RT->RT via the rt_flush snapshot): dest = native coords,
+	 * source UV = RT texel (same scaling). */
+	if (g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u * 1024.0f; o->v = v[k].v * 512.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
+}
+
 extern "C" void xbox_dx8_clear_rect(int x, int y, int w, int h, unsigned long argb)
 {
 	D3DRECT r;
@@ -1189,7 +1230,7 @@ static void present_comp_quad(void)
 
 /* DEBUG (NV-B2 validation): present the whole 1024x512 VRAM-RT instead of g_comp,
  * so we can SEE the rendered mirror on hardware (the PC F8 view's Xbox twin). */
-static int g_show_rt = 1;   /* TODO flip to 0 once validated / wire to a GUI toggle */
+static int g_show_rt = 0;   /* 1 = present the VRAM-RT (debug); 0 = normal display */
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_rt = on; }
 static void present_rt_quad(void)
 {
@@ -1257,6 +1298,13 @@ static void rt_flush(void)
 			}
 		}
 	}
+	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
+	 * surface). CopyRects it now, while g_frt isn't the active render target. */
+	{
+		int any_fb = 0;
+		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 4) { any_fb = 1; break; }
+		if (any_fb && g_frt_copy_surf) g_dev->CopyRects(g_frt_surf, NULL, 0, g_frt_copy_surf, NULL);
+	}
 	g_dev->SetRenderTarget(g_frt_surf, NULL);
 	g_dev->BeginScene();
 	/* persistent: NO per-frame clear -- the game's own fills (type 1) clear regions */
@@ -1286,6 +1334,12 @@ static void rt_flush(void)
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
 			g_dev->SetTexture(0, g_vram_tex);
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
+		} else if (g_rtcmd[i].type == 4) {     /* feedback write-back: sample the RT snapshot -> RT dest */
+			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTexture(0, g_frt_copy);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
 		} else {                               /* geometry */
 			int tk = g_rtcmd[i].texkind;
 			apply_blend(g_rtcmd[i].blend);
