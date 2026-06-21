@@ -348,7 +348,8 @@ extern "C" void xbox_dx8_shutdown(void)
  * far less cache thrash (the old all-16bpp pool evicted 40-90 texpages/frame). The
  * 16bpp pool above is the 15-bit-direct + paletted-overflow fallback. */
 #define IDX_POOL_N  288  /* P8 index array size = 128MB count (was 192; +6MB at 64KB/slot). 64KB/slot */
-#define IDX_POOL_64 240  /* 64MB index count (was 192; +3MB), funded by the 16bpp fallback trim below */
+#define IDX_POOL_64 208  /* 64MB index count (was 192; +1MB only -- +3MB re-overflowed the 64MB budget
+                          * once the 1024-palette pool's alloc overhead is counted). */
 static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
 static int g_idxpool_n;
 /* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
@@ -666,7 +667,7 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 		 * The eviction guard keeps overflow safe (skip prim, never freeze); watch MIS if a
 		 * heavy-CLUT scene thrashes -- can nudge back up once headroom allows. */
 		create_low_pool(16);            /* 16bpp fallback: 48->16 (6MB->2MB); keeps the 15-bit-direct working set */
-		create_idx_pool(IDX_POOL_64);   /* P8 index: 192->240 (+3MB), funded by the trim above */
+		create_idx_pool(IDX_POOL_64);   /* P8 index: 192->208 (+1MB), funded by the trim above */
 		create_pal_pool(PAL_POOL_N);
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_LIN_A1R5G5B5,
