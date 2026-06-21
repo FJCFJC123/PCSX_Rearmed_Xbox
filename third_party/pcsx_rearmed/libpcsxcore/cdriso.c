@@ -479,9 +479,32 @@ static int parsecue(const char *isofile) {
 			tmpinfo[numtracks].postgap = msf2sec(dummy);
 		}
 		else if (!strcmp(token, "FILE")) {
-			t = sscanf(linebuf, " FILE \"%255[^\"]\"", tmpb);
-			if (t != 1)
-				sscanf(linebuf, " FILE %255s", tmpb);
+			/* Extract the filename manually. The RXDK (Xbox) CRT sscanf does
+			 * NOT honor the %[^"] scanset, so the original
+			 *   sscanf(linebuf, " FILE \"%255[^\"]\"", tmpb)
+			 * silently fails there and the bare-token fallback captures only
+			 * '"Track' (up to the first space) -> every track fopen fails ->
+			 * cdHandle stays the .cue text -> "insert PlayStation CD-ROM".
+			 * Parse the quoted span (or first bare token) ourselves. */
+			char *fa = linebuf, *fs, *fe;
+			int flen;
+			while (*fa == ' ' || *fa == '\t') fa++;
+			fa += 4;                                  /* past "FILE" (token matched) */
+			while (*fa == ' ' || *fa == '\t') fa++;
+			if (*fa == '"') {
+				fs = ++fa;
+				while (*fa && *fa != '"') fa++;
+				fe = fa;
+			} else {
+				fs = fa;
+				while (*fa && *fa != ' ' && *fa != '\t' && *fa != '\r' && *fa != '\n') fa++;
+				fe = fa;
+			}
+			flen = (int)(fe - fs);
+			if (flen < 0) flen = 0;
+			if (flen > 255) flen = 255;
+			memcpy(tmpb, fs, flen);
+			tmpb[flen] = 0;
 
 			// absolute path?
 			ti[numtracks + 1].handle = fopen(tmpb, "rb");
