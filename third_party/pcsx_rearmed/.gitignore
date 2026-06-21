@@ -12,7 +12,6 @@ pcsx.map
 config.mak
 config.log
 cheatpops.db
-/include/revision.h
 /tools
 obj/
 .vscode/
