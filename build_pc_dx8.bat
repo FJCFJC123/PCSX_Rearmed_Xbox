@@ -42,7 +42,9 @@ echo === zlib (inflate for compressed CD) ===
 for %%f in (adler32 crc32 inffast inflate inftrees zutil) do %CC% /TC "%ROOT%\third_party\zlib\%%f.c" || goto :err
 echo === portable glue (shared with Xbox) ===
 for %%f in (pcsx_stubs lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
-for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire xbox_pgxp) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err
+for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_pgxp) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err
+REM xbox_spu_wire needs -DPC_DX8 so its platform-header guard picks windows.h (not xtl.h) for the SPU timer probe
+%CC% -DPC_DX8 /TC "%ROOT%\xbox\xbox_spu_wire.c" || goto :err
 echo === PC frontend + host glue + sound ===
 %CC% %GPUDEFS% /TC "%ROOT%\pc\pc_frontend.c" || goto :err
 %CC% /TC "%ROOT%\pc\pc_sound.c" || goto :err

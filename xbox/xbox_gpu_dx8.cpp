@@ -644,12 +644,12 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 			create_pal_pool(PAL_POOL_N);
 		}
 	} else {
-		/* 64MB (memory-tight). Pools sized to leave ~8MB headroom for the Lightrec JIT on
-		 * area loads (OOM at 63/64MB used was the freeze). 104*128KB (16bpp fallback) +
-		 * 192*64KB (index) + 192 palettes = ~26MB. The 16bpp pool is the paletted-overflow
-		 * sink, so it gets the extra 5MB to absorb heavy-CLUT scenes (PMS 400+ stress).
-		 * The eviction guard keeps any remaining overflow safe (skip prim, never freeze). */
-		create_low_pool(104);
+		/* 64MB (memory-tight). The 16bpp pool is only the FALLBACK (15-bit-direct +
+		 * paletted-overflow sink); the idx pool is the primary cache. Trimmed 104 -> 48
+		 * (-7MB, 56*128KB) to restore booting after the VRAM-RT pushed init past 64MB.
+		 * The eviction guard keeps overflow safe (skip prim, never freeze); watch MIS if a
+		 * heavy-CLUT scene thrashes -- can nudge back up once headroom allows. */
+		create_low_pool(48);
 		create_idx_pool(IDX_POOL_N);
 		create_pal_pool(PAL_POOL_N);
 	}
@@ -1023,7 +1023,8 @@ static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag
 static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Present()/flip times, microseconds */
 static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
 /* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
-static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg;
+static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg, g_spu_avg;
+extern "C" unsigned g_spu_us_frame;   /* PHASE 0: software-SPU per-frame us (xbox_spu_wire.c) */
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -1127,7 +1128,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 {
 	const int x = 8, y = 8, dy = 12;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(14*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(15*dy + 6), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
@@ -1142,6 +1143,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
+	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xff80ffd0); /* PHASE 0: software SPU us/frame, avg */
 	ov_flush();
 }
 
@@ -1432,9 +1434,10 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	/* Smooth the jittery per-frame timings into 500ms averages so they're readable. */
 	{
 		static unsigned w_frames, w_t0;
-		static unsigned long long w_cpu, w_prs, w_flp, w_gpu;
+		static unsigned long long w_cpu, w_prs, w_flp, w_gpu, w_spu;
 		unsigned twin = GetTickCount();
-		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu; w_frames++;
+		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu;
+		w_spu += g_spu_us_frame; g_spu_us_frame = 0; w_frames++;
 		if (w_t0 == 0) w_t0 = twin;
 		else if (twin - w_t0 >= 500) {
 			if (w_frames) {
@@ -1442,8 +1445,9 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 				g_prs_avg = (unsigned)(w_prs / w_frames);
 				g_flp_avg = (unsigned)(w_flp / w_frames);
 				g_gpu_avg = (unsigned)(w_gpu / w_frames);
+				g_spu_avg = (unsigned)(w_spu / w_frames);
 			}
-			w_cpu = w_prs = w_flp = w_gpu = 0; w_frames = 0; w_t0 = twin;
+			w_cpu = w_prs = w_flp = w_gpu = w_spu = 0; w_frames = 0; w_t0 = twin;
 		}
 	}
 }

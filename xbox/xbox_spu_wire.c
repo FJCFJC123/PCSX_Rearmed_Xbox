@@ -11,6 +11,11 @@
  * mixes the 24 voices and feeds the PCM to out_current (our DirectSound back end
  * via SetupSound()). iUseThread=0 keeps dfsound's optional worker thread off.
  */
+#ifdef PC_DX8
+#include <windows.h>               /* QueryPerformanceCounter (PC twin build) */
+#else
+#include <xtl.h>                   /* QueryPerformanceCounter (RXDK) */
+#endif
 #include "spu_config.h"            /* SPUConfig spu_config (no plugins.h dep) */
 #include "xbox_gui_settings.h"     /* g_gui_settings (front-end Audio choices) */
 
@@ -36,7 +41,22 @@ unsigned short (*SPU_readRegister)(unsigned long, unsigned int)            = SPU
 void           (*SPU_writeRegister)(unsigned long, unsigned short, unsigned int) = SPUwriteRegister;
 void           (*SPU_readDMAMem)(unsigned short *, int, unsigned int)      = SPUreadDMAMem;
 void           (*SPU_writeDMAMem)(unsigned short *, int, unsigned int)     = SPUwriteDMAMem;
-void           (*SPU_async)(unsigned int, unsigned int)                    = SPUasync;
+/* PHASE 0 PROBE: time the software SPU per-frame work (dfsound's 24-voice mix +
+ * reverb + output feed) so the overlay can show what a hardware SPU would offload.
+ * SPU_async is what psxcounters calls each frame; wrap it and accumulate us/frame.
+ * g_spu_us_frame is read + reset by the present path (xbox_gpu_dx8.cpp). */
+unsigned g_spu_us_frame;
+static long long s_spu_qpf;
+static void SPUasync_timed(unsigned int cycle, unsigned int flags)
+{
+	LARGE_INTEGER a, b;
+	if (!s_spu_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_spu_qpf = f.QuadPart ? f.QuadPart : 1; }
+	QueryPerformanceCounter(&a);
+	SPUasync(cycle, flags);
+	QueryPerformanceCounter(&b);
+	g_spu_us_frame += (unsigned)((b.QuadPart - a.QuadPart) * 1000000 / s_spu_qpf);
+}
+void           (*SPU_async)(unsigned int, unsigned int)                    = SPUasync_timed;
 void           (*SPU_playADPCMchannel)(struct xa_decode *, unsigned int, int) = SPUplayADPCMchannel;
 int            (*SPU_playCDDAchannel)(short *, int, unsigned int, int)     = SPUplayCDDAchannel;
 void           (*SPU_setCDvol)(unsigned char, unsigned char, unsigned char,
