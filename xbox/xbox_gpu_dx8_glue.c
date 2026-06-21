@@ -631,13 +631,13 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
 	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
-#ifdef PC_DX8
 	/* mirror the VRAM write (upload / VRAM-to-VRAM copy) into the VRAM-RT so
-	 * framebuffer-feedback reads of uploaded content are correct (M3b). */
+	 * framebuffer-feedback reads of uploaded content are correct. Shared PC + NV2A. */
 	if (gpu.vram && w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512) {
 		extern void xbox_dx8_rt_upload(int, int, int, int, const unsigned short *);
 		xbox_dx8_rt_upload(x, y, w, h, (const unsigned short *)gpu.vram + y * 1024 + x);
 	}
+#ifdef PC_DX8
 	{
 		/* display-region writes (the loader's 2D image upload) are rare and exactly
 		 * what we're hunting -> always log them; the F11 toggle adds the verbose
@@ -783,9 +783,9 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #ifdef PC_DX8
 			if (g_feedlog) { printf("[feed] FILL raw=(%d,%d %dx%d) color=%06x disp=(%d,%d %dx%d)\n",
 			                        fx, fy, fw, fh, c & 0xffffff, g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
-			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
-			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT */
 #endif
+			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
+			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
 			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
 			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
@@ -915,17 +915,17 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 
 		default:
-#ifdef PC_DX8
 			if (cmd >= 0x80 && cmd <= 0x9f) {   /* VRAM-to-VRAM copy: mirror on the RT (rendered content) */
 				extern void xbox_dx8_rt_copy(int, int, int, int, int, int);
 				int csx = p[1] & 0x3ff, csy = (p[1] >> 16) & 0x1ff;
 				int cdx = p[2] & 0x3ff, cdy = (p[2] >> 16) & 0x1ff;
 				int cw = ((p[3] - 1) & 0x3ff) + 1, ch = (((p[3] >> 16) - 1) & 0x1ff) + 1;
+#ifdef PC_DX8
 				if (g_feedlog) { printf("[fb] COPY src=(%d,%d) dst=(%d,%d) %dx%d\n", csx, csy, cdx, cdy, cw, ch); fflush(stdout); }
+#endif
 				xbox_dx8_rt_copy(csx, csy, cdx, cdy, cw, ch);
 				goto done;
 			}
-#endif
 			if (cmd >= 0x80 && cmd <= 0xdf)   /* VRAM transfers: gpulib handles */
 				goto done;
 			break;   /* lines (0x40-0x5f) etc.: skipped in phase 1 */
