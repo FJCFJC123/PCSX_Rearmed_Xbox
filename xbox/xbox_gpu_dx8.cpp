@@ -79,6 +79,41 @@ static int g_scene;
 static IDirect3DTexture8 *g_comp_tex;
 static IDirect3DSurface8 *g_comp;
 
+/* ===================== hybrid VRAM-RT (NV2A port of the PC path) ============
+ * A PRIVATE 1024x512 X1R5G5B5 render target that mirrors PS1 VRAM (rendered
+ * geometry + fills + uploads + copies) in native VRAM coords, so framebuffer-
+ * FEEDBACK texture reads sample rendered content instead of stale gpu.vram.
+ * NV2A specifics vs the PC D3D9 twin: LIN format (row-major render+sample),
+ * LIN textures sample with TEXEL UVs (0..w, not normalized), CopyRects instead
+ * of StretchRect. g_frt_copy is the snapshot/copy intermediate (a surface can't
+ * be both CopyRects src and dst, nor the active render target). */
+static IDirect3DTexture8 *g_frt;          /* the VRAM-RT (X1R5G5B5, 1MB) */
+static IDirect3DSurface8 *g_frt_surf;
+static IDirect3DTexture8 *g_frt_copy;     /* snapshot intermediate for RT->RT (1MB) */
+static IDirect3DSurface8 *g_frt_copy_surf;
+#define FVF_RT (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)   /* native-coord RT pass (ortho, XYZ) */
+struct RTV { float x, y, z; DWORD color; float u, v; };
+
+/* ordered RT command stream: type 0 = geometry, 1 = fill, 2 = upload, 4 = feedback
+ * write-back. Geometry carries texkind (0 flat / 1 16bpp / 2 paletted) + slot +
+ * palslot (NV2A paletted path is active, unlike the PC twin). */
+#define RT_VTX   16384
+#define RT_CMD   2048
+#define RT_UPBUF (1024 * 1024)
+static RTV g_rtv[RT_VTX];
+static int g_rtn;
+static struct { int type, start, count, texkind, slot, palslot, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
+static int g_rtcmdn;
+static unsigned short g_rt_upbuf[RT_UPBUF];   /* one frame of upload pixels (X1R5G5B5) */
+static int g_rt_upn;
+
+/* 32px dirty-region grid over the 1024x512 RT: a cell is "rendered" once geometry
+ * or a fill wrote it -> the glue tells framebuffer-feedback reads from plain
+ * uploaded-texture reads. */
+#define RT_CW 32
+#define RT_CH 16
+static unsigned char g_rt_dirty[RT_CW * RT_CH];
+
 
 /* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
  * frustum clipping. Pre-transformed XYZRHW only gets guard-band clipping, which
@@ -216,6 +251,10 @@ extern "C" void xbox_dx8_shutdown(void)
 	}
 	if (g_comp) { g_comp->Release(); g_comp = 0; }
 	if (g_comp_tex) { g_comp_tex->Release(); g_comp_tex = 0; }
+	if (g_frt_surf) { g_frt_surf->Release(); g_frt_surf = 0; }
+	if (g_frt) { g_frt->Release(); g_frt = 0; }
+	if (g_frt_copy_surf) { g_frt_copy_surf->Release(); g_frt_copy_surf = 0; }
+	if (g_frt_copy) { g_frt_copy->Release(); g_frt_copy = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -516,6 +555,24 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_LIN_A1R5G5B5,
 	                     D3DPOOL_DEFAULT, &g_vram_tex);   /* VRAM background (1MB, low) */
+
+	/* hybrid VRAM-RT: private X1R5G5B5 render target (=PS1 1555; A1R5G5B5 hangs the
+	 * NV2A per the RTT spike) + a same-format copy intermediate. LIN so it renders +
+	 * samples row-major (texel UVs), like g_comp/g_vram_tex. */
+	if (SUCCEEDED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_X1R5G5B5,
+	                                   D3DPOOL_DEFAULT, &g_frt)) && g_frt)
+		g_frt->GetSurfaceLevel(0, &g_frt_surf);
+	if (SUCCEEDED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_X1R5G5B5,
+	                                   D3DPOOL_DEFAULT, &g_frt_copy)) && g_frt_copy)
+		g_frt_copy->GetSurfaceLevel(0, &g_frt_copy_surf);
+	if (g_frt_surf) {   /* init the persistent RT to black (never blanket-cleared after this) */
+		IDirect3DSurface8 *bb = 0;
+		if (SUCCEEDED(g_dev->GetRenderTarget(&bb)) && bb) {
+			g_dev->SetRenderTarget(g_frt_surf, NULL);
+			g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+			g_dev->SetRenderTarget(bb, NULL); bb->Release();
+		}
+	}
 }
 
 /* upload the displayed VRAM region (already A1R5G5B5) and draw it as a full-screen
