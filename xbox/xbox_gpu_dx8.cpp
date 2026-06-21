@@ -114,6 +114,41 @@ static int g_rt_upn;
 #define RT_CH 16
 static unsigned char g_rt_dirty[RT_CW * RT_CH];
 
+static void rt_mark_dirty(int x0, int y0, int x1, int y1)
+{
+	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++) g_rt_dirty[cy * RT_CW + cx] = 1;
+}
+
+extern "C" int xbox_dx8_region_rendered(int x, int y, int w, int h)
+{
+	int cx0 = x / 32, cy0 = y / 32, cx1 = (x + w - 1) / 32, cy1 = (y + h - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++)
+		if (g_rt_dirty[cy * RT_CW + cx]) return 1;
+	return 0;
+}
+
+/* push a geometry run into the RT command stream (merge contiguous same-state runs) */
+static void rt_push_cmd(int texkind, int slot, int palslot, int blend, int start, int count)
+{
+	if (g_rtcmdn > 0) {
+		int k = g_rtcmdn - 1;
+		if (g_rtcmd[k].type == 0 && g_rtcmd[k].texkind == texkind && g_rtcmd[k].slot == slot &&
+		    g_rtcmd[k].palslot == palslot && g_rtcmd[k].blend == blend &&
+		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
+	}
+	if (g_rtcmdn < RT_CMD) {
+		g_rtcmd[g_rtcmdn].type = 0; g_rtcmd[g_rtcmdn].texkind = texkind;
+		g_rtcmd[g_rtcmdn].slot = slot; g_rtcmd[g_rtcmdn].palslot = palslot;
+		g_rtcmd[g_rtcmdn].blend = blend; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = count; g_rtcmdn++;
+	}
+}
+
 
 /* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
  * frustum clipping. Pre-transformed XYZRHW only gets guard-band clipping, which
@@ -196,6 +231,19 @@ static void set_ortho(void)
 	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 	D3DMATRIX proj = { 2.0f/(float)g_fb_w, 0, 0, 0,
 	                   0, -2.0f/(float)g_fb_h, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* ortho for the VRAM-RT pass: native VRAM space [0,1024]x[0,512] -> clip */
+static void set_rt_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/1024.0f, 0, 0, 0,
+	                   0, -2.0f/512.0f, 0, 0,
 	                   0, 0, 1, 0,
 	                   -1.0f, 1.0f, 0.0f, 1.0f };
 	g_dev->SetTransform(D3DTS_WORLD, &id);
@@ -464,6 +512,16 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
 	}
+	/* mirror into the VRAM-RT (native coords, flat) + mark rendered */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(0, -1, -1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
 }
 
 static void create_low_pool(int n)   /* normal D3D textures (low RAM) */
@@ -700,6 +758,16 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
 	}
+	/* mirror into the VRAM-RT (native coords, 16bpp; texel UVs same as the display) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(1, slot, -1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
 }
 
 extern "C" int xbox_dx8_idx_slots(void) { return g_idxpool_n; }
@@ -745,6 +813,16 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
+	}
+	/* mirror into the VRAM-RT (native coords, paletted: P8 index + CLUT) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(2, idxslot, palslot, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 	}
 }
 
@@ -1073,6 +1151,67 @@ static void present_comp_quad(void)
 	invalidate_state_cache();
 }
 
+/* DEBUG (NV-B2 validation): present the whole 1024x512 VRAM-RT instead of g_comp,
+ * so we can SEE the rendered mirror on hardware (the PC F8 view's Xbox twin). */
+static int g_show_rt = 1;   /* TODO flip to 0 once validated / wire to a GUI toggle */
+extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_rt = on; }
+static void present_rt_quad(void)
+{
+	DXVT q[6];
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	int i;
+	if (!g_frt) { present_comp_quad(); return; }
+	q[0].x = 0; q[0].y = 0; q[0].u = 0;    q[0].v = 0;       /* LIN -> texel UVs over the full RT */
+	q[1].x = W; q[1].y = 0; q[1].u = 1024; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = 1024; q[2].v = 512;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0;    q[5].v = 512;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_frt);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
+/* replay the frame's accumulated native-coord geometry into the private VRAM-RT.
+ * NV-B2: geometry only, clears each frame (NV-B3 makes it persistent + adds fills). */
+static void rt_flush(void)
+{
+	int i;
+	if (!g_frt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; return; }
+	g_dev->SetRenderTarget(g_frt_surf, NULL);
+	g_dev->BeginScene();
+	g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+	set_rt_ortho();
+	g_dev->SetVertexShader(FVF_RT);
+	for (i = 0; i < g_rtcmdn; i++) {
+		int tk = g_rtcmd[i].texkind;
+		apply_blend(g_rtcmd[i].blend);
+		if (tk == 0) {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTexture(0, NULL);
+		} else {
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+			if (tk == 2) { g_dev->SetPalette(0, g_palpool[g_rtcmd[i].palslot]); g_dev->SetTexture(0, g_idxpool[g_rtcmd[i].slot]); }
+			else         { g_dev->SetTexture(0, g_texpool[g_rtcmd[i].slot]); }
+		}
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+	}
+	g_dev->EndScene();
+	g_dev->SetRenderTarget(g_comp, NULL);   /* restore display RT */
+	set_ortho();                            /* restore screen projection (XYZ geometry next frame) */
+	invalidate_state_cache();
+	g_rtn = 0; g_rtcmdn = 0;
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -1109,6 +1248,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
+	rt_flush();   /* mirror this frame's geometry into the VRAM-RT (its own scene on g_frt) */
 	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
 	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
 	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
@@ -1122,7 +1262,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
 				g_dev->SetRenderTarget(bb, NULL);
 				g_dev->BeginScene();
-				present_comp_quad();
+				if (g_show_rt) present_rt_quad();   /* NV-B2 validation: show the VRAM-RT */
+				else           present_comp_quad();
 				g_dev->EndScene();
 				bb->Release();
 			}
