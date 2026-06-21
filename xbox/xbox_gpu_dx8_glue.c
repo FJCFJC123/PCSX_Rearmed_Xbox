@@ -575,12 +575,16 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
 		float ru0 = (bx + u + 0.5f) * (1.0f/1024.0f), rv0 = (by + v + 0.5f) * (1.0f/512.0f);
 		float ru1 = (bx + u + w - 0.5f) * (1.0f/1024.0f), rv1 = (by + v + h - 0.5f) * (1.0f/512.0f);
+		/* native dest corners (raw + E5 offset) so the feedback WRITE-BACK lands at the
+		 * right VRAM page -- this is the bg composite that populates the back buffer. */
+		float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);
+		float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
 		int j;
-		q[0].x = x0; q[0].y = y0; q[0].u = ru0; q[0].v = rv0;
-		q[1].x = x1; q[1].y = y0; q[1].u = ru1; q[1].v = rv0;
-		q[2].x = x1; q[2].y = y1; q[2].u = ru1; q[2].v = rv1;
+		q[0].x = x0; q[0].y = y0; q[0].u = ru0; q[0].v = rv0; q[0].nx = nx0; q[0].ny = ny0;
+		q[1].x = x1; q[1].y = y0; q[1].u = ru1; q[1].v = rv0; q[1].nx = nx1; q[1].ny = ny0;
+		q[2].x = x1; q[2].y = y1; q[2].u = ru1; q[2].v = rv1; q[2].nx = nx1; q[2].ny = ny1;
 		q[3] = q[0]; q[4] = q[2];
-		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1;
+		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1; q[5].nx = nx0; q[5].ny = ny1;
 		for (j = 0; j < 6; j++) { q[j].color = d; q[j].w = 1.0f; }
 		if (g_feedlog) { printf("[fb] SPR scr=(%.0f,%.0f %.0fx%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
 		                        x0, y0, x1 - x0, y1 - y0, ru0, rv0, ru1, rv1, bx, by, g_cur_blend); fflush(stdout); }
