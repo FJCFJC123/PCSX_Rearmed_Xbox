@@ -360,7 +360,19 @@ static int g_idxpool_n;
  * under the ~384 object-resource limit that froze the 64MB console. */
 #define PAL_POOL_N 320
 static D3DPalette *g_palpool[PAL_POOL_N];
+static unsigned char g_palsize[PAL_POOL_N];   /* current D3DPALETTESIZE per slot (size-aware palettes) */
 static int g_palpool_n;
+
+/* NV2A loads palettes proportional to size (256->128clk ... 32->16clk). PS1 4-bit
+ * CLUTs need only 16 colors, so a D3DPALETTE_32 is an 8x cheaper HW load than P256.
+ * D3DPALETTESIZE is fixed at CreatePalette time -> we size the slot to the fill. */
+static D3DPALETTESIZE pal_size_for(int ncol)
+{
+	if (ncol <= 32)  return D3DPALETTE_32;
+	if (ncol <= 64)  return D3DPALETTE_64;
+	if (ncol <= 128) return D3DPALETTE_128;
+	return D3DPALETTE_256;
+}
 
 /* the displayed VRAM region, shown as the frame background for image-only frames
  * (loading screens / logos the game uploads to VRAM but never draws as polys). */
@@ -593,7 +605,9 @@ static void create_pal_pool(int n)
 {
 	int i;
 	for (i = 0; i < n; i++) {
-		if (FAILED(g_dev->CreatePalette(D3DPALETTE_256, &g_palpool[i]))) break;
+		/* start small: 4-bit is the common PS1 case; pal_update grows a slot to P256 on demand */
+		if (FAILED(g_dev->CreatePalette(D3DPALETTE_32, &g_palpool[i]))) break;
+		g_palsize[i] = (unsigned char)D3DPALETTE_32;
 		g_palpool_n = i + 1;
 	}
 }
@@ -832,8 +846,19 @@ extern "C" void xbox_dx8_pal_update(int palslot, const unsigned int *pal_argb, i
 {
 	D3DCOLOR *pe;
 	int i;
+	D3DPALETTESIZE want;
 	if (palslot < 0 || palslot >= g_palpool_n) return;
 	if (g_bmode == 1 && g_btexkind == 1 && g_bpal == palslot) flush_batch();  /* palette in flight */
+	/* size-aware: resize the slot's palette object to fit ncol (4-bit -> P32 = 8x cheaper load).
+	 * The glue's in-frame eviction guard + the flush above ensure this slot isn't mid-draw,
+	 * so the Release is not on an in-flight resource (avoids the NV2A in-use-release hazard). */
+	want = pal_size_for(ncol);
+	if ((D3DPALETTESIZE)g_palsize[palslot] != want) {
+		if (g_applied_pal == g_palpool[palslot]) { g_dev->SetPalette(0, NULL); g_applied_pal = NULL; }
+		if (g_palpool[palslot]) g_palpool[palslot]->Release();
+		if (FAILED(g_dev->CreatePalette(want, &g_palpool[palslot]))) { g_palpool[palslot] = NULL; return; }
+		g_palsize[palslot] = (unsigned char)want;
+	}
 	if (SUCCEEDED(g_palpool[palslot]->Lock(&pe, 0))) {
 		for (i = 0; i < ncol; i++) pe[i] = pal_argb[i];
 		g_palpool[palslot]->Unlock();
