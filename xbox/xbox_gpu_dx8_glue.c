@@ -302,9 +302,11 @@ static unsigned short conv15(unsigned short t)
 #define TCACHE_MAX   512
 #define ICACHE_MAX   384
 #define PCACHE_MAX   320   /* palette CACHE size (cross-frame, for camera-revisit hits) */
-#define PAL_MAX_BINDS 192  /* per-frame distinct-palette BIND ceiling (under the ~256 NV2A
-                            * freeze) -- independent of the cache so a big cache can't bind
-                            * >192/frame; the 193rd distinct palette this frame -> 16bpp */
+#define PAL_MAX_BINDS 320  /* per-frame distinct-palette BIND ceiling. Raised 192->320 (= cache
+                            * size) now that main.cpp enlarges the GPU push-buffer to 2MB before
+                            * CreateDevice: the old "~256 freeze" was push-buffer exhaustion, not a
+                            * palette-HW wall (palette-research.md). Cheaper P32 loads (size-aware
+                            * palettes) make the extra binds affordable; fewer overflows into 16bpp. */
 #define TEX_PALETTED 0x40000000
 #define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
                                    * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
