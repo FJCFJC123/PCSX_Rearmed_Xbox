@@ -816,22 +816,31 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 	if (g_bmode != 1 || g_btexkind != 0 || g_bslot != slot || g_bblend != blend) flush_batch();
 	if (g_bn + nv > BATCH_VTX) flush_batch();             /* batch full */
 	g_bmode = 1; g_btexkind = 0; g_bslot = slot; g_bblend = blend;
-	for (i = 0; i < nv; i++) {
-		DXVT *o = &g_btex[g_bn++];
-		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
-		o->color = v[i].color;
-		o->u = v[i].u; o->v = v[i].v;
-	}
-	/* mirror into the VRAM-RT (native coords, 16bpp; texel UVs same as the display) */
 	if (g_rt_record && g_rtn + nv <= RT_VTX) {
-		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
-			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
-			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
-			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		/* MERGED pass: read each source vert ONCE, write both the screen batch (g_btex)
+		 * and the native-coord RT mirror (g_rtv) + accumulate the dirty bbox. Avoids a
+		 * 2nd streaming pass over the fat dx8_tvert. */
+		int start = g_rtn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (i = 0; i < nv; i++) {
+			DXVT *o = &g_btex[g_bn++];
+			RTV  *r = &g_rtv[g_rtn++];
+			float nx = v[i].nx, ny = v[i].ny, vu = v[i].u, vv = v[i].v; DWORD c = v[i].color;
+			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
+			o->color = c; o->u = vu; o->v = vv;
+			r->x = nx; r->y = ny; r->z = 0.0f; r->color = c; r->u = vu; r->v = vv;
+			if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
+			if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
+		}
 		rt_push_cmd(1, slot, -1, blend, start, nv);
 		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	} else {   /* recording off (diag) or RT buffer full: screen batch only */
+		for (i = 0; i < nv; i++) {
+			DXVT *o = &g_btex[g_bn++];
+			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
+		}
 	}
 }
 
@@ -883,22 +892,29 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 	if (g_bmode != 1 || g_btexkind != 1 || g_bslot != idxslot || g_bpal != palslot || g_bblend != blend) flush_batch();
 	if (g_bn + nv > BATCH_VTX) flush_batch();
 	g_bmode = 1; g_btexkind = 1; g_bslot = idxslot; g_bpal = palslot; g_bblend = blend;
-	for (i = 0; i < nv; i++) {
-		DXVT *o = &g_btex[g_bn++];
-		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
-		o->color = v[i].color;
-		o->u = v[i].u; o->v = v[i].v;
-	}
-	/* mirror into the VRAM-RT (native coords, paletted: P8 index + CLUT) */
 	if (g_rt_record && g_rtn + nv <= RT_VTX) {
-		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
-			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
-			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
-			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		/* MERGED: one pass feeds both the screen batch and the native-coord RT mirror */
+		int start = g_rtn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (i = 0; i < nv; i++) {
+			DXVT *o = &g_btex[g_bn++];
+			RTV  *r = &g_rtv[g_rtn++];
+			float nx = v[i].nx, ny = v[i].ny, vu = v[i].u, vv = v[i].v; DWORD c = v[i].color;
+			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
+			o->color = c; o->u = vu; o->v = vv;
+			r->x = nx; r->y = ny; r->z = 0.0f; r->color = c; r->u = vu; r->v = vv;
+			if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
+			if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
+		}
 		rt_push_cmd(2, idxslot, palslot, blend, start, nv);
 		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	} else {   /* recording off (diag) or RT buffer full: screen batch only */
+		for (i = 0; i < nv; i++) {
+			DXVT *o = &g_btex[g_bn++];
+			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
+		}
 	}
 }
 
