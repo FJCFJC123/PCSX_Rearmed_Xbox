@@ -66,11 +66,19 @@ void CALLBACK SPUwriteDMAMem(unsigned short *pusPSXMem, int iSize,
  unsigned int cycles)
 {
  unsigned int addr = spu.spuAddr, irq_addr = regAreaGet(H_SPUirqAddr) << 3;
+ unsigned int wstart = addr;
  int i, irq_after;
- 
+
  do_samples_if_needed(cycles + iSize*2 * 4, 1, 2);
  irq_after = (irq_addr - addr) & 0x7ffff;
  spu.bMemDirty = 1;
+
+ {   // hardware-SPU: streaming voices whose source is overwritten -> back to software
+  extern int xbox_hwspu_enabled;
+  extern void xbox_hwspu_ram_written(unsigned int, unsigned int);
+  if (xbox_hwspu_enabled)
+   xbox_hwspu_ram_written(wstart, (unsigned int)iSize * 2);
+ }
 
  if (addr + iSize*2 < 0x80000)
  {

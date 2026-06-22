@@ -26,6 +26,7 @@ typedef struct {
 	int xa_pitch;     /* 0/1 */
 	int xa_audio;     /* 0/1 (-> Config.Xa, inverted) */
 	int cd_audio;     /* 0/1 (-> Config.Cdda, inverted) */
+	int hw_spu;       /* 0/1 hardware-SPU prototype (-> xbox_hwspu_enabled) */
 	/* xbox */
 	int master_clock; /* 0 = wall-clock, 1 = audio-driven (-> xbox_frametime_set_enabled) */
 	int diag_overlay; /* 0/1 (-> xbox_dx8_overlay) */

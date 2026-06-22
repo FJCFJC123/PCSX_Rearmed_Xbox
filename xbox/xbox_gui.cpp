@@ -151,6 +151,7 @@ static setrow aud_rows[] = {
 	{ "XA Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "CD Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "XA Pitch",      ROW_CHOICE, onoff_v, 2, 0, 0 },
+	{ "HW SPU",        ROW_CHOICE, onoff_v, 2, 0, 0 },   /* hardware-SPU prototype (branch hard-spu) */
 };
 static setrow xbox_rows[] = {
 	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
@@ -169,7 +170,7 @@ struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
 	{ "Video Settings",  vid_rows,  7 },
-	{ "Audio Settings",  aud_rows,  6 },
+	{ "Audio Settings",  aud_rows,  7 },
 	{ "Xbox Settings",   xbox_rows, 4 },
 	{ "Directory Setup", dir_rows,  5 },
 };
@@ -264,6 +265,7 @@ static void gui_load_settings(void)
 	aud_rows[3].val = clampi(g_gui_settings.xa_audio,   0, 1);
 	aud_rows[4].val = clampi(g_gui_settings.cd_audio,   0, 1);
 	aud_rows[5].val = clampi(g_gui_settings.xa_pitch,   0, 1);
+	aud_rows[6].val = clampi(g_gui_settings.hw_spu,     0, 1);
 	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
 	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
@@ -298,6 +300,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.xa_audio   = aud_rows[3].val;   /* XA Audio */
 	g_gui_settings.cd_audio   = aud_rows[4].val;   /* CD Audio */
 	g_gui_settings.xa_pitch   = aud_rows[5].val;   /* XA Pitch */
+	g_gui_settings.hw_spu     = aud_rows[6].val;   /* HW SPU prototype */
 	g_gui_settings.master_clock = xbox_rows[0].val;
 	g_gui_settings.diag_overlay = xbox_rows[1].val;
 	g_gui_settings.chd_live     = xbox_rows[2].val;

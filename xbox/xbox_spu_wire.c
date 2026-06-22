@@ -58,10 +58,12 @@ void xbox_spu_wire(void)
 
 	/* front-end overrides (Audio category) */
 	if (g_gui_settings.valid) {
+		extern int xbox_hwspu_enabled;     /* hardware-SPU prototype (branch hard-spu) */
 		spu_config.iVolume           = g_gui_settings.volume * 1024 / 100;
 		spu_config.iUseReverb        = g_gui_settings.reverb;
 		spu_config.iUseInterpolation = g_gui_settings.interp;
 		spu_config.iXAPitch          = g_gui_settings.xa_pitch;
+		xbox_hwspu_enabled           = g_gui_settings.hw_spu;
 	}
 
 	SPUinit();
