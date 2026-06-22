@@ -11,7 +11,14 @@
  * layout cdriso's own CHD reader assumes -- and the .cue lists each track at its
  * cumulative MSF offset (pregaps emitted as PREGAP so cdriso synthesises them).
  */
+/* Win32 API source for both targets: <xtl.h> on Xbox (RXDK), <windows.h> on the
+ * PC D3D9 debug build (PC_DX8). Only xbox_chd_open_win32() is used on PC (the live
+ * cdriso CHD path); the extract/slot/serial helpers are Xbox-only but still build. */
+#ifdef PC_DX8
+#include <windows.h>
+#else
 #include <xtl.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -20,7 +27,13 @@
 #define CHD_RAW  2352            /* CD_MAX_SECTOR_DATA */
 #define CHD_FRM  2448            /* 2352 data + 96 subcode = CD_FRAME_SIZE */
 
+#ifdef PC_DX8
+/* The PC frontend reads CHDs live and never pre-extracts, so the GUI popup is
+ * absent here -- stub it so xbox_chd_extract() still links. */
+static void xbox_gui_preload_progress(const char *game, int pct) { (void)game; (void)pct; }
+#else
 extern void xbox_gui_preload_progress(const char *game, int pct);  /* popup (xbox_gui.cpp) */
+#endif
 
 /* ---- Win32-backed core_file (bypasses libchdr's stdio path) ---- */
 static uint64_t cf_size(struct chd_core_file *f)
