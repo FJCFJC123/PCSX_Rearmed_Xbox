@@ -101,6 +101,12 @@ struct RTV { float x, y, z; DWORD color; float u, v; };
 #define RT_CMD   2048
 #define RT_UPBUF (1024 * 1024)
 static int g_rtn;   /* (legacy: g_rtv removed -- the RT now replays g_btex/g_bflat) */
+/* RTF gate: the RT geometry replay (rt_flush's 2nd full render) is the FPS lever -- it's
+ * only NEEDED on frames that read VRAM back (feedback/loaders). Set when the glue routes a
+ * feedback/VRAM read through draw_tris_fb this frame; if clear at present, skip replaying
+ * geometry into the RT (gameplay) -- recording is free (it's the screen buffer), so this is
+ * safe (the old gate broke because it gated RECORDING, before feedback was detectable). */
+static int g_frame_feedback;
 static struct { int type, start, count, texkind, slot, palslot, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
 static int g_rtcmdn;
 static unsigned short g_rt_upbuf[RT_UPBUF];   /* one frame of upload pixels (X1R5G5B5) */
@@ -972,6 +978,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 {
 	int i, nv = ntris * 3;
 	if (!g_dev || !g_scene || ntris <= 0 || !g_frt) return;
+	g_frame_feedback = 1;   /* this frame reads VRAM back -> the RT geometry replay IS needed */
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 1 || g_btexkind != 2 || g_bblend != blend) flush_batch();
 	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
@@ -1603,11 +1610,19 @@ extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
 
 /* replay the frame's accumulated VRAM writes (geometry + fills + uploads) into the
  * persistent private VRAM-RT, in command order. */
-static void rt_flush(void)
+static void rt_flush(int replay_geom)
 {
 	int i;
 	DWORD cur_vs = 0;   /* track the bound RT shader to avoid redundant SetVertexShader */
 	if (!g_frt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+	/* RTF gate: when this frame did no VRAM read-back, the geometry replay (the expensive 2nd
+	 * render = the FPS lever) is unneeded. Still apply fills/uploads (persistent VRAM content
+	 * that a LATER frame may read); if there are none either, skip the whole pass + RT switch. */
+	if (!replay_geom) {
+		int has_persist = 0;
+		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 1 || g_rtcmd[i].type == 2) { has_persist = 1; break; }
+		if (!has_persist) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+	}
 	/* pre-pass: stage all upload pixels into g_vram_tex once (avoids locking a DEFAULT
 	 * texture mid render-loop). Overlapping same-region uploads resolve last-wins. */
 	{
@@ -1683,6 +1698,7 @@ static void rt_flush(void)
 		} else {                               /* geometry: replay the screen accumulator at native coords */
 			int tk = g_rtcmd[i].texkind;
 			DWORD want = (tk == 0) ? g_rt_vs_flat : g_rt_vs_tex;
+			if (!replay_geom) continue;        /* RTF gate: gameplay frame -> skip the geometry replay */
 			if (cur_vs != want) { g_dev->SetVertexShader(want); cur_vs = want; }
 			apply_blend(g_rtcmd[i].blend);
 			if (tk == 0) {
@@ -1746,10 +1762,11 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	{   /* time the 2nd VRAM-RT geometry pass (RTF) -- the ungated cost we're profiling */
 		LARGE_INTEGER ra, rb;
 		QueryPerformanceCounter(&ra);
-		rt_flush();   /* mirror this frame's geometry into the VRAM-RT (its own scene on g_frt) */
+		rt_flush(g_frame_feedback);   /* RTF gate: replay geometry into the RT only on feedback frames */
 		QueryPerformanceCounter(&rb);
 		g_rtf_us = (unsigned)((rb.QuadPart - ra.QuadPart) * 1000000 / s_qpf);
 	}
+	g_frame_feedback = 0;   /* reset for the next frame */
 	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
 	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
 	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
