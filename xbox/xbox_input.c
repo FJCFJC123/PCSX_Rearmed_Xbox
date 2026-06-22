@@ -25,7 +25,8 @@
  * frame counter) so it's robust to the game's pad-poll rate. */
 #define RESET_COMBO_HOLD_MS 1000
 extern void xbox_soft_reset(void);        /* xbox_paths.c */
-extern void xbox_dx8_overlay_cycle(void); /* xbox_gpu_dx8.cpp: off->perf->memory */
+extern void xbox_dx8_overlay_cycle(void);     /* xbox_gpu_dx8.cpp: off->perf->memory */
+extern void xbox_dx8_rt_record_toggle(void);  /* xbox_gpu_dx8.cpp: DIAG toggle VRAM-RT recording */
 int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
 unsigned g_pad_reads;                /* DIAG: PAD1_readPort calls this frame (overlay PAD row); reset by present */
 
@@ -100,6 +101,18 @@ static void read_gamepad(struct PadDataS *pad)
 		int down = (w & XINPUT_GAMEPAD_LEFT_THUMB) && (w & XINPUT_GAMEPAD_RIGHT_THUMB);
 		if (down && !was_down) xbox_dx8_overlay_cycle();
 		was_down = down;
+	}
+
+	/* DIAG combo: Back + White + Black (edge) -> toggle VRAM-RT recording, to measure
+	 * how much of GEO is hybrid overhead. 3 buttons so it won't fire by accident; while
+	 * OFF, framebuffer-feedback (loaders) breaks -- it's a measurement tool. */
+	{
+		static int rec_was;
+		int rec_down = (w & XINPUT_GAMEPAD_BACK)
+		            && a[XINPUT_GAMEPAD_WHITE] > ANALOG_THRESH
+		            && a[XINPUT_GAMEPAD_BLACK] > ANALOG_THRESH;
+		if (rec_down && !rec_was) xbox_dx8_rt_record_toggle();
+		rec_was = rec_down;
 	}
 
 #define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)
