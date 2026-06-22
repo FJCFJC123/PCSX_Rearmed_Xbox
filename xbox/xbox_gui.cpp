@@ -767,6 +767,19 @@ static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i >
 extern "C" IDirect3DTexture8     *xbox_gui_font_tex(void) { return g_tx_font.t; }
 extern "C" const unsigned short  *xbox_gui_font_adv(void) { return g_af_adv; }
 
+/* total bytes of the loaded GUI textures (A8R8G8B8, 4B/texel) for the memory overlay.
+ * These persist the whole session (never released), so they're a real budget tenant. */
+extern "C" unsigned xbox_gui_vram_bytes(void)
+{
+	guitex *all[] = { &g_tx_outer, &g_tx_filter, &g_tx_filter_h, &g_tx_cover,
+	                  &g_tx_dir, &g_tx_dir_h, &g_tx_title, &g_tx_font,
+	                  &g_tx_btn[0], &g_tx_btn[1], &g_tx_btn[2], &g_cover_img };
+	unsigned b = 0; int i;
+	for (i = 0; i < (int)(sizeof(all)/sizeof(all[0])); i++)
+		if (all[i]->t) b += (unsigned)all[i]->w * (unsigned)all[i]->h * 4u;
+	return b;
+}
+
 /* total pixel width of string s at the given height (integer math: the RXDK runtime
  * has no __ftol2_sse, so we avoid float->int casts entirely) */
 static int af_width(const char *s, unsigned height)
