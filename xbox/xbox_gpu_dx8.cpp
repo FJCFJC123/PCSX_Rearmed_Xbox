@@ -1295,12 +1295,16 @@ static void draw_mem_overlay(void)
 	int h  = 9 * S;            /* body cap height */
 	int rh = 12 * S;           /* row pitch */
 	int th = 12 * S;           /* title height */
-	int valoff = h * 4;        /* value column offset */
+	int valoff = h * 4;        /* value column offset from the label */
 	int mx = g_img_w / 40, my = g_img_h / 40;
 	int px = g_img_x + mx, py = g_img_y + my;
 	int x  = px + 4 * S, y;
-	int bw = 12 * S;                                   /* bank-bar width */
-	int panel_w = h*9 + 8*S + bw, panel_h = th + 8*S + 16*rh;
+	int lx = x + h + 3*S;      /* label column (leaves a swatch column at x) */
+	int vx = lx + valoff;      /* value column */
+	int bw = 12 * S;           /* bank-bar width */
+	int bx = vx + h*3 + 6*S;   /* bar column (right of the values) */
+	int cat_y0 = py + 6*S + th + 4*S + 3*rh + 3*S;   /* first category row Y */
+	int panel_w = (bx + bw + 4*S) - px, panel_h = th + 8*S + 16*rh;
 	char num[16];
 	unsigned total, freeb, used, sys, sum;
 	int upper = g_tex_upper;
@@ -1329,7 +1333,6 @@ static void draw_mem_overlay(void)
 	/* vertical bank bar: SIZE-proportional stack of the categories + a FREE band
 	 * (green) at the bottom, scaled to total RAM. NOT a physical address map. */
 	{
-		int bx = px + h*9 + 6*S;
 		int by = py + th + 12*S;
 		int bh = 15 * rh;
 		int i, n = 12;
@@ -1353,6 +1356,14 @@ static void draw_mem_overlay(void)
 			int y0 = by + (int)(((unsigned long long)used * (unsigned)bh) / total);
 			if (by + bh > y0) ov_rect((float)bx, (float)y0, (float)bw, (float)(by + bh - y0), COL_FREE);
 		}
+		/* 64MB divider = the two theoretical banks (only on 128MB; on 64MB the bar IS one bank) */
+		if (total > (96u<<20)) {
+			int yd = by + (int)(((unsigned long long)(64u<<20) * (unsigned)bh) / total);
+			ov_rect((float)(bx - 2*S), (float)yd, (float)(bw + 4*S), (float)S, 0xffffffff);
+		}
+		/* colour index: a swatch per category row, matching its bar segment */
+		for (i = 0; i < n; i++)
+			ov_rect((float)x, (float)(cat_y0 + i*rh), (float)h, (float)h, seg[i].c);
 	}
 	ov_flush();
 
@@ -1360,12 +1371,12 @@ static void draw_mem_overlay(void)
 	y = py + 6 * S;
 	otext(x, y, upper ? "MEMORY 128M" : "MEMORY 64M", th, 0xffffffff);
 	y += th + 4*S;
-#define MROW(lbl, b, col) do { otext(x, y, (lbl), h, 0xffb0b0b0); fmt_mb1((b), num); \
-                               otext(x + valoff, y, num, h, (col)); y += rh; } while (0)
+#define MROW(lbl, b, col) do { otext(lx, y, (lbl), h, 0xffb0b0b0); fmt_mb1((b), num); \
+                               otext(vx, y, num, h, (col)); y += rh; } while (0)
 	MROW("TOTAL", total, 0xffffd040);
 	MROW("USED",  used,  0xff00ffff);
 	MROW("FREE",  freeb, freeb < (3u<<20) ? 0xffff5050 : COL_FREE);
-	y += 3*S;
+	y = cat_y0;
 	MROW("PS1",   ps1,  COL_PS1);
 	MROW("JIT",   jit,  COL_JIT);
 	MROW("INDEX", idx,  COL_TEX);
