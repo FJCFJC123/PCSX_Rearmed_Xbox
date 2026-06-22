@@ -439,9 +439,9 @@ static IDirect3DTexture8 *g_vram_tex;   /* 1024x512 A1R5G5B5 = 1MB */
 
 // --------------------------- batching state --------------------------------
 #define BATCH_VTX 8190                 /* divisible by 6 (quads) and 3 (tris) */
-static DXV  g_bflat[RT_VTX];           /* per-FRAME accumulators: drawn per-batch immediately, but kept for the */
-static DXVT g_btex[RT_VTX];            /* whole frame so the RT pass can replay them (unified renderer step) */
-static int  g_bn   = 0;                /* verts accumulated this FRAME (NOT reset per batch) */
+static DXV  *g_bflat;                  /* per-FRAME accumulators (WRITE-COMBINED, alloc'd in create_tex_pool): */
+static DXVT *g_btex;                   /* drawn per-batch immediately but kept whole-frame for the RT replay. */
+static int  g_bn   = 0;                /* WC so the fat 36B/vert writes bypass L2 (no thrash) + GPU reads direct */
 static int  g_batch_start = 0;         /* start index of the current undrawn batch within g_btex/g_bflat */
 static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
 static int  g_btexkind = 0;           /* textured batch: 0 = 16bpp (g_texpool), 1 = paletted (g_idxpool) */
@@ -681,6 +681,15 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 	int i;
 	if (g_pool_done) return;
 	g_pool_done = 1;
+	/* WRITE-COMBINED frame accumulators: the CPU streams the fat verts in (writes bypass the
+	 * PIII 128KB L2 -> no thrash) and the GPU reads them directly at draw (no cache coherency),
+	 * for BOTH the immediate screen draw and the RT replay. Fallback: cached malloc. */
+	if (!g_btex) {
+		g_btex  = (DXVT *)MmAllocateContiguousMemoryEx(RT_VTX * sizeof(DXVT), 0, 0x7FFFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE);
+		g_bflat = (DXV  *)MmAllocateContiguousMemoryEx(RT_VTX * sizeof(DXV),  0, 0x7FFFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE);
+		if (!g_btex)  g_btex  = (DXVT *)malloc(RT_VTX * sizeof(DXVT));
+		if (!g_bflat) g_bflat = (DXV  *)malloc(RT_VTX * sizeof(DXV));
+	}
 	build_rt_vs();   /* RT-pass vertex shaders (unified renderer): the RT replays g_btex/g_bflat */
 	/* On a 128MB console we lift the kernel's 64MB contiguous-alloc cap, then put
 	 * the WHOLE cache in the upper bank (NV2A samples it fine) so the low 64MB --
@@ -1387,7 +1396,7 @@ static void draw_mem_overlay(void)
 	unsigned rts  = 3u*(1024u*512u*2u) + comp;                    /* frt + frt_copy + vram_tex + comp */
 	unsigned swap = 3u * comp;                                    /* triple-buffered FLIP */
 	unsigned pbuf = 2u << 20;
-	unsigned cbuf = (unsigned)(sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+sizeof(g_bflat)+sizeof(g_btex));
+	unsigned cbuf = (unsigned)(sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+RT_VTX*sizeof(DXV)+RT_VTX*sizeof(DXVT));
 	unsigned pgxp = xbox_pgxp_bytes();
 	unsigned gui  = xbox_gui_vram_bytes();
 
