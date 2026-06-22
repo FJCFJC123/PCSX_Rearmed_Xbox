@@ -419,9 +419,10 @@ static IDirect3DTexture8 *g_vram_tex;   /* 1024x512 A1R5G5B5 = 1MB */
 
 // --------------------------- batching state --------------------------------
 #define BATCH_VTX 8190                 /* divisible by 6 (quads) and 3 (tris) */
-static DXV  g_bflat[BATCH_VTX];
-static DXVT g_btex[BATCH_VTX];
-static int  g_bn   = 0;                /* verts queued in current batch */
+static DXV  g_bflat[RT_VTX];           /* per-FRAME accumulators: drawn per-batch immediately, but kept for the */
+static DXVT g_btex[RT_VTX];            /* whole frame so the RT pass can replay them (unified renderer step) */
+static int  g_bn   = 0;                /* verts accumulated this FRAME (NOT reset per batch) */
+static int  g_batch_start = 0;         /* start index of the current undrawn batch within g_btex/g_bflat */
 static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
 static int  g_btexkind = 0;           /* textured batch: 0 = 16bpp (g_texpool), 1 = paletted (g_idxpool) */
 static int  g_bslot = -1;             /* texture slot of current tex batch (index slot if paletted) */
@@ -499,10 +500,12 @@ static void apply_blend(int b)
 static void flush_batch(void)
 {
 	int mode = g_bmode;
+	int n;
 	/* config id: 0 = flat, 1 = textured + alpha-test, 2 = textured no-alpha-test
 	 * (framebuffer feedback, texkind 2 -> sample the VRAM-RT as a copy). */
 	int cfg = (mode == 0) ? 0 : (g_btexkind == 2 ? 2 : 1);
-	if (g_bn <= 0) { g_bmode = -1; return; }
+	if (g_bn <= g_batch_start) { g_bmode = -1; return; }   /* nothing new since the last draw */
+	n = g_bn - g_batch_start;                              /* verts accumulated in THIS batch */
 	g_flush_count++;
 	apply_blend(g_bblend);                       /* cached: no-op if blend unchanged */
 	if (cfg != g_applied_mode) {                 /* flat/textured/feedback config: set once per run */
@@ -518,22 +521,23 @@ static void flush_batch(void)
 		g_applied_mode = cfg;
 	}
 	if (mode == 0) {
-		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_bflat + g_batch_start, sizeof(DXV));
 	} else if (g_btexkind == 0) {                /* 16bpp expanded texture */
 		IDirect3DTexture8 *t = g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }  /* slot usually changes */
-		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_btex + g_batch_start, sizeof(DXVT));
 	} else if (g_btexkind == 2) {                /* framebuffer feedback: sample the VRAM-RT */
 		if (g_frt != g_applied_tex) { g_dev->SetTexture(0, g_frt); g_applied_tex = g_frt; }
-		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_btex + g_batch_start, sizeof(DXVT));
 	} else {                                     /* paletted: P8 index texture + CLUT palette */
 		IDirect3DTexture8 *t = g_idxpool[g_bslot];
 		D3DPalette *pal = g_palpool[g_bpal];
 		if (pal != g_applied_pal) { g_dev->SetPalette(0, pal); g_applied_pal = pal; }
 		if (t != g_applied_tex)   { g_dev->SetTexture(0, t);  g_applied_tex = t; }
-		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_btex + g_batch_start, sizeof(DXVT));
 	}
-	g_bn = 0; g_bmode = -1;
+	g_batch_start = g_bn;   /* accumulate: don't reset g_bn -- keep the frame's verts for the RT replay */
+	g_bmode = -1;
 }
 
 extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* (reverted; kept for link compat) */
@@ -550,7 +554,7 @@ static void begin_frame(void)
 	g_scene = 1;
 	set_states();
 	invalidate_state_cache();   /* set_states re-poked stage/texture state */
-	g_bn = 0; g_bmode = -1; g_btexkind = 0; g_bslot = -1; g_bpal = -1; g_bblend = 0;
+	g_bn = 0; g_batch_start = 0; g_bmode = -1; g_btexkind = 0; g_bslot = -1; g_bpal = -1; g_bblend = 0;
 }
 
 extern "C" void xbox_dx8_set_device(void *dev) { g_dev = (IDirect3DDevice8 *)dev; }
@@ -598,7 +602,7 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 	if (!g_dev || !g_scene || ntris <= 0) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 0 || g_bblend != blend) flush_batch();   /* mode/blend change */
-	if (g_bn + nv > BATCH_VTX) flush_batch();        /* batch full */
+	if (g_bn + nv > RT_VTX) return;                  /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 0; g_bblend = blend;
 	for (i = 0; i < nv; i++) {
 		DXV *o = &g_bflat[g_bn++];
@@ -853,7 +857,7 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 	if (!g_dev || !g_scene || ntris <= 0 || slot < 0 || slot >= g_texpool_n) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 1 || g_btexkind != 0 || g_bslot != slot || g_bblend != blend) flush_batch();
-	if (g_bn + nv > BATCH_VTX) flush_batch();             /* batch full */
+	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 0; g_bslot = slot; g_bblend = blend;
 	if (g_rt_record && g_rtn + nv <= RT_VTX) {
 		/* MERGED pass: read each source vert ONCE, write both the screen batch (g_btex)
@@ -929,7 +933,7 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 	if (idxslot < 0 || idxslot >= g_idxpool_n || palslot < 0 || palslot >= g_palpool_n) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 1 || g_btexkind != 1 || g_bslot != idxslot || g_bpal != palslot || g_bblend != blend) flush_batch();
-	if (g_bn + nv > BATCH_VTX) flush_batch();
+	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 1; g_bslot = idxslot; g_bpal = palslot; g_bblend = blend;
 	if (g_rt_record && g_rtn + nv <= RT_VTX) {
 		/* MERGED: one pass feeds both the screen batch and the native-coord RT mirror */
@@ -968,7 +972,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 	if (!g_dev || !g_scene || ntris <= 0 || !g_frt) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 1 || g_btexkind != 2 || g_bblend != blend) flush_batch();
-	if (g_bn + nv > BATCH_VTX) flush_batch();
+	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 2; g_bblend = blend;
 	for (i = 0; i < nv; i++) {
 		DXVT *o = &g_btex[g_bn++];
