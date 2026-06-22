@@ -120,6 +120,36 @@ static unsigned char g_rt_dirty[RT_CW * RT_CH];
 int g_rt_record = 1;
 extern "C" void xbox_dx8_rt_record_toggle(void) { g_rt_record ^= 1; }
 
+/* RT-pass vertex shader (Phase 1 of the unified renderer): replaces the fixed-function
+ * set_rt_ortho transform on the RTV stream. Input matches RTV: pos(FLOAT3) v0, diffuse
+ * v3, texcoord0 v9. Output = native coords through the RT ortho (constants c0-c3). The
+ * pixel side (texture/palette/blend) stays fixed-function. NULL handle -> ff fallback. */
+static DWORD g_rt_vs;
+static const DWORD g_rt_vs_decl[] = {
+	D3DVSD_STREAM(0),
+	D3DVSD_REG(D3DVSDE_POSITION,  D3DVSDT_FLOAT3),
+	D3DVSD_REG(D3DVSDE_DIFFUSE,   D3DVSDT_D3DCOLOR),
+	D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+	D3DVSD_END()
+};
+static void build_rt_vs(void)
+{
+	static const char src[] =
+		"vs.1.1\n"
+		"dp4 oPos.x, v0, c0\n"
+		"dp4 oPos.y, v0, c1\n"
+		"dp4 oPos.z, v0, c2\n"
+		"dp4 oPos.w, v0, c3\n"
+		"mov oD0, v3\n"
+		"mov oT0, v9\n";
+	LPXGBUFFER code = 0, err = 0;
+	if (g_rt_vs || !g_dev) return;
+	if (SUCCEEDED(XGAssembleShader("rt_vs", src, sizeof(src) - 1, 0, NULL, &code, &err, NULL, NULL, NULL, NULL)) && code)
+		g_dev->CreateVertexShader(g_rt_vs_decl, (const DWORD *)XGBuffer_GetBufferPointer(code), &g_rt_vs, 0);
+	if (code) XGBuffer_Release(code);
+	if (err)  XGBuffer_Release(err);
+}
+
 static void rt_mark_dirty(int x0, int y0, int x1, int y1)
 {
 	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
@@ -637,6 +667,7 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 		                                            PAGE_READWRITE | PAGE_WRITECOMBINE);
 		if (!g_rtv) g_rtv = (RTV *)malloc(RT_VTX * sizeof(RTV));
 	}
+	build_rt_vs();   /* RT-pass vertex shader (Phase 1 unified renderer); ff fallback if it fails */
 	/* On a 128MB console we lift the kernel's 64MB contiguous-alloc cap, then put
 	 * the WHOLE cache in the upper bank (NV2A samples it fine) so the low 64MB --
 	 * the audio DMA's only reach -- stays free. Stock console: 256 D3D textures. */
@@ -1273,7 +1304,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	int px = g_img_x + mx, py = g_img_y + my;      /* top-left of the picture + inset */
 	int x = px + 3 * S, y = py + 3 * S;
 	g_ov_n = 0;
-	ov_rect((float)px, (float)py, (float)(14*adv), (float)(19*dy + 6*S), 0xff101018);   /* panel backdrop */
+	ov_rect((float)px, (float)py, (float)(14*adv), (float)(20*dy + 6*S), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
@@ -1294,6 +1325,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +16*dy, "GEO", g_geo_avg,             0xff60c0ff);   /* 1st-pass geometry/renderer us/frame */
 	ov_row(x, y +17*dy, "RTF", g_rtf_avg, g_rtf_avg >= 2000 ? 0xffff5050 : 0xffc060ff); /* 2nd VRAM-RT pass us/frame (red = heavy) */
 	ov_row(x, y +18*dy, "PAD", g_pad_avg,             0xffa0a0a0);   /* PAD1_readPort calls/frame (poll rate) */
+	ov_row(x, y +19*dy, "VS",  (unsigned)(g_rt_vs ? 1 : 0), g_rt_vs ? 0xff00ff00 : 0xffff5050); /* DIAG Phase1: 1 = RT vertex shader active, 0 = ff fallback */
 	ov_flush();
 }
 
@@ -1595,8 +1627,19 @@ static void rt_flush(void)
 	g_dev->SetRenderTarget(g_frt_surf, NULL);
 	g_dev->BeginScene();
 	/* persistent: NO per-frame clear -- the game's own fills (type 1) clear regions */
-	set_rt_ortho();
-	g_dev->SetVertexShader(FVF_RT);
+	if (g_rt_vs) {   /* Phase 1: vs does the native->RT ortho (c0-c3 = transpose of set_rt_ortho's proj) */
+		static const float rt_proj_T[16] = {
+			2.0f/1024.0f, 0,            0, -1.0f,
+			0,           -2.0f/512.0f,  0,  1.0f,
+			0,            0,            1,  0.0f,
+			0,            0,            0,  1.0f
+		};
+		g_dev->SetVertexShaderConstant(0, rt_proj_T, 4);
+		g_dev->SetVertexShader(g_rt_vs);
+	} else {
+		set_rt_ortho();
+		g_dev->SetVertexShader(FVF_RT);   /* fallback: fixed-function if the vs failed to build */
+	}
 	for (i = 0; i < g_rtcmdn; i++) {
 		if (g_rtcmd[i].type == 1) {            /* fill: clear the VRAM rect */
 			D3DRECT r;
