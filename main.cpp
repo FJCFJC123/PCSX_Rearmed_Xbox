@@ -23,6 +23,7 @@ extern "C" int  run_gpu_smoke_test(void);
 extern "C" int  run_pcsx_bios_render(void);
 extern "C" int  run_pcsx_cd_boot(const char *iso_path);
 extern "C" const char *xbox_gui_run(void *device);
+extern "C" void xbox_gui_release_textures(void);
 
 /* case-insensitive string equality (RXDK CRT is thin; avoid stricmp dependency) */
 static int ci_eq(const char *a, const char *b)
@@ -149,7 +150,7 @@ void __cdecl main()
          * (the double-buffered COPY cliff that hurt 1080i). FLIP doesn't preserve buffer
          * contents, so the renderer now composites into its own persistent RT and copies
          * that to the back buffer each frame (xbox_gpu_dx8.cpp). */
-        pp.BackBufferCount            = 2;
+        pp.BackBufferCount            = is128 ? 2 : 1;   /* 128MB: triple (HD perf). 64MB: double -- saves a backbuffer we can't spare */
         pp.SwapEffect                 = D3DSWAPEFFECT_FLIP;
         pp.Flags                      = cand[ci].flags;
         pp.FullScreen_RefreshRateInHz = 60;
@@ -181,6 +182,7 @@ void __cdecl main()
      * scanning D:\ for a disc packed beside the XBE, i.e. ISO-on-DVD testing). */
     {
         const char *sel = xbox_gui_run(dev);
+        xbox_gui_release_textures();   /* reclaim ~2.8MB of GUI frame/button textures (keep the font) */
         const char *rom = sel ? sel : find_rom();
         if (rom) {
             rom = resolve_chd(rom);          /* .chd -> extract to X/Y/Z, boot the .cue */
