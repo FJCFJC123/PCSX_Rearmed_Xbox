@@ -1052,7 +1052,7 @@ static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Pr
 static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
 /* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
 static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg, g_spu_avg;
-extern "C" unsigned g_spu_us_frame;   /* PHASE 0: software-SPU per-frame us (xbox_spu_wire.c) */
+extern "C" unsigned int xbox_spu_us_frame;   /* SPU-mix us/frame (dfsound do_samples), read+reset here */
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -1254,7 +1254,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
-	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xff80ffd0); /* PHASE 0: software SPU us/frame, avg */
+	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xffffa030); /* dfsound do_samples() mix us/frame, avg (red = heavy; hardware-SPU offload target) */
 	ov_flush();
 }
 
@@ -1684,7 +1684,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 		static unsigned long long w_cpu, w_prs, w_flp, w_gpu, w_spu;
 		unsigned twin = GetTickCount();
 		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu;
-		w_spu += g_spu_us_frame; g_spu_us_frame = 0; w_frames++;
+		w_spu += xbox_spu_us_frame; xbox_spu_us_frame = 0;   /* SPU mix us this frame */
+		w_frames++;
 		if (w_t0 == 0) w_t0 = twin;
 		else if (twin - w_t0 >= 500) {
 			if (w_frames) {
