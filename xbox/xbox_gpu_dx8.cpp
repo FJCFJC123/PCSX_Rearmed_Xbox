@@ -1052,7 +1052,11 @@ static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Pr
 static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
 /* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
 static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg, g_spu_avg;
+static unsigned g_lrc_avg, g_geo_avg, g_rtf_avg, g_pad_avg;   /* checkpoint breakdown: lightrec / geometry / 2nd-pass / pad-reads */
+static unsigned g_rtf_us;                     /* rt_flush (2nd VRAM-RT pass) us this frame */
 extern "C" unsigned int xbox_spu_us_frame;   /* SPU-mix us/frame (dfsound do_samples), read+reset here */
+extern "C" unsigned g_geom_us;               /* renderer/geometry us this frame (xbox_gpu_dx8_glue.c) */
+extern "C" unsigned g_pad_reads;             /* PAD1_readPort calls this frame (xbox_input.c) */
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -1239,7 +1243,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	int px = g_img_x + mx, py = g_img_y + my;      /* top-left of the picture + inset */
 	int x = px + 3 * S, y = py + 3 * S;
 	g_ov_n = 0;
-	ov_rect((float)px, (float)py, (float)(14*adv), (float)(15*dy + 6*S), 0xff101018);   /* panel backdrop */
+	ov_rect((float)px, (float)py, (float)(14*adv), (float)(19*dy + 6*S), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
@@ -1255,6 +1259,11 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
 	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xffffa030); /* dfsound do_samples() mix us/frame, avg (red = heavy; hardware-SPU offload target) */
+	/* ---- checkpoint breakdown: where the between-presents CPU goes (CPU = LRC + GEO) + the 2nd pass + pad polls ---- */
+	ov_row(x, y +15*dy, "LRC", g_lrc_avg,             0xff00ff90);   /* lightrec emulation us/frame (cpu - geometry) */
+	ov_row(x, y +16*dy, "GEO", g_geo_avg,             0xff60c0ff);   /* 1st-pass geometry/renderer us/frame */
+	ov_row(x, y +17*dy, "RTF", g_rtf_avg, g_rtf_avg >= 2000 ? 0xffff5050 : 0xffc060ff); /* 2nd VRAM-RT pass us/frame (red = heavy) */
+	ov_row(x, y +18*dy, "PAD", g_pad_avg,             0xffa0a0a0);   /* PAD1_readPort calls/frame (poll rate) */
 	ov_flush();
 }
 
@@ -1648,7 +1657,13 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
-	rt_flush();   /* mirror this frame's geometry into the VRAM-RT (its own scene on g_frt) */
+	{   /* time the 2nd VRAM-RT geometry pass (RTF) -- the ungated cost we're profiling */
+		LARGE_INTEGER ra, rb;
+		QueryPerformanceCounter(&ra);
+		rt_flush();   /* mirror this frame's geometry into the VRAM-RT (its own scene on g_frt) */
+		QueryPerformanceCounter(&rb);
+		g_rtf_us = (unsigned)((rb.QuadPart - ra.QuadPart) * 1000000 / s_qpf);
+	}
 	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
 	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
 	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
@@ -1681,10 +1696,14 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	/* Smooth the jittery per-frame timings into 500ms averages so they're readable. */
 	{
 		static unsigned w_frames, w_t0;
-		static unsigned long long w_cpu, w_prs, w_flp, w_gpu, w_spu;
+		static unsigned long long w_cpu, w_prs, w_flp, w_gpu, w_spu, w_lrc, w_geo, w_rtf, w_pad;
 		unsigned twin = GetTickCount();
 		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu;
 		w_spu += xbox_spu_us_frame; xbox_spu_us_frame = 0;   /* SPU mix us this frame */
+		w_lrc += (g_cpu_us > g_geom_us) ? (g_cpu_us - g_geom_us) : 0;  /* lightrec = cpu - geometry */
+		w_geo += g_geom_us;                                            /* geometry (1st-pass renderer) */
+		w_rtf += g_rtf_us;                                            /* 2nd VRAM-RT pass */
+		w_pad += g_pad_reads; g_pad_reads = 0;                         /* pad-reads this frame */
 		w_frames++;
 		if (w_t0 == 0) w_t0 = twin;
 		else if (twin - w_t0 >= 500) {
@@ -1694,8 +1713,12 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 				g_flp_avg = (unsigned)(w_flp / w_frames);
 				g_gpu_avg = (unsigned)(w_gpu / w_frames);
 				g_spu_avg = (unsigned)(w_spu / w_frames);
+				g_lrc_avg = (unsigned)(w_lrc / w_frames);
+				g_geo_avg = (unsigned)(w_geo / w_frames);
+				g_rtf_avg = (unsigned)(w_rtf / w_frames);
+				g_pad_avg = (unsigned)(w_pad / w_frames);
 			}
-			w_cpu = w_prs = w_flp = w_gpu = w_spu = 0; w_frames = 0; w_t0 = twin;
+			w_cpu = w_prs = w_flp = w_gpu = w_spu = w_lrc = w_geo = w_rtf = w_pad = 0; w_frames = 0; w_t0 = twin;
 		}
 	}
 }

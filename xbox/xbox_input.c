@@ -27,6 +27,7 @@
 extern void xbox_soft_reset(void);        /* xbox_paths.c */
 extern void xbox_dx8_overlay_cycle(void); /* xbox_gpu_dx8.cpp: off->perf->memory */
 int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
+unsigned g_pad_reads;                /* DIAG: PAD1_readPort calls this frame (overlay PAD row); reset by present */
 
 static int    g_inited;
 static HANDLE g_pad;
@@ -130,6 +131,7 @@ static void read_gamepad(struct PadDataS *pad)
 
 void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
 {
+	g_pad_reads++;   /* DIAG: count game pad-reads/frame (each does one XInputGetState) */
 	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;   /* DualShock */
 	read_gamepad(pad);
 	if (is_multitap) *is_multitap = 0;

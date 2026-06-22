@@ -90,6 +90,7 @@ static int g_upl_count;    /* unified-feed upload->backbuffer blits this frame (
 static LONGLONG g_qpf;       /* perf-counter frequency (0 until inited) */
 static LONGLONG g_rtime;     /* renderer ticks accumulated this frame */
 static LONGLONG g_frame_t0;  /* QPC at last frame boundary */
+unsigned g_geom_us;          /* renderer (geometry) us this frame -> backend GEO overlay row */
 /* DIAG (drawn by the present overlay) for the VRAM-bg/display path */
 unsigned int g_dbg_prims, g_dbg_sxsy, g_dbg_wh, g_dbg_bg, g_dbg_pix;
 
@@ -1045,6 +1046,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 			if (gpu_pct > 999) gpu_pct = 999;
 		}
 		g_frame_t0 = now.QuadPart;
+		g_geom_us = (g_qpf > 0) ? (unsigned)((g_rtime * 1000000) / g_qpf) : 0;   /* geometry us this frame */
 		g_rtime = 0;
 		/* hand the per-frame counters to the backend overlay, then reset for next frame */
 		{ extern void xbox_dx8_set_diag(int, int, int, int, int, int, int);
