@@ -100,8 +100,7 @@ struct RTV { float x, y, z; DWORD color; float u, v; };
 #define RT_VTX   16384
 #define RT_CMD   2048
 #define RT_UPBUF (1024 * 1024)
-static RTV *g_rtv;   /* write-combined (alloc'd in create_tex_pool) -> streaming writes bypass L2 */
-static int g_rtn;
+static int g_rtn;   /* (legacy: g_rtv removed -- the RT now replays g_btex/g_bflat) */
 static struct { int type, start, count, texkind, slot, palslot, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
 static int g_rtcmdn;
 static unsigned short g_rt_upbuf[RT_UPBUF];   /* one frame of upload pixels (X1R5G5B5) */
@@ -120,34 +119,55 @@ static unsigned char g_rt_dirty[RT_CW * RT_CH];
 int g_rt_record = 1;
 extern "C" void xbox_dx8_rt_record_toggle(void) { g_rt_record ^= 1; }
 
-/* RT-pass vertex shader (Phase 1 of the unified renderer): replaces the fixed-function
- * set_rt_ortho transform on the RTV stream. Input matches RTV: pos(FLOAT3) v0, diffuse
- * v3, texcoord0 v9. Output = native coords through the RT ortho (constants c0-c3). The
- * pixel side (texture/palette/blend) stays fixed-function. NULL handle -> ff fallback. */
-static DWORD g_rt_vs;
-static const DWORD g_rt_vs_decl[] = {
+/* RT-pass vertex shaders (unified renderer): the RT replays the per-FRAME screen
+ * accumulators (g_btex/g_bflat) at NATIVE coords -- no separate g_rtv buffer. The fat
+ * vertex carries the screen fields first (the screen FVF reads them; stride skips the
+ * rest) + native nx,ny trailing; the RT declaration reads a dummy register for the
+ * screen fields, then color/uv, then nx,ny as POSITION (v0) -> RT ortho (c0-c3). RXDK
+ * has no D3DVSD_SKIP, hence the dummy register. Pixel side stays fixed-function. Two
+ * shaders: textured (oT0 from v9) + flat (no texcoord). NULL handle -> draw skipped. */
+static DWORD g_rt_vs_tex, g_rt_vs_flat;
+/* fat DXVT {x,y,z,rhw(16), color(4), u,v(8), nx,ny(8)} = 36B */
+static const DWORD g_rt_decl_tex[] = {
 	D3DVSD_STREAM(0),
-	D3DVSD_REG(D3DVSDE_POSITION,  D3DVSDT_FLOAT3),
+	D3DVSD_REG(1,                 D3DVSDT_FLOAT4),     /* dummy: screen x,y,z,rhw (ignored) */
 	D3DVSD_REG(D3DVSDE_DIFFUSE,   D3DVSDT_D3DCOLOR),
 	D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+	D3DVSD_REG(D3DVSDE_POSITION,  D3DVSDT_FLOAT2),     /* native nx,ny -> v0 */
 	D3DVSD_END()
 };
-static void build_rt_vs(void)
+/* fat DXV {x,y,z(12), color(4), nx,ny(8)} = 24B */
+static const DWORD g_rt_decl_flat[] = {
+	D3DVSD_STREAM(0),
+	D3DVSD_REG(1,                D3DVSDT_FLOAT3),      /* dummy: screen x,y,z (ignored) */
+	D3DVSD_REG(D3DVSDE_DIFFUSE,  D3DVSDT_D3DCOLOR),
+	D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT2),      /* native nx,ny -> v0 */
+	D3DVSD_END()
+};
+static DWORD asm_vs(const char *src, const DWORD *decl)
 {
-	static const char src[] =
-		"vs.1.1\n"
-		"dp4 oPos.x, v0, c0\n"
-		"dp4 oPos.y, v0, c1\n"
-		"dp4 oPos.z, v0, c2\n"
-		"dp4 oPos.w, v0, c3\n"
-		"mov oD0, v3\n"
-		"mov oT0, v9\n";
-	LPXGBUFFER code = 0, err = 0;
-	if (g_rt_vs || !g_dev) return;
-	if (SUCCEEDED(XGAssembleShader("rt_vs", src, sizeof(src) - 1, 0, NULL, &code, &err, NULL, NULL, NULL, NULL)) && code)
-		g_dev->CreateVertexShader(g_rt_vs_decl, (const DWORD *)XGBuffer_GetBufferPointer(code), &g_rt_vs, 0);
+	LPXGBUFFER code = 0, err = 0; DWORD h = 0;
+	if (SUCCEEDED(XGAssembleShader("rt_vs", src, strlen(src), 0, NULL, &code, &err, NULL, NULL, NULL, NULL)) && code)
+		g_dev->CreateVertexShader(decl, (const DWORD *)XGBuffer_GetBufferPointer(code), &h, 0);
 	if (code) XGBuffer_Release(code);
 	if (err)  XGBuffer_Release(err);
+	return h;
+}
+static void build_rt_vs(void)
+{
+	static const char tex_src[] =
+		"vs.1.1\n"
+		"dp4 oPos.x, v0, c0\n" "dp4 oPos.y, v0, c1\n"
+		"dp4 oPos.z, v0, c2\n" "dp4 oPos.w, v0, c3\n"
+		"mov oD0, v3\n" "mov oT0, v9\n";
+	static const char flat_src[] =
+		"vs.1.1\n"
+		"dp4 oPos.x, v0, c0\n" "dp4 oPos.y, v0, c1\n"
+		"dp4 oPos.z, v0, c2\n" "dp4 oPos.w, v0, c3\n"
+		"mov oD0, v3\n";
+	if (!g_dev || g_rt_vs_tex) return;
+	g_rt_vs_tex  = asm_vs(tex_src,  g_rt_decl_tex);
+	g_rt_vs_flat = asm_vs(flat_src, g_rt_decl_flat);
 }
 
 static void rt_mark_dirty(int x0, int y0, int x1, int y1)
@@ -226,12 +246,12 @@ extern "C" void xbox_dx8_rt_upload(int x, int y, int w, int h, const unsigned sh
  * frustum clipping. Pre-transformed XYZRHW only gets guard-band clipping, which
  * DROPS whole primitives whose verts are far off-screen (big floor/wall polys
  * when the camera is close) -> missing chunks. */
-struct DXV  { float x, y, z; DWORD color; };
+struct DXV  { float x, y, z; DWORD color; float nx, ny; };   /* nx,ny = native VRAM pos for the RT replay (screen FVF skips them via stride) */
 /* textured verts are PRE-TRANSFORMED (XYZRHW): rhw = 1/w carries PGXP depth so the
  * NV2A interpolates texcoords perspective-correct. rhw == 1 == affine (PS1-native),
  * so the PGXP-off path is unchanged. Oversized prims are pre-dropped by the glue's
  * prim_too_big check, so guard-band (vs frustum) clipping is sufficient here. */
-struct DXVT { float x, y, z, rhw; DWORD color; float u, v; };
+struct DXVT { float x, y, z, rhw; DWORD color; float u, v; float nx, ny; };   /* nx,ny = native VRAM pos for the RT replay (screen FVF skips them via stride) */
 #define FVF_GEOM (D3DFVF_XYZ | D3DFVF_DIFFUSE)
 #define FVF_TEX  (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
 
@@ -598,27 +618,25 @@ extern "C" void xbox_dx8_frame_begin(void) { }   /* scene handled by init/presen
 
 extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 {
-	int i, nv = ntris * 3;
+	int i, nv = ntris * 3, start;
+	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 	if (!g_dev || !g_scene || ntris <= 0) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 0 || g_bblend != blend) flush_batch();   /* mode/blend change */
 	if (g_bn + nv > RT_VTX) return;                  /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 0; g_bblend = blend;
+	start = g_bn;   /* the RT replays g_bflat[start..start+nv) at native coords (no separate g_rtv) */
 	for (i = 0; i < nv; i++) {
 		DXV *o = &g_bflat[g_bn++];
+		float nx = v[i].nx, ny = v[i].ny;
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
+		o->nx = nx; o->ny = ny;   /* native VRAM pos for the RT pass */
+		if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
+		if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
 	}
-	/* mirror into the VRAM-RT (native coords, flat) + mark rendered */
-	if (g_rt_record && g_rtn + nv <= RT_VTX) {
-		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
-			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
-			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
-			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
-		rt_push_cmd(0, -1, -1, blend, start, nv);
-		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
-	}
+	rt_push_cmd(0, -1, -1, blend, start, nv);
+	rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 }
 
 static void create_low_pool(int n)   /* normal D3D textures (low RAM) */
@@ -663,15 +681,7 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 	int i;
 	if (g_pool_done) return;
 	g_pool_done = 1;
-	/* g_rtv in WRITE-COMBINED memory: the per-draw recording streams ~134KB/frame into it
-	 * and only the driver reads it back at rt_flush -> WC writes bypass the PIII's 128KB L2
-	 * (no thrash), the safe alternative to movntq (which aliases x87). Fallback: cached. */
-	if (!g_rtv) {
-		g_rtv = (RTV *)MmAllocateContiguousMemoryEx(RT_VTX * sizeof(RTV), 0, 0x7FFFFFFF, 0x1000,
-		                                            PAGE_READWRITE | PAGE_WRITECOMBINE);
-		if (!g_rtv) g_rtv = (RTV *)malloc(RT_VTX * sizeof(RTV));
-	}
-	build_rt_vs();   /* RT-pass vertex shader (Phase 1 unified renderer); ff fallback if it fails */
+	build_rt_vs();   /* RT-pass vertex shaders (unified renderer): the RT replays g_btex/g_bflat */
 	/* On a 128MB console we lift the kernel's 64MB contiguous-alloc cap, then put
 	 * the WHOLE cache in the upper bank (NV2A samples it fine) so the low 64MB --
 	 * the audio DMA's only reach -- stays free. Stock console: 256 D3D textures. */
@@ -859,31 +869,22 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 	if (g_bmode != 1 || g_btexkind != 0 || g_bslot != slot || g_bblend != blend) flush_batch();
 	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 0; g_bslot = slot; g_bblend = blend;
-	if (g_rt_record && g_rtn + nv <= RT_VTX) {
-		/* MERGED pass: read each source vert ONCE, write both the screen batch (g_btex)
-		 * and the native-coord RT mirror (g_rtv) + accumulate the dirty bbox. Avoids a
-		 * 2nd streaming pass over the fat dx8_tvert. */
-		int start = g_rtn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+	{
+		/* one pass: write the fat screen vert (screen x,y,rhw + native nx,ny) and the
+		 * dirty bbox. The RT replays g_btex[start..] at native coords (no separate g_rtv). */
+		int start = g_bn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (i = 0; i < nv; i++) {
 			DXVT *o = &g_btex[g_bn++];
-			RTV  *r = &g_rtv[g_rtn++];
-			float nx = v[i].nx, ny = v[i].ny, vu = v[i].u, vv = v[i].v; DWORD c = v[i].color;
+			float nx = v[i].nx, ny = v[i].ny;
 			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
-			o->color = c; o->u = vu; o->v = vv;
-			r->x = nx; r->y = ny; r->z = 0.0f; r->color = c; r->u = vu; r->v = vv;
+			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
+			o->nx = nx; o->ny = ny;   /* native VRAM pos for the RT pass */
 			if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
 			if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
 		}
 		rt_push_cmd(1, slot, -1, blend, start, nv);
 		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
-	} else {   /* recording off (diag) or RT buffer full: screen batch only */
-		for (i = 0; i < nv; i++) {
-			DXVT *o = &g_btex[g_bn++];
-			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
-			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
-		}
 	}
 }
 
@@ -935,29 +936,21 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 	if (g_bmode != 1 || g_btexkind != 1 || g_bslot != idxslot || g_bpal != palslot || g_bblend != blend) flush_batch();
 	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 1; g_bslot = idxslot; g_bpal = palslot; g_bblend = blend;
-	if (g_rt_record && g_rtn + nv <= RT_VTX) {
-		/* MERGED: one pass feeds both the screen batch and the native-coord RT mirror */
-		int start = g_rtn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+	{
+		/* one pass: fat screen vert + native nx,ny + dirty bbox. RT replays g_btex[start..]. */
+		int start = g_bn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (i = 0; i < nv; i++) {
 			DXVT *o = &g_btex[g_bn++];
-			RTV  *r = &g_rtv[g_rtn++];
-			float nx = v[i].nx, ny = v[i].ny, vu = v[i].u, vv = v[i].v; DWORD c = v[i].color;
+			float nx = v[i].nx, ny = v[i].ny;
 			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
-			o->color = c; o->u = vu; o->v = vv;
-			r->x = nx; r->y = ny; r->z = 0.0f; r->color = c; r->u = vu; r->v = vv;
+			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
+			o->nx = nx; o->ny = ny;   /* native VRAM pos for the RT pass */
 			if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
 			if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
 		}
 		rt_push_cmd(2, idxslot, palslot, blend, start, nv);
 		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
-	} else {   /* recording off (diag) or RT buffer full: screen batch only */
-		for (i = 0; i < nv; i++) {
-			DXVT *o = &g_btex[g_bn++];
-			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
-			o->color = v[i].color; o->u = v[i].u; o->v = v[i].v;
-		}
 	}
 }
 
@@ -974,25 +967,27 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 	if (g_bmode != 1 || g_btexkind != 2 || g_bblend != blend) flush_batch();
 	if (g_bn + nv > RT_VTX) return;                       /* frame accumulator full -> drop (matches the RT cap) */
 	g_bmode = 1; g_btexkind = 2; g_bblend = blend;
-	for (i = 0; i < nv; i++) {
-		DXVT *o = &g_btex[g_bn++];
-		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
-		o->color = v[i].color;
-		o->u = v[i].u * 1024.0f; o->v = v[i].v * 512.0f;   /* normalized -> RT texel */
-	}
-	/* write-back into the RT (RT->RT via the rt_flush snapshot): dest = native coords,
-	 * source UV = RT texel (same scaling). */
-	if (g_rt_record && g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
-		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
-			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
-			o->u = v[k].u * 1024.0f; o->v = v[k].v * 512.0f;
-			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
-			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
-		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
-		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
-		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	{
+		/* feedback: the screen draw samples g_frt at RT-texel UV; the RT write-back (type 4,
+		 * samples the rt_flush snapshot g_frt_copy) replays the SAME g_btex verts at native
+		 * coords. dest = native nx,ny; source UV = RT texel. One pass. */
+		int start = g_bn; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (i = 0; i < nv; i++) {
+			DXVT *o = &g_btex[g_bn++];
+			float nx = v[i].nx, ny = v[i].ny;
+			o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+			o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+			o->color = v[i].color;
+			o->u = v[i].u * 1024.0f; o->v = v[i].v * 512.0f;   /* normalized -> RT texel */
+			o->nx = nx; o->ny = ny;
+			if (nx < minx) minx = nx; if (nx > maxx) maxx = nx;
+			if (ny < miny) miny = ny; if (ny > maxy) maxy = ny;
+		}
+		if (g_rtcmdn < RT_CMD) {
+			g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
+			g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+			rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+		}
 	}
 }
 
@@ -1329,7 +1324,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +16*dy, "GEO", g_geo_avg,             0xff60c0ff);   /* 1st-pass geometry/renderer us/frame */
 	ov_row(x, y +17*dy, "RTF", g_rtf_avg, g_rtf_avg >= 2000 ? 0xffff5050 : 0xffc060ff); /* 2nd VRAM-RT pass us/frame (red = heavy) */
 	ov_row(x, y +18*dy, "PAD", g_pad_avg,             0xffa0a0a0);   /* PAD1_readPort calls/frame (poll rate) */
-	ov_row(x, y +19*dy, "VS",  (unsigned)(g_rt_vs ? 1 : 0), g_rt_vs ? 0xff00ff00 : 0xffff5050); /* DIAG Phase1: 1 = RT vertex shader active, 0 = ff fallback */
+	ov_row(x, y +19*dy, "VS",  (unsigned)((g_rt_vs_tex && g_rt_vs_flat) ? 1 : 0), (g_rt_vs_tex && g_rt_vs_flat) ? 0xff00ff00 : 0xffff5050); /* DIAG: 1 = both RT vertex shaders built */
 	ov_flush();
 }
 
@@ -1392,7 +1387,7 @@ static void draw_mem_overlay(void)
 	unsigned rts  = 3u*(1024u*512u*2u) + comp;                    /* frt + frt_copy + vram_tex + comp */
 	unsigned swap = 3u * comp;                                    /* triple-buffered FLIP */
 	unsigned pbuf = 2u << 20;
-	unsigned cbuf = (unsigned)(sizeof(g_rtv)+sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+sizeof(g_bflat)+sizeof(g_btex));
+	unsigned cbuf = (unsigned)(sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+sizeof(g_bflat)+sizeof(g_btex));
 	unsigned pgxp = xbox_pgxp_bytes();
 	unsigned gui  = xbox_gui_vram_bytes();
 
@@ -1602,6 +1597,7 @@ extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
 static void rt_flush(void)
 {
 	int i;
+	DWORD cur_vs = 0;   /* track the bound RT shader to avoid redundant SetVertexShader */
 	if (!g_frt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
 	/* pre-pass: stage all upload pixels into g_vram_tex once (avoids locking a DEFAULT
 	 * texture mid render-loop). Overlapping same-region uploads resolve last-wins. */
@@ -1631,7 +1627,10 @@ static void rt_flush(void)
 	g_dev->SetRenderTarget(g_frt_surf, NULL);
 	g_dev->BeginScene();
 	/* persistent: NO per-frame clear -- the game's own fills (type 1) clear regions */
-	if (g_rt_vs) {   /* Phase 1: vs does the native->RT ortho (c0-c3 = transpose of set_rt_ortho's proj) */
+	/* unified RT replay: g_btex/g_bflat (the screen accumulators) ARE the geometry source
+	 * -- no g_rtv. The shaders transform native nx,ny through the RT ortho (c0-c3); the vs
+	 * is selected per command (flat = no-texcoord, textured/upload/feedback = textured). */
+	{
 		static const float rt_proj_T[16] = {
 			2.0f/1024.0f, 0,            0, -1.0f,
 			0,           -2.0f/512.0f,  0,  1.0f,
@@ -1639,10 +1638,6 @@ static void rt_flush(void)
 			0,            0,            0,  1.0f
 		};
 		g_dev->SetVertexShaderConstant(0, rt_proj_T, 4);
-		g_dev->SetVertexShader(g_rt_vs);
-	} else {
-		set_rt_ortho();
-		g_dev->SetVertexShader(FVF_RT);   /* fallback: fixed-function if the vs failed to build */
 	}
 	for (i = 0; i < g_rtcmdn; i++) {
 		if (g_rtcmd[i].type == 1) {            /* fill: clear the VRAM rect */
@@ -1655,39 +1650,44 @@ static void rt_flush(void)
 			g_dev->Clear(1, &r, D3DCLEAR_TARGET, g_rtcmd[i].fc, 1.0f, 0);
 		} else if (g_rtcmd[i].type == 2) {     /* upload: blit staged g_vram_tex region (opaque) */
 			int ux = g_rtcmd[i].fx, uy = g_rtcmd[i].fy, uw = g_rtcmd[i].fw, uh = g_rtcmd[i].fh, j;
-			RTV q[6];
+			DXVT q[6];   /* native pos in nx,ny (the vs reads those); screen x,y,z,rhw are dummy */
 			float x0 = (float)ux, y0 = (float)uy, x1 = (float)(ux + uw), y1 = (float)(uy + uh);
-			q[0].x = x0; q[0].y = y0; q[0].u = (float)ux;        q[0].v = (float)uy;
-			q[1].x = x1; q[1].y = y0; q[1].u = (float)(ux + uw); q[1].v = (float)uy;
-			q[2].x = x1; q[2].y = y1; q[2].u = (float)(ux + uw); q[2].v = (float)(uy + uh);
+			q[0].nx = x0; q[0].ny = y0; q[0].u = (float)ux;        q[0].v = (float)uy;
+			q[1].nx = x1; q[1].ny = y0; q[1].u = (float)(ux + uw); q[1].v = (float)uy;
+			q[2].nx = x1; q[2].ny = y1; q[2].u = (float)(ux + uw); q[2].v = (float)(uy + uh);
 			q[3] = q[0]; q[4] = q[2];
-			q[5].x = x0; q[5].y = y1; q[5].u = (float)ux;        q[5].v = (float)(uy + uh);
-			for (j = 0; j < 6; j++) { q[j].z = 0.0f; q[j].color = 0xffffffff; }
+			q[5].nx = x0; q[5].ny = y1; q[5].u = (float)ux;        q[5].v = (float)(uy + uh);
+			for (j = 0; j < 6; j++) { q[j].x = q[j].y = q[j].z = q[j].rhw = 0.0f; q[j].color = 0xffffffff; }
+			if (cur_vs != g_rt_vs_tex) { g_dev->SetVertexShader(g_rt_vs_tex); cur_vs = g_rt_vs_tex; }
 			apply_blend(0);
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
 			g_dev->SetTexture(0, g_vram_tex);
-			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
 		} else if (g_rtcmd[i].type == 4) {     /* feedback write-back: sample the RT snapshot -> RT dest */
+			if (cur_vs != g_rt_vs_tex) { g_dev->SetVertexShader(g_rt_vs_tex); cur_vs = g_rt_vs_tex; }
 			apply_blend(g_rtcmd[i].blend);
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 			g_dev->SetTexture(0, g_frt_copy);
-			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
-		} else {                               /* geometry */
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_btex + g_rtcmd[i].start, sizeof(DXVT));
+		} else {                               /* geometry: replay the screen accumulator at native coords */
 			int tk = g_rtcmd[i].texkind;
+			DWORD want = (tk == 0) ? g_rt_vs_flat : g_rt_vs_tex;
+			if (cur_vs != want) { g_dev->SetVertexShader(want); cur_vs = want; }
 			apply_blend(g_rtcmd[i].blend);
 			if (tk == 0) {
 				g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
 				g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 				g_dev->SetTexture(0, NULL);
+				g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_bflat + g_rtcmd[i].start, sizeof(DXV));
 			} else {
 				g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
 				g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
 				if (tk == 2) { g_dev->SetPalette(0, g_palpool[g_rtcmd[i].palslot]); g_dev->SetTexture(0, g_idxpool[g_rtcmd[i].slot]); }
 				else         { g_dev->SetTexture(0, g_texpool[g_rtcmd[i].slot]); }
+				g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_btex + g_rtcmd[i].start, sizeof(DXVT));
 			}
-			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
 		}
 	}
 	g_dev->EndScene();
