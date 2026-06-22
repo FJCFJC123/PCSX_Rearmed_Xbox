@@ -890,6 +890,23 @@ static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i >
 extern "C" IDirect3DTexture8     *xbox_gui_font_tex(void) { return g_tx_font.t; }
 extern "C" const unsigned short  *xbox_gui_font_adv(void) { return g_af_adv; }
 
+/* Free the GUI's frame/button/cover textures once a game launches -- they're not used
+ * in-game and reclaim ~2.8MB (critical on 64MB). The atlas FONT is kept (the in-game
+ * overlay uses it). A soft reset is a full XBE relaunch, so the GUI reloads everything
+ * fresh next time -- nothing to re-expand here. */
+extern "C" void xbox_gui_release_textures(void)
+{
+	guitex *keep_font = &g_tx_font;
+	guitex *t[] = { &g_tx_outer, &g_tx_filter, &g_tx_filter_h, &g_tx_cover,
+	                &g_tx_dir, &g_tx_dir_h, &g_tx_title,
+	                &g_tx_btn[0], &g_tx_btn[1], &g_tx_btn[2], &g_cover_img };
+	int i;
+	(void)keep_font;
+	for (i = 0; i < (int)(sizeof(t) / sizeof(t[0])); i++)
+		if (t[i]->t) { t[i]->t->Release(); t[i]->t = 0; t[i]->w = t[i]->h = 0; }
+	g_tex_loaded = 0;   /* defensive: a GUI re-entry (only after a relaunch) reloads */
+}
+
 /* total bytes of the loaded GUI textures (A8R8G8B8, 4B/texel) for the memory overlay.
  * These persist the whole session (never released), so they're a real budget tenant. */
 extern "C" unsigned xbox_gui_vram_bytes(void)
