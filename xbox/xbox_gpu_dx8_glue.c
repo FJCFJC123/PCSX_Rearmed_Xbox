@@ -243,6 +243,9 @@ static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, u
 
 	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
 	o->color = c; o->u = u; o->v = v;
+	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
+	o->nx = (float)(sext11(vw) + g_off_x);
+	o->ny = (float)(sext11(vw >> 16) + g_off_y);
 	return (ah && aw < 0.999f);     /* perspective W applied? */
 }
 
@@ -257,6 +260,9 @@ static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
 		o->x = vx(vw); o->y = vy(vw);
 	}
 	o->color = c;
+	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
+	o->nx = (float)(sext11(vw) + g_off_x);
+	o->ny = (float)(sext11(vw >> 16) + g_off_y);
 }
 
 /* ----------------------------- textures -------------------------------- */
@@ -295,11 +301,15 @@ static unsigned short conv15(unsigned short t)
  * 16bpp results are just the slot. -1 = no texture. */
 #define TCACHE_MAX   512
 #define ICACHE_MAX   384
-#define PCACHE_MAX   320   /* palette CACHE size (cross-frame, for camera-revisit hits) */
-#define PAL_MAX_BINDS 192  /* per-frame distinct-palette BIND ceiling (under the ~256 NV2A
-                            * freeze) -- independent of the cache so a big cache can't bind
-                            * >192/frame; the 193rd distinct palette this frame -> 16bpp */
+#define PCACHE_MAX   1024  /* palette CACHE size. Raised 320->1024 (the 10-bit palslot field max) to
+                            * kill PMS (palette-refill) thrash on big-CLUT-working-set scenes. Palettes
+                            * are tiny (size-aware: P32=128B), so 1024 slots is only ~128KB-1MB. */
+#define PAL_MAX_BINDS 1024 /* per-frame distinct-palette BIND ceiling = cache size, backed by the 2MB
+                            * push-buffer (main.cpp). The old "~256 freeze" was push-buffer exhaustion,
+                            * not a palette-HW wall (palette-research.md); cheap P32 loads make it free. */
 #define TEX_PALETTED 0x40000000
+#define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
+                                   * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
 static struct { uint32_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
@@ -450,6 +460,16 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 	                        (int)(clut & 0x3f) * 16, (int)((clut >> 6) & 0x1ff),
 	                        g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
 #endif
+	/* framebuffer FEEDBACK: a 15-bit-direct (mode 2) read whose texpage sits over a
+	 * region we've RENDERED into -> sample the VRAM-RT (rendered content) instead of the
+	 * stale CPU cache. Fixes loader bleed. Conservative: only mode 2 + rendered region.
+	 * Shared PC + NV2A. */
+	if (mode == 2) {
+		extern int xbox_dx8_region_rendered(int, int, int, int);
+		int bx = (int)(tpage & 0xf) * 64, by = (int)((tpage >> 4) & 1) * 256;
+		if (xbox_dx8_region_rendered(bx, by, 256, 256))
+			return TEX_FROMRT | (tpage & 0x1f);
+	}
 	if (g_pal_enable && mode < 2 && xbox_dx8_idx_slots() > 0 && xbox_dx8_pal_slots() > 0) {
 		int ps = get_pal_slot(clut, mode);    /* palette first: -1 = pool full this frame -> 16bpp */
 		if (ps >= 0) {
@@ -492,6 +512,20 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	dx8_tvert t[3];
 	int paletted, slot, palslot; float sc;
 	if (tex < 0) return;
+	if (tex & TEX_FROMRT) {   /* framebuffer feedback: sample the VRAM-RT (normalized UV; backend scales) */
+		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
+		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
+		tvert(&t[0], v0, col(c0), (bx + u0 + 0.5f) * (1.0f/1024.0f), (by + t0 + 0.5f) * (1.0f/512.0f), a0);
+		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1);
+		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2);
+		t[0].w = t[1].w = t[2].w = 1.0f;   /* feedback is 2D -> affine */
+#ifdef PC_DX8
+		if (g_feedlog) { printf("[fb] TRI scr(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
+		                        t[0].x, t[0].y, t[1].x, t[1].y, t[2].x, t[2].y, t[0].u, t[0].v, t[2].u, t[2].v, bx, by, g_cur_blend); fflush(stdout); }
+#endif
+		xbox_dx8_draw_tris_fb(t, 1, g_cur_blend);
+		return;
+	}
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;          /* swizzled P8 -> normalized UVs */
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
@@ -536,18 +570,46 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 	dx8_tvert q[6];
 	int paletted, slot, palslot; float sc, u0, v0, u1, v1;
 	if (tex < 0) return;
+	if (tex & TEX_FROMRT) {   /* framebuffer feedback sprite: sample the VRAM-RT */
+		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
+		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
+		float ru0 = (bx + u + 0.5f) * (1.0f/1024.0f), rv0 = (by + v + 0.5f) * (1.0f/512.0f);
+		float ru1 = (bx + u + w - 0.5f) * (1.0f/1024.0f), rv1 = (by + v + h - 0.5f) * (1.0f/512.0f);
+		/* native dest corners (raw + E5 offset) so the feedback WRITE-BACK lands at the
+		 * right VRAM page -- this is the bg composite that populates the back buffer. */
+		float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);
+		float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
+		int j;
+		q[0].x = x0; q[0].y = y0; q[0].u = ru0; q[0].v = rv0; q[0].nx = nx0; q[0].ny = ny0;
+		q[1].x = x1; q[1].y = y0; q[1].u = ru1; q[1].v = rv0; q[1].nx = nx1; q[1].ny = ny0;
+		q[2].x = x1; q[2].y = y1; q[2].u = ru1; q[2].v = rv1; q[2].nx = nx1; q[2].ny = ny1;
+		q[3] = q[0]; q[4] = q[2];
+		q[5].x = x0; q[5].y = y1; q[5].u = ru0; q[5].v = rv1; q[5].nx = nx0; q[5].ny = ny1;
+		for (j = 0; j < 6; j++) { q[j].color = d; q[j].w = 1.0f; }
+#ifdef PC_DX8
+		if (g_feedlog) { printf("[fb] SPR scr=(%.0f,%.0f %.0fx%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
+		                        x0, y0, x1 - x0, y1 - y0, ru0, rv0, ru1, rv1, bx, by, g_cur_blend); fflush(stdout); }
+#endif
+		xbox_dx8_draw_tris_fb(q, 2, g_cur_blend);
+		return;
+	}
 	paletted = (tex & TEX_PALETTED) ? 1 : 0;
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
 	/* +0.5 / -0.5 texel: sample first/last texel CENTERS (avoid edge atlas bleed) */
 	u0 = (u + 0.5f) * sc; v0 = (v + 0.5f) * sc; u1 = (u + w - 0.5f) * sc; v1 = (v + h - 0.5f) * sc;
+	/* native VRAM corners (raw + E5 offset) for the VRAM-RT mirror */
+	{
+	float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);
+	float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
 	/* sprites are 2D screen-aligned: no perspective, w = 1 (affine) */
-	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d; q[0].w = 1.0f;
-	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d; q[1].w = 1.0f;
-	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d; q[2].w = 1.0f;
+	q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0; q[0].color = d; q[0].w = 1.0f; q[0].nx = nx0; q[0].ny = ny0;
+	q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0; q[1].color = d; q[1].w = 1.0f; q[1].nx = nx1; q[1].ny = ny0;
+	q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1; q[2].color = d; q[2].w = 1.0f; q[2].nx = nx1; q[2].ny = ny1;
 	q[3] = q[0]; q[4] = q[2];
-	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d; q[5].w = 1.0f;
+	q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1; q[5].color = d; q[5].w = 1.0f; q[5].nx = nx0; q[5].ny = ny1;
+	}
 	if (paletted) xbox_dx8_draw_tris_pal(q, 2, slot, palslot, g_cur_blend);
 	else          xbox_dx8_draw_tris_tex(q, 2, slot, g_cur_blend);
 #endif
@@ -570,6 +632,12 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
 	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
+	/* mirror the VRAM write (upload / VRAM-to-VRAM copy) into the VRAM-RT so
+	 * framebuffer-feedback reads of uploaded content are correct. Shared PC + NV2A. */
+	if (gpu.vram && w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512) {
+		extern void xbox_dx8_rt_upload(int, int, int, int, const unsigned short *);
+		xbox_dx8_rt_upload(x, y, w, h, (const unsigned short *)gpu.vram + y * 1024 + x);
+	}
 #ifdef PC_DX8
 	{
 		/* display-region writes (the loader's 2D image upload) are rare and exactly
@@ -679,12 +747,14 @@ static void quad_rect(int x, int y, int w, int h, unsigned long argb)
 {
 	dx8_vert q[6];
 	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
+	float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);       /* native VRAM corners */
+	float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
 	g_prim_count++;
-	q[0].x = x0; q[0].y = y0; q[0].color = argb;
-	q[1].x = x1; q[1].y = y0; q[1].color = argb;
-	q[2].x = x1; q[2].y = y1; q[2].color = argb;
+	q[0].x = x0; q[0].y = y0; q[0].color = argb; q[0].nx = nx0; q[0].ny = ny0;
+	q[1].x = x1; q[1].y = y0; q[1].color = argb; q[1].nx = nx1; q[1].ny = ny0;
+	q[2].x = x1; q[2].y = y1; q[2].color = argb; q[2].nx = nx1; q[2].ny = ny1;
 	q[3] = q[0]; q[4] = q[2];
-	q[5].x = x0; q[5].y = y1; q[5].color = argb;
+	q[5].x = x0; q[5].y = y1; q[5].color = argb; q[5].nx = nx0; q[5].ny = ny1;
 	xbox_dx8_draw_tris(q, 2, g_cur_blend);
 }
 
@@ -715,6 +785,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			if (g_feedlog) { printf("[feed] FILL raw=(%d,%d %dx%d) color=%06x disp=(%d,%d %dx%d)\n",
 			                        fx, fy, fw, fh, c & 0xffffff, g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
 #endif
+			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
+			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
 			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
 			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
@@ -844,6 +916,17 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 
 		default:
+			if (cmd >= 0x80 && cmd <= 0x9f) {   /* VRAM-to-VRAM copy: mirror on the RT (rendered content) */
+				extern void xbox_dx8_rt_copy(int, int, int, int, int, int);
+				int csx = p[1] & 0x3ff, csy = (p[1] >> 16) & 0x1ff;
+				int cdx = p[2] & 0x3ff, cdy = (p[2] >> 16) & 0x1ff;
+				int cw = ((p[3] - 1) & 0x3ff) + 1, ch = (((p[3] >> 16) - 1) & 0x1ff) + 1;
+#ifdef PC_DX8
+				if (g_feedlog) { printf("[fb] COPY src=(%d,%d) dst=(%d,%d) %dx%d\n", csx, csy, cdx, cdy, cw, ch); fflush(stdout); }
+#endif
+				xbox_dx8_rt_copy(csx, csy, cdx, cdy, cw, ch);
+				goto done;
+			}
 			if (cmd >= 0x80 && cmd <= 0xdf)   /* VRAM transfers: gpulib handles */
 				goto done;
 			break;   /* lines (0x40-0x5f) etc.: skipped in phase 1 */
@@ -902,6 +985,11 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	  if (down && !prev) { g_feedlog = !g_feedlog;
 	      printf("[feed] ==== TRACE %s (F11) ====\n", g_feedlog ? "ON" : "OFF"); fflush(stdout); }
 	  prev = down; }
+	{ static int prev8, st; int d8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+	  extern void xbox_dx8_show_vram_rt(int);
+	  if (d8 && !prev8) { st = !st; xbox_dx8_show_vram_rt(st);
+	      printf("[feed] ==== SHOW VRAM-RT %s (F8) ====\n", st ? "ON" : "OFF"); fflush(stdout); }
+	  prev8 = d8; }
 	{ static int prev9, st; int d9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
 	  extern void xbox_dx8_clear_each(int);
 	  if (d9 && !prev9) { st = !st; xbox_dx8_clear_each(st);

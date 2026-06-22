@@ -61,6 +61,16 @@ static void       *s_ram_base;       /* host base of PS1 RAM (psxM) */
 void  pgxp_set_ram_base(void *psxM) { s_ram_base = psxM; }
 void *pgxp_ram_base(void)           { return s_ram_base; }
 
+/* total bytes the PGXP shadows currently hold (memory overlay). On-demand from live
+ * state: vertex cache (mode-adaptive) + RAM shadow (Memory/Full only). 0 when OFF. */
+unsigned xbox_pgxp_bytes(void)
+{
+	unsigned b = 0;
+	if (s_vcache) b += (1u << s_vc_bits) * (unsigned)sizeof(pgxp_value);
+	if (s_ram)    b += PGXP_RAM_WORDS    * (unsigned)sizeof(pgxp_value);
+	return b;
+}
+
 /* PS1 data address -> shadow slot (RAM + its mirrors, or scratchpad), or NULL. */
 static pgxp_value *shadow_ptr(unsigned int a)
 {
