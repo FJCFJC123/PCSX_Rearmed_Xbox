@@ -24,7 +24,8 @@
  * + a time-based hold so it can't fire by accident mid-game. Time-based (not a
  * frame counter) so it's robust to the game's pad-poll rate. */
 #define RESET_COMBO_HOLD_MS 1000
-extern void xbox_soft_reset(void);   /* xbox_paths.c */
+extern void xbox_soft_reset(void);        /* xbox_paths.c */
+extern void xbox_dx8_overlay_cycle(void); /* xbox_gpu_dx8.cpp: off->perf->memory */
 int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
 
 static int    g_inited;
@@ -88,6 +89,16 @@ static void read_gamepad(struct PadDataS *pad)
 			combo_t0 = 0;
 			g_reset_hold_ms = 0;
 		}
+	}
+
+	/* overlay-cycle combo: L3 + R3 (both stick-clicks) together, EDGE-triggered ->
+	 * cycles off -> perf -> memory. Cosmetic, so a rare 2-button gesture is fine;
+	 * change the mask if a game actually uses L3+R3 simultaneously. */
+	{
+		static int was_down;
+		int down = (w & XINPUT_GAMEPAD_LEFT_THUMB) && (w & XINPUT_GAMEPAD_RIGHT_THUMB);
+		if (down && !was_down) xbox_dx8_overlay_cycle();
+		was_down = down;
 	}
 
 #define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)

@@ -130,6 +130,13 @@ void __cdecl main()
 
     IDirect3D8*       d3d = Direct3DCreate8(D3D_SDK_VERSION);
     IDirect3DDevice8* dev = NULL;
+    /* Enlarge the GPU push-buffer (default 512KB / 32KB kickoff) BEFORE CreateDevice.
+     * The 512KB default is what actually capped distinct palette/texture binds per frame
+     * (the "~256 freeze" was push-buffer exhaustion, NOT a palette-HW wall - see
+     * palette-research.md). More headroom lets us raise PAL_MAX_BINDS so the paletted path
+     * stops overflowing into the 16bpp fallback. 2MB/64KB: 2MB is a multiple of 64KB and
+     * 2MB/64KB=32 (>=4), per the SetPushBufferSize constraints. */
+    if (d3d) d3d->SetPushBufferSize(2 * 1024 * 1024, 64 * 1024);
     int fb_w = 640, fb_h = 480;
     for (int ci = 0; ci < ncand && !dev; ci++) {
         D3DPRESENT_PARAMETERS pp;

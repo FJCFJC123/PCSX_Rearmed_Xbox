@@ -133,6 +133,24 @@ static void clear_pillarbox_bars(void)
 static IDirect3DTexture9 *g_texpool[TEX_POOL_N];
 static int g_texpool_n;
 static IDirect3DTexture9 *g_vram_tex;   /* 1024x512 X1R5G5B5 = 1MB, VRAM background */
+
+/* ---- hybrid VRAM-RT (Phase 1) ---------------------------------------------
+ * A native 1024x512 render target that will mirror rendered geometry so the
+ * game's framebuffer-feedback texture reads see what we drew (fixes the loader
+ * legal-text bleed). MILESTONE 1: just stand it up + an F8 debug view that
+ * presents the RT instead of the frame, to prove the plumbing. Geometry
+ * mirroring (M2), upload mirroring (M3) and feedback routing (M4) come next. */
+static IDirect3DTexture9 *g_vram_rt;
+static IDirect3DSurface9 *g_vram_rt_surf;
+static IDirect3DTexture9 *g_copy_rt;       /* intermediate for RT->RT VRAM-to-VRAM copies */
+static IDirect3DSurface9 *g_copy_surf;
+static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
+extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
+
+/* GP0(80) VRAM-to-VRAM copy on the RENDERED content (the RT), not gpu.vram (which
+ * lacks our rendered geometry). Two-step via g_copy_rt since a surface can't be both
+ * StretchRect source and dest. Immediate: the source is persistent RT content. */
+extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h);
 static int g_ram_mb;
 
 // --------------------------- batching state --------------------------------
@@ -144,6 +162,106 @@ static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
 static int  g_bslot = -1;
 static int  g_bblend = 0;
 static int  g_flush_count = 0;
+
+/* ---- hybrid VRAM-RT frame geometry (M2) -----------------------------------
+ * As we draw the screen frame, accumulate a parallel copy in NATIVE VRAM coords
+ * (dx8_vert.nx/ny) here, then replay it once into the persistent VRAM-RT at
+ * present (rt_flush). Affine (XYZ+ortho, w=1) -- fine for the 2D feedback content
+ * we care about. Deferred replay assumes texture-cache slots aren't evicted
+ * mid-frame (true for loaders; revisited if it bites complex scenes). */
+struct RTV { float x, y, z; DWORD color; float u, v; };   /* XYZ | DIFFUSE | TEX1 */
+#define RT_FVF (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+#define RT_VTX 16384
+#define RT_CMD 2048
+static RTV g_rtv[RT_VTX];
+static int g_rtn;
+/* ordered RT command stream: type 0 = geometry (start,count,tex,blend),
+ * type 1 = fill (fx,fy,fw,fh,fc). Replayed in order so fills clear regions
+ * exactly as the game does -- this is what lets the RT persist without smearing. */
+/* type 2 = upload: blit captured pixels (g_rt_upbuf[bufoff], X1R5G5B5) into the RT at (fx,fy,fw,fh). */
+static struct { int type, start, count, tex, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
+static int g_rtcmdn;
+#define RT_UPBUF (1024 * 1024)   /* staging for one frame of upload pixels (shorts) */
+static unsigned short g_rt_upbuf[RT_UPBUF];
+static int g_rt_upn;
+
+static void rt_push_cmd(int tex, int blend, int start, int count)
+{
+	if (g_rtcmdn > 0) {   /* merge contiguous same-state geometry runs */
+		int k = g_rtcmdn - 1;
+		if (g_rtcmd[k].type == 0 && g_rtcmd[k].tex == tex && g_rtcmd[k].blend == blend &&
+		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
+	}
+	if (g_rtcmdn < RT_CMD) {
+		g_rtcmd[g_rtcmdn].type = 0;
+		g_rtcmd[g_rtcmdn].start = start; g_rtcmd[g_rtcmdn].count = count;
+		g_rtcmd[g_rtcmdn].tex = tex; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+	}
+}
+
+/* ---- dirty-region map (M4) -------------------------------------------------
+ * 32x32-px grid over the 1024x512 RT; a cell is "rendered" once geometry or a
+ * fill has written it. The glue queries this to tell framebuffer-FEEDBACK reads
+ * (texpage over a rendered region) apart from plain uploaded-texture reads.
+ * Persistent like the RT (matches its lifetime). */
+#define RT_CW 32   /* cells across (1024/32) */
+#define RT_CH 16   /* cells down  (512/32)  */
+static unsigned char g_rt_dirty[RT_CW * RT_CH];
+
+static void rt_mark_dirty(int x0, int y0, int x1, int y1)
+{
+	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++) g_rt_dirty[cy * RT_CW + cx] = 1;
+}
+
+extern "C" int xbox_dx8_region_rendered(int x, int y, int w, int h)
+{
+	int cx0 = x / 32, cy0 = y / 32, cx1 = (x + w - 1) / 32, cy1 = (y + h - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++)
+		if (g_rt_dirty[cy * RT_CW + cx]) return 1;
+	return 0;
+}
+
+/* GP0(02) fill: mirror into the RT command stream as a clear-rect (raw VRAM coords). */
+extern "C" void xbox_dx8_rt_fill(int fx, int fy, int fw, int fh, unsigned long argb)
+{
+	if (g_rtcmdn >= RT_CMD || fw <= 0 || fh <= 0) return;
+	g_rtcmd[g_rtcmdn].type = 1;
+	g_rtcmd[g_rtcmdn].fx = fx; g_rtcmd[g_rtcmdn].fy = fy;
+	g_rtcmd[g_rtcmdn].fw = fw; g_rtcmd[g_rtcmdn].fh = fh;
+	g_rtcmd[g_rtcmdn].fc = (DWORD)argb; g_rtcmdn++;
+	rt_mark_dirty(fx, fy, fx + fw, fy + fh);
+}
+
+/* VRAM upload / VRAM-to-VRAM copy: capture the (already-written) gpu.vram region and
+ * mirror it into the RT so framebuffer-feedback reads of uploaded content are correct.
+ * src is PS1 BGR555 with stride 1024; converted to X1R5G5B5 into the staging ring. */
+extern "C" void xbox_dx8_rt_upload(int x, int y, int w, int h, const unsigned short *src)
+{
+	int row, col, off;
+	if (g_rtcmdn >= RT_CMD || w <= 0 || h <= 0 || !src) return;
+	if (w > 1024) w = 1024; if (h > 512) h = 512;
+	if (g_rt_upn + w * h > RT_UPBUF) return;   /* ring full this frame -> drop (transient) */
+	off = g_rt_upn;
+	for (row = 0; row < h; row++) {
+		const unsigned short *s = src + row * 1024;
+		unsigned short *d = g_rt_upbuf + off + row * w;
+		for (col = 0; col < w; col++) {
+			unsigned short t = s[col];                       /* PS1 BGR555 */
+			d[col] = (unsigned short)(((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));  /* -> X1R5G5B5 */
+		}
+	}
+	g_rt_upn += w * h;
+	g_rtcmd[g_rtcmdn].type = 2;
+	g_rtcmd[g_rtcmdn].fx = x; g_rtcmd[g_rtcmdn].fy = y;
+	g_rtcmd[g_rtcmdn].fw = w; g_rtcmd[g_rtcmdn].fh = h;
+	g_rtcmd[g_rtcmdn].bufoff = off; g_rtcmdn++;
+	rt_mark_dirty(x, y, x + w, y + h);
+}
 
 static void create_tex_pool(void);
 
@@ -226,15 +344,17 @@ static void flush_batch(void)
 			g_dev->SetFVF(FVF_GEOM);
 		} else {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 */
-			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			/* mode 1 = uploaded texture (skip transparent texel 0); mode 2 = framebuffer
+			 * feedback from the VRAM-RT -> copy the whole region (no alpha test). */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, mode == 2 ? FALSE : TRUE);
 			g_dev->SetFVF(FVF_TEX);
 		}
 		g_applied_mode = mode;
 	}
 	if (mode == 0) {
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
-	} else {                                     /* 16bpp expanded texture */
-		IDirect3DTexture9 *t = g_texpool[g_bslot];
+	} else {                                     /* 1 = 16bpp cache texture, 2 = VRAM-RT feedback */
+		IDirect3DTexture9 *t = (mode == 2) ? g_vram_rt : g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
 	}
@@ -368,6 +488,10 @@ extern "C" void xbox_dx8_shutdown(void)
 	for (i = 0; i < g_texpool_n; i++) if (g_texpool[i]) { g_texpool[i]->Release(); g_texpool[i] = 0; }
 	g_texpool_n = 0;
 	if (g_vram_tex) { g_vram_tex->Release(); g_vram_tex = 0; }
+	if (g_vram_rt_surf) { g_vram_rt_surf->Release(); g_vram_rt_surf = 0; }
+	if (g_vram_rt) { g_vram_rt->Release(); g_vram_rt = 0; }
+	if (g_copy_surf) { g_copy_surf->Release(); g_copy_surf = 0; }
+	if (g_copy_rt) { g_copy_rt->Release(); g_copy_rt = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -383,6 +507,16 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		DXV *o = &g_bflat[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
+	}
+	/* mirror into the VRAM-RT geometry (native VRAM coords) + mark the region rendered */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(-1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 	}
 }
 
@@ -404,6 +538,44 @@ static void create_tex_pool(void)
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_X1R5G5B5,
 	                     D3DPOOL_MANAGED, &g_vram_tex, NULL);
+
+	/* hybrid VRAM-RT: native 1024x512 render-target texture, X1R5G5B5 to match PS1
+	 * VRAM; fall back to A8R8G8B8 if 16-bit render targets aren't supported. */
+	if (FAILED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X1R5G5B5,
+	                                D3DPOOL_DEFAULT, &g_vram_rt, NULL)))
+		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+		                     D3DPOOL_DEFAULT, &g_vram_rt, NULL);
+	if (g_vram_rt) g_vram_rt->GetSurfaceLevel(0, &g_vram_rt_surf);
+	if (g_vram_rt_surf) {   /* init the persistent RT to black (it is never blanket-cleared after this) */
+		IDirect3DSurface9 *bb = NULL;
+		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
+			g_dev->SetRenderTarget(0, g_vram_rt_surf);
+			g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+			g_dev->SetRenderTarget(0, bb); bb->Release();
+		}
+	}
+	if (g_vram_rt) {   /* matching-format intermediate for RT->RT VRAM-to-VRAM copies */
+		D3DSURFACE_DESC sd;
+		g_vram_rt->GetLevelDesc(0, &sd);
+		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, sd.Format,
+		                     D3DPOOL_DEFAULT, &g_copy_rt, NULL);
+		if (g_copy_rt) g_copy_rt->GetSurfaceLevel(0, &g_copy_surf);
+	}
+}
+
+/* VRAM-to-VRAM copy on the RT (rendered content). src region -> g_copy_rt -> dst region. */
+extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
+{
+	RECT sr, dr;
+	if (!g_vram_rt_surf || !g_copy_surf || w <= 0 || h <= 0) return;
+	if (sx + w > 1024) w = 1024 - sx; if (sy + h > 512) h = 512 - sy;
+	if (dx + w > 1024) w = 1024 - dx; if (dy + h > 512) h = 512 - dy;
+	if (w <= 0 || h <= 0 || sx < 0 || sy < 0 || dx < 0 || dy < 0) return;
+	sr.left = sx; sr.top = sy; sr.right = sx + w; sr.bottom = sy + h;
+	dr.left = dx; dr.top = dy; dr.right = dx + w; dr.bottom = dy + h;
+	if (FAILED(g_dev->StretchRect(g_vram_rt_surf, &sr, g_copy_surf, &sr, D3DTEXF_NONE))) return;
+	g_dev->StretchRect(g_copy_surf, &sr, g_vram_rt_surf, &dr, D3DTEXF_NONE);
+	rt_mark_dirty(dx, dy, dx + w, dy + h);
 }
 
 /* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
@@ -529,6 +701,51 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		 * to one edge texel (the "small square" instead of the SCE/glyph texture). */
 		o->u = v[i].u * (1.0f / 256.0f);
 		o->v = v[i].v * (1.0f / 256.0f);
+	}
+	/* mirror into the VRAM-RT geometry (native VRAM coords, same normalized UVs) + mark rendered */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u * (1.0f / 256.0f); o->v = v[k].v * (1.0f / 256.0f);
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(slot, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
+}
+
+/* M4: framebuffer-FEEDBACK draw -- sample the VRAM-RT (rendered content) instead of the
+ * CPU texture cache. v->u,v are RT-normalized (0..1 over the 1024x512 RT), set by the
+ * glue from the texpage base. Drawn to the backbuffer (screen coords) like normal tex. */
+extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || !g_vram_rt) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 2 || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 2; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+		o->color = v[i].color;
+		o->u = v[i].u; o->v = v[i].v;   /* already RT-normalized -- do NOT divide by 256 */
+	}
+	/* On real HW a feedback draw WRITES the framebuffer (VRAM); mirror it into the RT
+	 * at the dest native coords (RT->RT via the rt_flush snapshot) so a later feedback
+	 * read of this region sees the composited result -- fixes loader feedback chains. */
+	if (g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u; o->v = v[k].v;   /* dest = native pos, UV = RT source region */
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 	}
 }
 
@@ -671,6 +888,109 @@ static void draw_overlay(int flush_count)
 	ov_flush();
 }
 
+/* ortho mapping native VRAM space [0,1024]x[0,512] -> clip, for the VRAM-RT pass */
+static void set_rt_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/1024.0f, 0, 0, 0,
+	                   0, -2.0f/512.0f, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
+/* replay the frame's accumulated native-coord geometry into the VRAM-RT */
+static void rt_flush(void)
+{
+	IDirect3DSurface9 *bb = NULL;
+	int i, have_fb = 0;
+	if (!g_vram_rt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; return; }  /* nothing to mirror */
+	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtn = 0; g_rtcmdn = 0; return; }
+	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
+	 * surface). Take it now, while the RT isn't the active target. */
+	for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 4) { have_fb = 1; break; }
+	if (have_fb && g_copy_surf) g_dev->StretchRect(g_vram_rt_surf, NULL, g_copy_surf, NULL, D3DTEXF_NONE);
+	g_dev->SetRenderTarget(0, g_vram_rt_surf);
+	/* M3: NO per-frame clear -- the RT persists like real VRAM; the game's own
+	 * fill-rects (type 1 below) clear regions in command order. */
+	set_rt_ortho();
+	g_dev->SetFVF(RT_FVF);
+	for (i = 0; i < g_rtcmdn; i++) {
+		if (g_rtcmd[i].type == 1) {   /* fill: clear the VRAM rect (RT pixels == VRAM pixels) */
+			D3DRECT r;
+			int x0 = g_rtcmd[i].fx, y0 = g_rtcmd[i].fy;
+			int x1 = x0 + g_rtcmd[i].fw, y1 = y0 + g_rtcmd[i].fh;
+			if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+			if (x1 > 1024) x1 = 1024; if (y1 > 512) y1 = 512;
+			if (x1 <= x0 || y1 <= y0) continue;
+			r.x1 = x0; r.y1 = y0; r.x2 = x1; r.y2 = y1;
+			g_dev->Clear(1, &r, D3DCLEAR_TARGET, g_rtcmd[i].fc, 1.0f, 0);
+		} else if (g_rtcmd[i].type == 2) {   /* upload: stage into g_vram_tex, blit into the RT (opaque copy) */
+			int ux = g_rtcmd[i].fx, uy = g_rtcmd[i].fy, uw = g_rtcmd[i].fw, uh = g_rtcmd[i].fh, row;
+			D3DLOCKED_RECT lr; RECT dst; RTV q[6]; int j;
+			float x0 = (float)ux, y0 = (float)uy, x1 = (float)(ux + uw), y1 = (float)(uy + uh);
+			float u0 = ux / 1024.0f, v0 = uy / 512.0f, u1 = (ux + uw) / 1024.0f, v1 = (uy + uh) / 512.0f;
+			dst.left = ux; dst.top = uy; dst.right = ux + uw; dst.bottom = uy + uh;
+			if (!g_vram_tex || FAILED(g_vram_tex->LockRect(0, &lr, &dst, 0))) continue;
+			for (row = 0; row < uh; row++)
+				memcpy((char *)lr.pBits + row * lr.Pitch, g_rt_upbuf + g_rtcmd[i].bufoff + row * uw, uw * 2);
+			g_vram_tex->UnlockRect(0);
+			q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0;
+			q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0;
+			q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1;
+			q[3] = q[0]; q[4] = q[2];
+			q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1;
+			for (j = 0; j < 6; j++) { q[j].z = 0.0f; q[j].color = 0xffffffff; }
+			apply_blend(0);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+			g_dev->SetTexture(0, g_vram_tex);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
+		} else if (g_rtcmd[i].type == 4) {   /* feedback write-back: sample the RT snapshot -> write the RT dest */
+			if (!g_copy_rt) continue;
+			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			g_dev->SetTexture(0, g_copy_rt);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		} else {                      /* geometry */
+			int tex = g_rtcmd[i].tex;
+			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
+			if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
+			else { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); g_dev->SetTexture(0, g_texpool[tex]); }
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		}
+	}
+	g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
+	bb->Release();
+	set_ortho();                     /* restore backbuffer projection */
+	invalidate_state_cache();        /* RT pass poked stage/blend/texture state */
+	g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0;
+}
+
+/* draw a texture across the whole backbuffer (debug: view the VRAM-RT) */
+static void draw_fullscreen_tex(IDirect3DTexture9 *t)
+{
+	DXVT q[6]; int i;
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	q[0].x = 0; q[0].y = 0; q[0].u = 0; q[0].v = 0;
+	q[1].x = W; q[1].y = 0; q[1].u = 1; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = 1; q[2].v = 1;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0; q[5].v = 1;
+	for (i = 0; i < 6; i++) { q[i].z = 0; q[i].rhw = 1; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, t);
+	g_dev->SetFVF(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	invalidate_state_cache();
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -678,6 +998,10 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (!g_dev) return;
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
+
+	/* M2: replay this frame's geometry into the VRAM-RT (native VRAM coords) */
+	rt_flush();
+	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
 
 	/* FPS over ~500ms windows */
 	g_fps_frames++;

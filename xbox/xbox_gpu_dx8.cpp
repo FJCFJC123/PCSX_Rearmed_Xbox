@@ -79,6 +79,112 @@ static int g_scene;
 static IDirect3DTexture8 *g_comp_tex;
 static IDirect3DSurface8 *g_comp;
 
+/* ===================== hybrid VRAM-RT (NV2A port of the PC path) ============
+ * A PRIVATE 1024x512 X1R5G5B5 render target that mirrors PS1 VRAM (rendered
+ * geometry + fills + uploads + copies) in native VRAM coords, so framebuffer-
+ * FEEDBACK texture reads sample rendered content instead of stale gpu.vram.
+ * NV2A specifics vs the PC D3D9 twin: LIN format (row-major render+sample),
+ * LIN textures sample with TEXEL UVs (0..w, not normalized), CopyRects instead
+ * of StretchRect. g_frt_copy is the snapshot/copy intermediate (a surface can't
+ * be both CopyRects src and dst, nor the active render target). */
+static IDirect3DTexture8 *g_frt;          /* the VRAM-RT (X1R5G5B5, 1MB) */
+static IDirect3DSurface8 *g_frt_surf;
+static IDirect3DTexture8 *g_frt_copy;     /* snapshot intermediate for RT->RT (1MB) */
+static IDirect3DSurface8 *g_frt_copy_surf;
+#define FVF_RT (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)   /* native-coord RT pass (ortho, XYZ) */
+struct RTV { float x, y, z; DWORD color; float u, v; };
+
+/* ordered RT command stream: type 0 = geometry, 1 = fill, 2 = upload, 4 = feedback
+ * write-back. Geometry carries texkind (0 flat / 1 16bpp / 2 paletted) + slot +
+ * palslot (NV2A paletted path is active, unlike the PC twin). */
+#define RT_VTX   16384
+#define RT_CMD   2048
+#define RT_UPBUF (1024 * 1024)
+static RTV g_rtv[RT_VTX];
+static int g_rtn;
+static struct { int type, start, count, texkind, slot, palslot, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
+static int g_rtcmdn;
+static unsigned short g_rt_upbuf[RT_UPBUF];   /* one frame of upload pixels (X1R5G5B5) */
+static int g_rt_upn;
+
+/* 32px dirty-region grid over the 1024x512 RT: a cell is "rendered" once geometry
+ * or a fill wrote it -> the glue tells framebuffer-feedback reads from plain
+ * uploaded-texture reads. */
+#define RT_CW 32
+#define RT_CH 16
+static unsigned char g_rt_dirty[RT_CW * RT_CH];
+
+static void rt_mark_dirty(int x0, int y0, int x1, int y1)
+{
+	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++) g_rt_dirty[cy * RT_CW + cx] = 1;
+}
+
+extern "C" int xbox_dx8_region_rendered(int x, int y, int w, int h)
+{
+	int cx0 = x / 32, cy0 = y / 32, cx1 = (x + w - 1) / 32, cy1 = (y + h - 1) / 32, cx, cy;
+	if (cx0 < 0) cx0 = 0; if (cy0 < 0) cy0 = 0;
+	if (cx1 > RT_CW - 1) cx1 = RT_CW - 1; if (cy1 > RT_CH - 1) cy1 = RT_CH - 1;
+	for (cy = cy0; cy <= cy1; cy++) for (cx = cx0; cx <= cx1; cx++)
+		if (g_rt_dirty[cy * RT_CW + cx]) return 1;
+	return 0;
+}
+
+/* push a geometry run into the RT command stream (merge contiguous same-state runs) */
+static void rt_push_cmd(int texkind, int slot, int palslot, int blend, int start, int count)
+{
+	if (g_rtcmdn > 0) {
+		int k = g_rtcmdn - 1;
+		if (g_rtcmd[k].type == 0 && g_rtcmd[k].texkind == texkind && g_rtcmd[k].slot == slot &&
+		    g_rtcmd[k].palslot == palslot && g_rtcmd[k].blend == blend &&
+		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
+	}
+	if (g_rtcmdn < RT_CMD) {
+		g_rtcmd[g_rtcmdn].type = 0; g_rtcmd[g_rtcmdn].texkind = texkind;
+		g_rtcmd[g_rtcmdn].slot = slot; g_rtcmd[g_rtcmdn].palslot = palslot;
+		g_rtcmd[g_rtcmdn].blend = blend; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = count; g_rtcmdn++;
+	}
+}
+
+/* GP0(02) fill: mirror into the RT command stream as a clear-rect (raw VRAM coords). */
+extern "C" void xbox_dx8_rt_fill(int fx, int fy, int fw, int fh, unsigned long argb)
+{
+	if (g_rtcmdn >= RT_CMD || fw <= 0 || fh <= 0) return;
+	g_rtcmd[g_rtcmdn].type = 1;
+	g_rtcmd[g_rtcmdn].fx = fx; g_rtcmd[g_rtcmdn].fy = fy;
+	g_rtcmd[g_rtcmdn].fw = fw; g_rtcmd[g_rtcmdn].fh = fh;
+	g_rtcmd[g_rtcmdn].fc = (DWORD)argb; g_rtcmdn++;
+	rt_mark_dirty(fx, fy, fx + fw, fy + fh);
+}
+
+/* VRAM upload / copy: capture the (already-written) gpu.vram region (PS1 BGR555,
+ * stride 1024) converted to A1R5G5B5 into the staging ring; replayed as a blit. */
+extern "C" void xbox_dx8_rt_upload(int x, int y, int w, int h, const unsigned short *src)
+{
+	int row, col, off;
+	if (g_rtcmdn >= RT_CMD || w <= 0 || h <= 0 || !src) return;
+	if (w > 1024) w = 1024; if (h > 512) h = 512;
+	if (g_rt_upn + w * h > RT_UPBUF) return;   /* ring full this frame -> drop (transient) */
+	off = g_rt_upn;
+	for (row = 0; row < h; row++) {
+		const unsigned short *s = src + row * 1024;
+		unsigned short *d = g_rt_upbuf + off + row * w;
+		for (col = 0; col < w; col++) {
+			unsigned short t = s[col];   /* PS1 BGR555 -> A1R5G5B5 (R<<10, B>>10) */
+			d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));
+		}
+	}
+	g_rt_upn += w * h;
+	g_rtcmd[g_rtcmdn].type = 2;
+	g_rtcmd[g_rtcmdn].fx = x; g_rtcmd[g_rtcmdn].fy = y;
+	g_rtcmd[g_rtcmdn].fw = w; g_rtcmd[g_rtcmdn].fh = h;
+	g_rtcmd[g_rtcmdn].bufoff = off; g_rtcmdn++;
+	rt_mark_dirty(x, y, x + w, y + h);
+}
+
 
 /* untransformed verts (XYZ) through an ortho matrix: lets the NV2A do PROPER
  * frustum clipping. Pre-transformed XYZRHW only gets guard-band clipping, which
@@ -168,6 +274,19 @@ static void set_ortho(void)
 	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
 }
 
+/* ortho for the VRAM-RT pass: native VRAM space [0,1024]x[0,512] -> clip */
+static void set_rt_ortho(void)
+{
+	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+	D3DMATRIX proj = { 2.0f/1024.0f, 0, 0, 0,
+	                   0, -2.0f/512.0f, 0, 0,
+	                   0, 0, 1, 0,
+	                   -1.0f, 1.0f, 0.0f, 1.0f };
+	g_dev->SetTransform(D3DTS_WORLD, &id);
+	g_dev->SetTransform(D3DTS_VIEW, &id);
+	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
+}
+
 /* keep the border bars black without touching the persistent content area: clear
  * the strips outside the image area. Side strips for 4:3 pillarbox; top/bottom for
  * a 16:9 letterbox on a 4:3 backbuffer. No-op when the image fills the screen. */
@@ -216,6 +335,10 @@ extern "C" void xbox_dx8_shutdown(void)
 	}
 	if (g_comp) { g_comp->Release(); g_comp = 0; }
 	if (g_comp_tex) { g_comp_tex->Release(); g_comp_tex = 0; }
+	if (g_frt_surf) { g_frt_surf->Release(); g_frt_surf = 0; }
+	if (g_frt) { g_frt->Release(); g_frt = 0; }
+	if (g_frt_copy_surf) { g_frt_copy_surf->Release(); g_frt_copy_surf = 0; }
+	if (g_frt_copy) { g_frt_copy->Release(); g_frt_copy = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -224,7 +347,9 @@ extern "C" void xbox_dx8_shutdown(void)
  * hardware palettes built from the CLUT. 2x more textures fit in the same RAM ->
  * far less cache thrash (the old all-16bpp pool evicted 40-90 texpages/frame). The
  * 16bpp pool above is the 15-bit-direct + paletted-overflow fallback. */
-#define IDX_POOL_N 192   /* working set is ~30-60 texpages; 192 is ample + frees ~8MB for the JIT */
+#define IDX_POOL_N  288  /* P8 index array size = 128MB count (was 192; +6MB at 64KB/slot). 64KB/slot */
+#define IDX_POOL_64 208  /* 64MB index count (was 192; +1MB only -- +3MB re-overflowed the 64MB budget
+                          * once the 1024-palette pool's alloc overhead is counted). */
 static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
 static int g_idxpool_n;
 /* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
@@ -235,9 +360,22 @@ static int g_idxpool_n;
  * (under the ~256 NV2A per-frame freeze), so the pool can hold more palettes for
  * camera-revisit hits (Spyro spin churn) without binding >192/frame. 320 stays
  * under the ~384 object-resource limit that froze the 64MB console. */
-#define PAL_POOL_N 320
+#define PAL_POOL_N 1024  /* palette objects = PCACHE_MAX (10-bit palslot max). Tiny (P32=128B each)
+                          * so ~128KB-1MB total; raised 320->1024 to kill PMS thrash. */
 static D3DPalette *g_palpool[PAL_POOL_N];
+static unsigned char g_palsize[PAL_POOL_N];   /* current D3DPALETTESIZE per slot (size-aware palettes) */
 static int g_palpool_n;
+
+/* NV2A loads palettes proportional to size (256->128clk ... 32->16clk). PS1 4-bit
+ * CLUTs need only 16 colors, so a D3DPALETTE_32 is an 8x cheaper HW load than P256.
+ * D3DPALETTESIZE is fixed at CreatePalette time -> we size the slot to the fill. */
+static D3DPALETTESIZE pal_size_for(int ncol)
+{
+	if (ncol <= 32)  return D3DPALETTE_32;
+	if (ncol <= 64)  return D3DPALETTE_64;
+	if (ncol <= 128) return D3DPALETTE_128;
+	return D3DPALETTE_256;
+}
 
 /* the displayed VRAM region, shown as the frame background for image-only frames
  * (loading screens / logos the game uploads to VRAM but never draws as polys). */
@@ -325,26 +463,32 @@ static void apply_blend(int b)
 static void flush_batch(void)
 {
 	int mode = g_bmode;
+	/* config id: 0 = flat, 1 = textured + alpha-test, 2 = textured no-alpha-test
+	 * (framebuffer feedback, texkind 2 -> sample the VRAM-RT as a copy). */
+	int cfg = (mode == 0) ? 0 : (g_btexkind == 2 ? 2 : 1);
 	if (g_bn <= 0) { g_bmode = -1; return; }
 	g_flush_count++;
 	apply_blend(g_bblend);                       /* cached: no-op if blend unchanged */
-	if (mode != g_applied_mode) {                /* flat<->textured config: set once per run */
-		if (mode == 0) {
+	if (cfg != g_applied_mode) {                 /* flat/textured/feedback config: set once per run */
+		if (cfg == 0) {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);   /* -> diffuse */
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 			g_dev->SetVertexShader(FVF_GEOM);
 		} else {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 = PS1 texel*color/128 */
-			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);               /* skip texel 0 */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, cfg == 2 ? FALSE : TRUE); /* feedback = full copy */
 			g_dev->SetVertexShader(FVF_TEX);
 		}
-		g_applied_mode = mode;
+		g_applied_mode = cfg;
 	}
 	if (mode == 0) {
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_bflat, sizeof(DXV));
 	} else if (g_btexkind == 0) {                /* 16bpp expanded texture */
 		IDirect3DTexture8 *t = g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }  /* slot usually changes */
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
+	} else if (g_btexkind == 2) {                /* framebuffer feedback: sample the VRAM-RT */
+		if (g_frt != g_applied_tex) { g_dev->SetTexture(0, g_frt); g_applied_tex = g_frt; }
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_bn / 3, g_btex, sizeof(DXVT));
 	} else {                                     /* paletted: P8 index texture + CLUT palette */
 		IDirect3DTexture8 *t = g_idxpool[g_bslot];
@@ -425,6 +569,16 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
 		o->color = v[i].color;
 	}
+	/* mirror into the VRAM-RT (native coords, flat) + mark rendered */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(0, -1, -1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
 }
 
 static void create_low_pool(int n)   /* normal D3D textures (low RAM) */
@@ -454,7 +608,9 @@ static void create_pal_pool(int n)
 {
 	int i;
 	for (i = 0; i < n; i++) {
-		if (FAILED(g_dev->CreatePalette(D3DPALETTE_256, &g_palpool[i]))) break;
+		/* start small: 4-bit is the common PS1 case; pal_update grows a slot to P256 on demand */
+		if (FAILED(g_dev->CreatePalette(D3DPALETTE_32, &g_palpool[i]))) break;
+		g_palsize[i] = (unsigned char)D3DPALETTE_32;
 		g_palpool_n = i + 1;
 	}
 }
@@ -480,7 +636,7 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 		 * masses of free upper bank, so we give it a generous 296 slots (37MB) for ~zero
 		 * fallback miss; the P8 index + palettes go in low RAM. Cuts the 16bpp (texpage,clut)
 		 * re-decode thrash the old all-16bpp 128MB path suffered (MIS ~40 -> ~5). */
-		for (i = 0; i < 296; i++) {
+		for (i = 0; i < 208; i++) {   /* 16bpp fallback, upper bank: 296->208 (37MB->26MB), frees 11MB; index grows in low RAM */
 			ULONG pa;
 			/* upper-restricted: confined to the free upper bank, off the low 64MB
 			 * the audio DMA needs. Write-combine for coherent GPU texture reads. */
@@ -505,17 +661,35 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 			create_pal_pool(PAL_POOL_N);
 		}
 	} else {
-		/* 64MB (memory-tight). Pools sized to leave ~8MB headroom for the Lightrec JIT on
-		 * area loads (OOM at 63/64MB used was the freeze). 104*128KB (16bpp fallback) +
-		 * 192*64KB (index) + 192 palettes = ~26MB. The 16bpp pool is the paletted-overflow
-		 * sink, so it gets the extra 5MB to absorb heavy-CLUT scenes (PMS 400+ stress).
-		 * The eviction guard keeps any remaining overflow safe (skip prim, never freeze). */
-		create_low_pool(104);
-		create_idx_pool(IDX_POOL_N);
+		/* 64MB (memory-tight). The 16bpp pool is only the FALLBACK (15-bit-direct +
+		 * paletted-overflow sink); the idx pool is the primary cache. Trimmed 104 -> 48
+		 * (-7MB, 56*128KB) to restore booting after the VRAM-RT pushed init past 64MB.
+		 * The eviction guard keeps overflow safe (skip prim, never freeze); watch MIS if a
+		 * heavy-CLUT scene thrashes -- can nudge back up once headroom allows. */
+		create_low_pool(16);            /* 16bpp fallback: 48->16 (6MB->2MB); keeps the 15-bit-direct working set */
+		create_idx_pool(IDX_POOL_64);   /* P8 index: 192->208 (+1MB), funded by the trim above */
 		create_pal_pool(PAL_POOL_N);
 	}
 	g_dev->CreateTexture(1024, 512, 1, 0, D3DFMT_LIN_A1R5G5B5,
 	                     D3DPOOL_DEFAULT, &g_vram_tex);   /* VRAM background (1MB, low) */
+
+	/* hybrid VRAM-RT: private X1R5G5B5 render target (=PS1 1555; A1R5G5B5 hangs the
+	 * NV2A per the RTT spike) + a same-format copy intermediate. LIN so it renders +
+	 * samples row-major (texel UVs), like g_comp/g_vram_tex. */
+	if (SUCCEEDED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_X1R5G5B5,
+	                                   D3DPOOL_DEFAULT, &g_frt)) && g_frt)
+		g_frt->GetSurfaceLevel(0, &g_frt_surf);
+	if (SUCCEEDED(g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_X1R5G5B5,
+	                                   D3DPOOL_DEFAULT, &g_frt_copy)) && g_frt_copy)
+		g_frt_copy->GetSurfaceLevel(0, &g_frt_copy_surf);
+	if (g_frt_surf) {   /* init the persistent RT to black (never blanket-cleared after this) */
+		IDirect3DSurface8 *bb = 0;
+		if (SUCCEEDED(g_dev->GetRenderTarget(&bb)) && bb) {
+			g_dev->SetRenderTarget(g_frt_surf, NULL);
+			g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);
+			g_dev->SetRenderTarget(bb, NULL); bb->Release();
+		}
+	}
 }
 
 /* upload the displayed VRAM region (already A1R5G5B5) and draw it as a full-screen
@@ -643,6 +817,16 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
 	}
+	/* mirror into the VRAM-RT (native coords, 16bpp; texel UVs same as the display) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(1, slot, -1, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
 }
 
 extern "C" int xbox_dx8_idx_slots(void) { return g_idxpool_n; }
@@ -665,8 +849,19 @@ extern "C" void xbox_dx8_pal_update(int palslot, const unsigned int *pal_argb, i
 {
 	D3DCOLOR *pe;
 	int i;
+	D3DPALETTESIZE want;
 	if (palslot < 0 || palslot >= g_palpool_n) return;
 	if (g_bmode == 1 && g_btexkind == 1 && g_bpal == palslot) flush_batch();  /* palette in flight */
+	/* size-aware: resize the slot's palette object to fit ncol (4-bit -> P32 = 8x cheaper load).
+	 * The glue's in-frame eviction guard + the flush above ensure this slot isn't mid-draw,
+	 * so the Release is not on an in-flight resource (avoids the NV2A in-use-release hazard). */
+	want = pal_size_for(ncol);
+	if ((D3DPALETTESIZE)g_palsize[palslot] != want) {
+		if (g_applied_pal == g_palpool[palslot]) { g_dev->SetPalette(0, NULL); g_applied_pal = NULL; }
+		if (g_palpool[palslot]) g_palpool[palslot]->Release();
+		if (FAILED(g_dev->CreatePalette(want, &g_palpool[palslot]))) { g_palpool[palslot] = NULL; return; }
+		g_palsize[palslot] = (unsigned char)want;
+	}
 	if (SUCCEEDED(g_palpool[palslot]->Lock(&pe, 0))) {
 		for (i = 0; i < ncol; i++) pe[i] = pal_argb[i];
 		g_palpool[palslot]->Unlock();
@@ -688,6 +883,51 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;
+	}
+	/* mirror into the VRAM-RT (native coords, paletted: P8 index + CLUT) */
+	if (g_rtn + nv <= RT_VTX) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		rt_push_cmd(2, idxslot, palslot, blend, start, nv);
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
+	}
+}
+
+/* framebuffer FEEDBACK draw: sample the VRAM-RT (rendered content) instead of the
+ * cache. The glue passes NORMALIZED UVs (PC convention); LIN textures on the NV2A
+ * sample with TEXEL coords, so scale by the RT size. Drawn to g_comp (display) like
+ * normal tex (texkind 2); ALSO mirrored back INTO the RT (type-4) so a later feedback
+ * read of this region sees the composited result (loader feedback chains). */
+extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
+{
+	int i, nv = ntris * 3;
+	if (!g_dev || !g_scene || ntris <= 0 || !g_frt) return;
+	if (nv > BATCH_VTX) nv = BATCH_VTX;
+	if (g_bmode != 1 || g_btexkind != 2 || g_bblend != blend) flush_batch();
+	if (g_bn + nv > BATCH_VTX) flush_batch();
+	g_bmode = 1; g_btexkind = 2; g_bblend = blend;
+	for (i = 0; i < nv; i++) {
+		DXVT *o = &g_btex[g_bn++];
+		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
+		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+		o->color = v[i].color;
+		o->u = v[i].u * 1024.0f; o->v = v[i].v * 512.0f;   /* normalized -> RT texel */
+	}
+	/* write-back into the RT (RT->RT via the rt_flush snapshot): dest = native coords,
+	 * source UV = RT texel (same scaling). */
+	if (g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
+		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
+			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
+			o->u = v[k].u * 1024.0f; o->v = v[k].v * 512.0f;
+			if (v[k].nx < minx) minx = v[k].nx; if (v[k].nx > maxx) maxx = v[k].nx;
+			if (v[k].ny < miny) miny = v[k].ny; if (v[k].ny > maxy) maxy = v[k].ny; }
+		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
+		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
+		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
 	}
 }
 
@@ -812,12 +1052,15 @@ static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Pr
 static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
 /* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
 static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg, g_spu_avg;
-extern "C" unsigned int xbox_spu_us_frame;   /* SPU-mix us/frame, read+reset here */
+extern "C" unsigned int xbox_spu_us_frame;   /* SPU-mix us/frame (dfsound do_samples), read+reset here */
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
-static int g_overlay_on = 1;
-extern "C" void xbox_dx8_overlay(int on) { g_overlay_on = on; }
+/* overlay mode: 0 = off, 1 = perf panel, 2 = memory page. Cycled in-game (xbox_input.c)
+ * or set initially from the diag config. draw_corner (FPS/RAM) is always drawn regardless. */
+static int g_overlay_mode = 1;
+extern "C" void xbox_dx8_overlay(int mode) { g_overlay_mode = (mode < 0 || mode > 2) ? 0 : mode; }
+extern "C" void xbox_dx8_overlay_cycle(void) { g_overlay_mode = (g_overlay_mode + 1) % 3; }
 
 static unsigned int g_fps_frames, g_fps_t0, g_fps_value;
 
@@ -849,9 +1092,13 @@ static void ov_rect(float x, float y, float w, float h, DWORD c)
 	q[5].x = x;     q[5].y = y + h; q[5].z = 0; q[5].color = c;
 	g_ov_n += 6;
 }
+/* overlay pixel scale: 1 @ 480-line, 2 @ 720, 3 @ 1080 -> ~constant on-screen size
+ * regardless of backbuffer resolution. All overlay metrics derive from this so the
+ * panels scale + reposition with g_fb_w/g_fb_h (resolution + aspect aware). */
+static int ov_scale(void) { int s = g_fb_h / 360; return s < 1 ? 1 : s; }
 static void ov_text(int x, int y, const char *s, DWORD c)
 {
-	int i, j, row, col;
+	int i, j, row, col, S = ov_scale(), cell = 2 * S, adv = 8 * S;
 	for (i = 0; s[i]; i++) {
 		int gi = (int)(sizeof(DFONT_CHARS) - 1);   /* default: past end -> blank */
 		for (j = 0; DFONT_CHARS[j]; j++) if (DFONT_CHARS[j] == s[i]) { gi = j; break; }
@@ -859,7 +1106,8 @@ static void ov_text(int x, int y, const char *s, DWORD c)
 		for (row = 0; row < 5; row++)
 			for (col = 0; col < 3; col++)
 				if (DFONT[gi][row] & (1 << col))
-					ov_rect((float)(x + i*8 + col*2), (float)(y + row*2), 2.0f, 2.0f, c);
+					ov_rect((float)(x + i*adv + col*cell), (float)(y + row*cell),
+					        (float)cell, (float)cell, c);
 	}
 }
 static void ov_u2s(unsigned v, char *out)
@@ -873,9 +1121,10 @@ static void ov_u2s(unsigned v, char *out)
 static void ov_row(int x, int y, const char *label, unsigned val, DWORD c)
 {
 	char num[12];
+	int adv = 8 * ov_scale();
 	ov_text(x, y, label, 0xffb0b0b0);
 	ov_u2s(val, num);
-	ov_text(x + 4*8, y, num, c);
+	ov_text(x + 4*adv, y, num, c);   /* value after the 3-char label + 1 gap */
 }
 static void ov_flush(void)   /* emit the accumulated overlay quads as one draw call */
 {
@@ -890,6 +1139,73 @@ static void ov_flush(void)   /* emit the accumulated overlay quads as one draw c
 	invalidate_state_cache();
 }
 
+/* ---- atlas-font overlay text (reuses the GUI font g_tx_font, 0 extra MB) -----
+ * Legible proportional text for the memory page. Glyph quads (DXVT = XYZRHW textured,
+ * same as the GUI texvert) batch into g_otv[], flushed once via oflush() with the atlas
+ * bound + standard alpha blend. NO float->int casts (RXDK has no __ftol2_sse). */
+extern "C" IDirect3DTexture8    *xbox_gui_font_tex(void);
+extern "C" const unsigned short *xbox_gui_font_adv(void);
+#define AF_CELL  64
+#define AF_COLS  16
+#define AF_EM    36
+#define AF_MID   33
+#define AF_TRACK 105
+static DXVT g_otv[3072];   /* textured glyph verts (6/glyph) */
+static int  g_otn;
+static void otext(int x, int y, const char *s, int height, DWORD c)
+{
+	const unsigned short *adv = xbox_gui_font_adv();
+	float scale = (float)height / (float)AF_EM;
+	float cell  = (float)AF_CELL * scale;
+	float penX  = (float)x;
+	float topY  = (float)y + (float)height * 0.5f - (float)AF_MID * scale;
+	if (!adv) return;
+	for (; *s; s++) {
+		int ci = (int)(unsigned char)*s - 32;
+		if (ci < 0 || ci > 94) ci = '?' - 32;
+		if (*s != ' ' && g_otn + 6 <= (int)(sizeof(g_otv)/sizeof(g_otv[0]))) {
+			int col = ci % AF_COLS, row = ci / AF_COLS;
+			float u0 = (float)(col * AF_CELL), v0 = (float)(row * AF_CELL);
+			float L = penX - 0.5f, R = penX + cell - 0.5f, T = topY - 0.5f, B = topY + cell - 0.5f;
+			DXVT *q = &g_otv[g_otn];
+			q[0].x=L; q[0].y=T; q[0].z=0; q[0].rhw=1; q[0].color=c; q[0].u=u0;           q[0].v=v0;
+			q[1].x=R; q[1].y=T; q[1].z=0; q[1].rhw=1; q[1].color=c; q[1].u=u0+AF_CELL;   q[1].v=v0;
+			q[2].x=R; q[2].y=B; q[2].z=0; q[2].rhw=1; q[2].color=c; q[2].u=u0+AF_CELL;   q[2].v=v0+AF_CELL;
+			q[3]=q[0]; q[4]=q[2];
+			q[5].x=L; q[5].y=B; q[5].z=0; q[5].rhw=1; q[5].color=c; q[5].u=u0;           q[5].v=v0+AF_CELL;
+			g_otn += 6;
+		}
+		penX += (float)adv[ci] / 16.0f * scale * (float)AF_TRACK / 100.0f;
+	}
+}
+static void oflush(void)
+{
+	IDirect3DTexture8 *font = xbox_gui_font_tex();
+	if (g_otn <= 0 || !font) { g_otn = 0; return; }
+	g_dev->SetTexture(0, font);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_MODULATE);   /* glyph * tint */
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_MODULATE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU,  D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV,  D3DTADDRESS_CLAMP);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	g_dev->SetRenderState(D3DRS_SRCBLEND,  D3DBLEND_SRCALPHA);     /* font is straight (non-premul) alpha */
+	g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_otn / 3, g_otv, sizeof(DXVT));
+	g_otn = 0;
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, NULL);
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next batch to re-apply states */
+	invalidate_state_cache();
+}
+
 /* PERMANENT (not part of the toggle-able debug panel): FPS + total RAM used (MB),
  * top-right. Always drawn. */
 extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms */
@@ -897,26 +1213,33 @@ extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms
 static void draw_corner(void)
 {
 	MEMORYSTATUS ms;
-	char num[12];
-	const int x = 552;
+	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
+	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible PICTURE (aspect-aware) */
+	int pw = 11 * adv;                             /* label(3) + gap + ~6-digit value */
+	int px = g_img_x + g_img_w - mx - pw;          /* right edge of the picture, not the framebuffer */
+	int py = g_img_y + my;                         /* top of the picture + inset (clears letterbox bar) */
+	int tx = px + 3 * S, ty = py + 3 * S;
 	unsigned usedmb;
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)(x - 6), 3.0f, 92.0f, 75.0f, 0xff101018);
-	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
-	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);   /* MB in use */
-	ov_row(x, 30, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
-	ov_row(x, 42, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
-	ov_row(x, 54, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
-	ov_row(x, 66, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
+	ov_rect((float)px, (float)py, (float)pw, (float)(6*dy + 6*S), 0xff101018);
+	ov_row(tx, ty + 0*dy, "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
+	ov_row(tx, ty + 1*dy, "RAM", usedmb,      0xff00ffff);   /* MB in use */
+	ov_row(tx, ty + 2*dy, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
+	ov_row(tx, ty + 3*dy, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
+	ov_row(tx, ty + 4*dy, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
+	ov_row(tx, ty + 5*dy, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
 	ov_flush();
 }
 static void draw_overlay(int flush_count, unsigned spin_ms)
 {
-	const int x = 8, y = 8, dy = 12;
+	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
+	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible PICTURE (aspect-aware) */
+	int px = g_img_x + mx, py = g_img_y + my;      /* top-left of the picture + inset */
+	int x = px + 3 * S, y = py + 3 * S;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(15*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect((float)px, (float)py, (float)(14*adv), (float)(15*dy + 6*S), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
@@ -931,8 +1254,143 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
-	ov_row(x, y +14*dy, "SPU", g_spu_avg,              0xffffa030);   /* dfsound do_samples() mix us/frame, avg (hardware-SPU offload target) */
+	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xffffa030); /* dfsound do_samples() mix us/frame, avg (red = heavy; hardware-SPU offload target) */
 	ov_flush();
+}
+
+/* ---- MEMORY PAGE (overlay mode 2): itemized readout (+ bank bar, step 3b) ----
+ * A SIZE-proportional breakdown, NOT a physical address map (the OS exposes only
+ * total/used/free, not per-allocation placement). Atlas font for legible labels;
+ * values are MB to 1 decimal. SYS = used - sum(itemized) absorbs kernel/heap/etc. */
+extern "C" unsigned xbox_pgxp_bytes(void);
+extern "C" unsigned xbox_gui_vram_bytes(void);
+
+/* bytes -> "X.Y" MB string (integer math; RXDK has no __ftol2_sse) */
+static void fmt_mb1(unsigned bytes, char *out)
+{
+	unsigned mb10 = (unsigned)(((unsigned long long)bytes * 10u) >> 20);   /* bytes*10 / 1MB */
+	int n;
+	ov_u2s(mb10 / 10u, out);
+	for (n = 0; out[n]; n++) ;
+	out[n++] = '.';
+	out[n++] = (char)('0' + (mb10 % 10u));
+	out[n]   = 0;
+}
+
+/* category band colours (number row + matching bar segment in step 3b) */
+#define COL_PS1  0xff6090ff
+#define COL_JIT  0xffff8040
+#define COL_TEX  0xff40d0a0
+#define COL_RT   0xffc060ff
+#define COL_BUF  0xffd0d040
+#define COL_PGXP 0xffff60a0
+#define COL_GUI  0xff80c0ff
+#define COL_SYS  0xff909090
+#define COL_FREE 0xff40ff40
+
+static void draw_mem_overlay(void)
+{
+	MEMORYSTATUS ms;
+	int S = ov_scale();
+	int h  = 9 * S;            /* body cap height */
+	int rh = 12 * S;           /* row pitch */
+	int th = 12 * S;           /* title height */
+	int valoff = h * 4;        /* value column offset from the label */
+	int mx = g_img_w / 40, my = g_img_h / 40;
+	int px = g_img_x + mx, py = g_img_y + my;
+	int x  = px + 4 * S, y;
+	int lx = x + h + 3*S;      /* label column (leaves a swatch column at x) */
+	int vx = lx + valoff;      /* value column */
+	int bw = 12 * S;           /* bank-bar width */
+	int bx = vx + h*3 + 6*S;   /* bar column (right of the values) */
+	int cat_y0 = py + 6*S + th + 4*S + 3*rh + 3*S;   /* first category row Y */
+	int panel_w = (bx + bw + 4*S) - px, panel_h = th + 8*S + 16*rh;
+	char num[16];
+	unsigned total, freeb, used, sys, sum;
+	int upper = g_tex_upper;
+	unsigned ps1  = (8u<<20) + 0x80000u + 0x10000u + 0x10000u;   /* RAM window + BIOS + psxP + psxH */
+	unsigned jit  = 8u << 20;                                     /* CODE_BUFFER_SIZE */
+	unsigned idx  = (unsigned)g_idxpool_n * (256u*256u*1u);
+	unsigned fb   = (unsigned)g_texpool_n * (256u*256u*2u);
+	unsigned pal  = (unsigned)g_palpool_n * 128u;                 /* P32 data (obj overhead -> SYS) */
+	unsigned comp = (unsigned)g_fb_w * (unsigned)g_fb_h * 4u;
+	unsigned rts  = 3u*(1024u*512u*2u) + comp;                    /* frt + frt_copy + vram_tex + comp */
+	unsigned swap = 3u * comp;                                    /* triple-buffered FLIP */
+	unsigned pbuf = 2u << 20;
+	unsigned cbuf = (unsigned)(sizeof(g_rtv)+sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+sizeof(g_bflat)+sizeof(g_btex));
+	unsigned pgxp = xbox_pgxp_bytes();
+	unsigned gui  = xbox_gui_vram_bytes();
+
+	GlobalMemoryStatus(&ms);
+	total = (unsigned)ms.dwTotalPhys;
+	freeb = (unsigned)ms.dwAvailPhys;
+	used  = total - freeb;
+	sum   = ps1+jit+idx+fb+pal+rts+swap+pbuf+cbuf+pgxp+gui;
+	sys   = (used > sum) ? used - sum : 0u;
+
+	g_ov_n = 0;
+	ov_rect((float)px, (float)py, (float)panel_w, (float)panel_h, 0xff101018);
+	/* vertical bank bar: SIZE-proportional stack of the categories + a FREE band
+	 * (green) at the bottom, scaled to total RAM. NOT a physical address map. */
+	{
+		int by = py + th + 12*S;
+		int bh = 15 * rh;
+		int i, n = 12;
+		unsigned acc = 0;
+		struct { unsigned b; DWORD c; } seg[12];
+		seg[0].b=ps1; seg[0].c=COL_PS1;  seg[1].b=jit;  seg[1].c=COL_JIT;
+		seg[2].b=idx; seg[2].c=COL_TEX;  seg[3].b=fb;   seg[3].c=COL_TEX;
+		seg[4].b=pal; seg[4].c=COL_TEX;  seg[5].b=rts;  seg[5].c=COL_RT;
+		seg[6].b=swap;seg[6].c=COL_RT;   seg[7].b=pbuf; seg[7].c=COL_BUF;
+		seg[8].b=cbuf;seg[8].c=COL_BUF;  seg[9].b=pgxp; seg[9].c=COL_PGXP;
+		seg[10].b=gui;seg[10].c=COL_GUI; seg[11].b=sys; seg[11].c=COL_SYS;
+		ov_rect((float)(bx-S), (float)(by-S), (float)(bw+2*S), (float)(bh+2*S), 0xff404048); /* frame */
+		for (i = 0; i < n && total; i++) {
+			int y0 = by + (int)(((unsigned long long)acc * (unsigned)bh) / total);
+			int y1;
+			acc += seg[i].b;
+			y1 = by + (int)(((unsigned long long)acc * (unsigned)bh) / total);
+			if (y1 > y0) ov_rect((float)bx, (float)y0, (float)bw, (float)(y1 - y0), seg[i].c);
+		}
+		if (total) {   /* FREE band: from the used mark down to the bar bottom */
+			int y0 = by + (int)(((unsigned long long)used * (unsigned)bh) / total);
+			if (by + bh > y0) ov_rect((float)bx, (float)y0, (float)bw, (float)(by + bh - y0), COL_FREE);
+		}
+		/* 64MB divider = the two theoretical banks (only on 128MB; on 64MB the bar IS one bank) */
+		if (total > (96u<<20)) {
+			int yd = by + (int)(((unsigned long long)(64u<<20) * (unsigned)bh) / total);
+			ov_rect((float)(bx - 2*S), (float)yd, (float)(bw + 4*S), (float)S, 0xffffffff);
+		}
+		/* colour index: a swatch per category row, matching its bar segment */
+		for (i = 0; i < n; i++)
+			ov_rect((float)x, (float)(cat_y0 + i*rh), (float)h, (float)h, seg[i].c);
+	}
+	ov_flush();
+
+	g_otn = 0;
+	y = py + 6 * S;
+	otext(x, y, upper ? "MEMORY 128M" : "MEMORY 64M", th, 0xffffffff);
+	y += th + 4*S;
+#define MROW(lbl, b, col) do { otext(lx, y, (lbl), h, 0xffb0b0b0); fmt_mb1((b), num); \
+                               otext(vx, y, num, h, (col)); y += rh; } while (0)
+	MROW("TOTAL", total, 0xffffd040);
+	MROW("USED",  used,  0xff00ffff);
+	MROW("FREE",  freeb, freeb < (3u<<20) ? 0xffff5050 : COL_FREE);
+	y = cat_y0;
+	MROW("PS1",   ps1,  COL_PS1);
+	MROW("JIT",   jit,  COL_JIT);
+	MROW("INDEX", idx,  COL_TEX);
+	MROW("FB",    fb,   COL_TEX);
+	MROW("PAL",   pal,  COL_TEX);
+	MROW("RT",    rts,  COL_RT);
+	MROW("SWAP",  swap, COL_RT);
+	MROW("PUSH",  pbuf, COL_BUF);
+	MROW("CMD",   cbuf, COL_BUF);
+	MROW("PGXP",  pgxp, COL_PGXP);
+	MROW("GUI",   gui,  COL_GUI);
+	MROW("SYS",   sys,  COL_SYS);
+#undef MROW
+	oflush();
 }
 
 /* ===================== P8 + PALETTE MECHANISM SPIKE =====================
@@ -1018,6 +1476,141 @@ static void present_comp_quad(void)
 	invalidate_state_cache();
 }
 
+/* DEBUG (NV-B2 validation): present the whole 1024x512 VRAM-RT instead of g_comp,
+ * so we can SEE the rendered mirror on hardware (the PC F8 view's Xbox twin). */
+static int g_show_rt = 0;   /* 1 = present the VRAM-RT (debug); 0 = normal display */
+extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_rt = on; }
+static void present_rt_quad(void)
+{
+	DXVT q[6];
+	float W = (float)g_fb_w, H = (float)g_fb_h;
+	int i;
+	if (!g_frt) { present_comp_quad(); return; }
+	q[0].x = 0; q[0].y = 0; q[0].u = 0;    q[0].v = 0;       /* LIN -> texel UVs over the full RT */
+	q[1].x = W; q[1].y = 0; q[1].u = 1024; q[1].v = 0;
+	q[2].x = W; q[2].y = H; q[2].u = 1024; q[2].v = 512;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = 0; q[5].y = H; q[5].u = 0;    q[5].v = 512;
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_frt);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
+/* GP0(80) VRAM-to-VRAM copy on the RENDERED content (the RT), since gpu.vram lacks
+ * our rendered geometry. Two-step via g_frt_copy (a surface can't be both CopyRects
+ * src and dst). Immediate -- neither g_frt nor g_frt_copy is the active RT here. */
+extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
+{
+	RECT sr; POINT cp, dp;
+	if (!g_frt_surf || !g_frt_copy_surf || w <= 0 || h <= 0) return;
+	if (sx + w > 1024) w = 1024 - sx; if (sy + h > 512) h = 512 - sy;
+	if (dx + w > 1024) w = 1024 - dx; if (dy + h > 512) h = 512 - dy;
+	if (w <= 0 || h <= 0 || sx < 0 || sy < 0 || dx < 0 || dy < 0) return;
+	sr.left = sx; sr.top = sy; sr.right = sx + w; sr.bottom = sy + h;
+	cp.x = sx; cp.y = sy;   /* g_frt[src] -> g_frt_copy at the same location */
+	if (FAILED(g_dev->CopyRects(g_frt_surf, &sr, 1, g_frt_copy_surf, &cp))) return;
+	dp.x = dx; dp.y = dy;   /* g_frt_copy[src] -> g_frt[dst] */
+	g_dev->CopyRects(g_frt_copy_surf, &sr, 1, g_frt_surf, &dp);
+	rt_mark_dirty(dx, dy, dx + w, dy + h);
+}
+
+/* replay the frame's accumulated VRAM writes (geometry + fills + uploads) into the
+ * persistent private VRAM-RT, in command order. */
+static void rt_flush(void)
+{
+	int i;
+	if (!g_frt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+	/* pre-pass: stage all upload pixels into g_vram_tex once (avoids locking a DEFAULT
+	 * texture mid render-loop). Overlapping same-region uploads resolve last-wins. */
+	{
+		int any_up = 0;
+		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 2) { any_up = 1; break; }
+		if (any_up && g_vram_tex) {
+			D3DLOCKED_RECT lr;
+			if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+				for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 2) {
+					int r, uw = g_rtcmd[i].fw, uh = g_rtcmd[i].fh, ux = g_rtcmd[i].fx, uy = g_rtcmd[i].fy;
+					for (r = 0; r < uh; r++)
+						memcpy((char *)lr.pBits + (uy + r) * lr.Pitch + ux * 2,
+						       g_rt_upbuf + g_rtcmd[i].bufoff + r * uw, uw * 2);
+				}
+				g_vram_tex->UnlockRect(0);
+			}
+		}
+	}
+	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
+	 * surface). CopyRects it now, while g_frt isn't the active render target. */
+	{
+		int any_fb = 0;
+		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 4) { any_fb = 1; break; }
+		if (any_fb && g_frt_copy_surf) g_dev->CopyRects(g_frt_surf, NULL, 0, g_frt_copy_surf, NULL);
+	}
+	g_dev->SetRenderTarget(g_frt_surf, NULL);
+	g_dev->BeginScene();
+	/* persistent: NO per-frame clear -- the game's own fills (type 1) clear regions */
+	set_rt_ortho();
+	g_dev->SetVertexShader(FVF_RT);
+	for (i = 0; i < g_rtcmdn; i++) {
+		if (g_rtcmd[i].type == 1) {            /* fill: clear the VRAM rect */
+			D3DRECT r;
+			int x0 = g_rtcmd[i].fx, y0 = g_rtcmd[i].fy, x1 = x0 + g_rtcmd[i].fw, y1 = y0 + g_rtcmd[i].fh;
+			if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+			if (x1 > 1024) x1 = 1024; if (y1 > 512) y1 = 512;
+			if (x1 <= x0 || y1 <= y0) continue;
+			r.x1 = x0; r.y1 = y0; r.x2 = x1; r.y2 = y1;
+			g_dev->Clear(1, &r, D3DCLEAR_TARGET, g_rtcmd[i].fc, 1.0f, 0);
+		} else if (g_rtcmd[i].type == 2) {     /* upload: blit staged g_vram_tex region (opaque) */
+			int ux = g_rtcmd[i].fx, uy = g_rtcmd[i].fy, uw = g_rtcmd[i].fw, uh = g_rtcmd[i].fh, j;
+			RTV q[6];
+			float x0 = (float)ux, y0 = (float)uy, x1 = (float)(ux + uw), y1 = (float)(uy + uh);
+			q[0].x = x0; q[0].y = y0; q[0].u = (float)ux;        q[0].v = (float)uy;
+			q[1].x = x1; q[1].y = y0; q[1].u = (float)(ux + uw); q[1].v = (float)uy;
+			q[2].x = x1; q[2].y = y1; q[2].u = (float)(ux + uw); q[2].v = (float)(uy + uh);
+			q[3] = q[0]; q[4] = q[2];
+			q[5].x = x0; q[5].y = y1; q[5].u = (float)ux;        q[5].v = (float)(uy + uh);
+			for (j = 0; j < 6; j++) { q[j].z = 0.0f; q[j].color = 0xffffffff; }
+			apply_blend(0);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+			g_dev->SetTexture(0, g_vram_tex);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(RTV));
+		} else if (g_rtcmd[i].type == 4) {     /* feedback write-back: sample the RT snapshot -> RT dest */
+			apply_blend(g_rtcmd[i].blend);
+			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+			g_dev->SetTexture(0, g_frt_copy);
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		} else {                               /* geometry */
+			int tk = g_rtcmd[i].texkind;
+			apply_blend(g_rtcmd[i].blend);
+			if (tk == 0) {
+				g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
+				g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+				g_dev->SetTexture(0, NULL);
+			} else {
+				g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+				g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+				if (tk == 2) { g_dev->SetPalette(0, g_palpool[g_rtcmd[i].palslot]); g_dev->SetTexture(0, g_idxpool[g_rtcmd[i].slot]); }
+				else         { g_dev->SetTexture(0, g_texpool[g_rtcmd[i].slot]); }
+			}
+			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
+		}
+	}
+	g_dev->EndScene();
+	g_dev->SetRenderTarget(g_comp, NULL);   /* restore display RT */
+	set_ortho();                            /* restore screen projection (XYZ geometry next frame) */
+	invalidate_state_cache();
+	g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0;
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -1049,11 +1642,13 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	      g_fps_frames = 0; g_fps_t0 = tnow; } }
 
 	if (g_p8_spike) p8_spike_draw();          /* SPIKE: validate P8+palette+swizzle */
-	if (g_overlay_on) draw_overlay(flush, spin_d);
+	if (g_overlay_mode == 1)      draw_overlay(flush, spin_d);   /* perf counters */
+	else if (g_overlay_mode == 2) draw_mem_overlay();            /* memory page */
 	draw_corner();                            /* PERMANENT: FPS + RAM (top-right) */
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
+	rt_flush();   /* mirror this frame's geometry into the VRAM-RT (its own scene on g_frt) */
 	/* Present the composited frame: bind the rotating FLIP back buffer and draw g_comp_tex
 	 * onto it as a fullscreen quad, then flip. With triple buffering this Present queues
 	 * ahead instead of stalling a whole vblank when a frame overruns one refresh.
@@ -1067,7 +1662,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
 				g_dev->SetRenderTarget(bb, NULL);
 				g_dev->BeginScene();
-				present_comp_quad();
+				if (g_show_rt) present_rt_quad();   /* NV-B2 validation: show the VRAM-RT */
+				else           present_comp_quad();
 				g_dev->EndScene();
 				bb->Release();
 			}
