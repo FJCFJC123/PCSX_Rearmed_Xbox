@@ -37,6 +37,11 @@ extern "C" unsigned char *xbox_cover_decode(const char *path, int *w, int *h);  
 extern "C" void xbox_cover_free(unsigned char *px);
 extern "C" int  xbox_dx8_ram_mb(void);   /* console RAM: gate PGXP Memory/Full to 128MB */
 
+/* SPIKE (cd-loading): raw physical-disc probe; results shown in the list header */
+extern "C" void xbox_physcd_run(void);
+extern "C" unsigned int xbox_physcd_open, xbox_physcd_toc, xbox_physcd_ntrk,
+                        xbox_physcd_read, xbox_physcd_xfer, xbox_physcd_sec0;
+
 extern "C" const char *xbox_gui_run(void *device);
 
 /* GUI audio (xbox_gui_audio.c) */
@@ -146,6 +151,7 @@ static setrow aud_rows[] = {
 	{ "XA Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "CD Audio",      ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "XA Pitch",      ROW_CHOICE, onoff_v, 2, 0, 0 },
+	{ "HW SPU",        ROW_CHOICE, onoff_v, 2, 0, 0 },   /* hardware-SPU prototype (branch hard-spu) */
 };
 static setrow xbox_rows[] = {
 	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
@@ -158,14 +164,15 @@ static setrow dir_rows[] = {
 	{ "Cover Folder",   ROW_ACTION, 0, 0, 0, "D:\\covers" },
 	{ "BIOS File",      ROW_ACTION, 0, 0, 0, "D:\\SCPH1001.BIN" },
 	{ "Rescan Library", ROW_ACTION, 0, 0, 0, "Press A" },
+	{ "Test Disc Drive",ROW_ACTION, 0, 0, 0, "Off" },   /* SPIKE: physical-CD probe toggle */
 };
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
 	{ "System Settings", sys_rows,  4 },
 	{ "Video Settings",  vid_rows,  7 },
-	{ "Audio Settings",  aud_rows,  6 },
+	{ "Audio Settings",  aud_rows,  7 },
 	{ "Xbox Settings",   xbox_rows, 4 },
-	{ "Directory Setup", dir_rows,  4 },
+	{ "Directory Setup", dir_rows,  5 },
 };
 
 /* ---- game library (scanned from the configured ROM folder) ---- */
@@ -193,6 +200,7 @@ static int g_gutter, g_gut_sel, g_gut_top;
 
 /* settings overlay */
 static int g_overlay, g_ov_cat, g_ov_sel, g_ov_top;
+static int g_dvd_diag;   /* SPIKE: physical-CD probe overlay on/off (Directory Setup > Test Disc Drive) */
 
 /* folder/file picker (opened from Directory Setup rows) */
 #define PICK_MAX 64
@@ -257,6 +265,7 @@ static void gui_load_settings(void)
 	aud_rows[3].val = clampi(g_gui_settings.xa_audio,   0, 1);
 	aud_rows[4].val = clampi(g_gui_settings.cd_audio,   0, 1);
 	aud_rows[5].val = clampi(g_gui_settings.xa_pitch,   0, 1);
+	aud_rows[6].val = clampi(g_gui_settings.hw_spu,     0, 1);
 	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
 	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
 	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
@@ -291,6 +300,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.xa_audio   = aud_rows[3].val;   /* XA Audio */
 	g_gui_settings.cd_audio   = aud_rows[4].val;   /* CD Audio */
 	g_gui_settings.xa_pitch   = aud_rows[5].val;   /* XA Pitch */
+	g_gui_settings.hw_spu     = aud_rows[6].val;   /* HW SPU prototype */
 	g_gui_settings.master_clock = xbox_rows[0].val;
 	g_gui_settings.diag_overlay = xbox_rows[1].val;
 	g_gui_settings.chd_live     = xbox_rows[2].val;
@@ -311,6 +321,100 @@ static int ci_cmp(const char *a, const char *b)
 		if (x != y) return (int)(unsigned char)x - (int)(unsigned char)y;
 	}
 	return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+/* case-insensitive compare of the first n chars (0 == equal prefix) */
+static int ci_cmp_n(const char *a, const char *b, int n)
+{
+	int i;
+	for (i = 0; i < n; i++) {
+		char x = a[i], y = b[i];
+		if (x >= 'a' && x <= 'z') x -= 32;
+		if (y >= 'a' && y <= 'z') y -= 32;
+		if (x != y) return (int)(unsigned char)x - (int)(unsigned char)y;
+		if (!x) break;
+	}
+	return 0;
+}
+
+/* ---- multi-track .cue handling ----
+ * A multi-track PS1 rip is one .cue plus several track image files
+ * (e.g. "Game (Track 01).bin", "Game (Track 02).bin", ...). Only the .cue is
+ * worth listing; the referenced tracks must not appear as separate games.
+ * While scanning .cue files we record every FILE "..." they reference here,
+ * then skip those names when scanning the raw image extensions. */
+#define MAX_CLAIMED 1024
+static char g_claimed[MAX_CLAIMED][96];
+static int  g_nclaimed;
+
+/* basename of a (possibly path-qualified) cue FILE entry into out[cap] */
+static void path_basename(const char *p, char *out, int cap)
+{
+	const char *b = p, *s;
+	for (s = p; *s; s++) if (*s == '/' || *s == '\\') b = s + 1;
+	strncpy(out, b, cap - 1); out[cap - 1] = 0;
+}
+
+static int is_claimed(const char *fname)
+{
+	int i;
+	for (i = 0; i < g_nclaimed; i++)
+		if (!ci_cmp(g_claimed[i], fname)) return 1;
+	return 0;
+}
+
+/* parse a .cue's FILE "..." lines and claim each referenced track file.
+ * Reads via Win32 (CreateFile/ReadFile) -- the RXDK CRT fopen does not work
+ * for the ROM volumes on Xbox; the rest of the GUI reads files the same way. */
+static void cue_claim_files(const char *dir, const char *cuefname)
+{
+	char path[260], name[256], bn[96];
+	HANDLE f;
+	DWORD sz, rd = 0;
+	char *buf, *p, *end, *s;
+	sprintf(path, "%s\\%s", dir, cuefname);
+	f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	sz = GetFileSize(f, NULL);
+	if (sz == 0 || sz == INVALID_FILE_SIZE) { CloseHandle(f); return; }
+	buf = (char *)malloc(sz + 1);
+	if (!buf) { CloseHandle(f); return; }
+	if (!ReadFile(f, buf, sz, &rd, NULL)) rd = 0;
+	CloseHandle(f);
+	buf[rd] = 0;
+
+	p = buf; end = buf + rd;
+	while (p < end) {                                   /* walk the buffer line by line */
+		char *line = p, *q, *a, *nstart, *nend;
+		int len;
+		while (p < end && *p != '\n') p++;
+		q = p;                                          /* end of line content */
+		if (p < end) p++;                               /* step past '\n' for next iter */
+		if (q > line && q[-1] == '\r') q--;             /* trim trailing CR */
+		*q = 0;
+		s = line;
+		while (*s == ' ' || *s == '\t') s++;
+		if (ci_cmp_n(s, "FILE", 4) != 0) continue;      /* only FILE lines */
+		/* extract the name manually (no sscanf scanset): "quoted name" or bare token */
+		a = s + 4;
+		while (*a == ' ' || *a == '\t') a++;
+		if (*a == '"') {
+			nstart = ++a;
+			while (*a && *a != '"') a++;
+			nend = a;
+		} else {
+			nstart = a;
+			while (*a && *a != ' ' && *a != '\t') a++;
+			nend = a;
+		}
+		len = (int)(nend - nstart);
+		if (len <= 0 || len >= (int)sizeof(name)) continue;
+		memcpy(name, nstart, len); name[len] = 0;
+		path_basename(name, bn, sizeof(bn));
+		if (g_nclaimed < MAX_CLAIMED && !is_claimed(bn))
+			strcpy(g_claimed[g_nclaimed++], bn);
+	}
+	free(buf);
 }
 
 static void add_game(const char *dir, const char *fname)
@@ -335,17 +439,36 @@ static void scan_ext(const char *dir, const char *ext)
 	sprintf(pat, "%s\\%s", dir, ext);
 	h = FindFirstFile(pat, &fd);
 	if (h == INVALID_HANDLE_VALUE) return;
-	do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) add_game(dir, fd.cFileName); }
+	do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !is_claimed(fd.cFileName)) add_game(dir, fd.cFileName); }
 	while (FindNextFile(h, &fd));
 	FindClose(h);
 }
 
-/* scan the configured ROM folder into the library (.cue first so .bin dedupes) */
+/* scan all .cue files: list each as one game and claim the track files it
+ * references, so multi-track rips collapse to a single library entry */
+static void scan_cues(const char *dir)
+{
+	char pat[200]; WIN32_FIND_DATA fd; HANDLE h;
+	sprintf(pat, "%s\\*.cue", dir);
+	h = FindFirstFile(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE) return;
+	do {
+		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+			cue_claim_files(dir, fd.cFileName);
+			add_game(dir, fd.cFileName);
+		}
+	} while (FindNextFile(h, &fd));
+	FindClose(h);
+}
+
+/* scan the configured ROM folder into the library (.cue first so the track
+ * files it references are claimed and skipped by the raw-image passes) */
 static void scan_games(void)
 {
 	int i, j;
 	g_ngames = 0;
-	scan_ext(g_path_roms, "*.cue");
+	g_nclaimed = 0;
+	scan_cues(g_path_roms);
 	scan_ext(g_path_roms, "*.bin");
 	scan_ext(g_path_roms, "*.img");
 	scan_ext(g_path_roms, "*.iso");
@@ -958,6 +1081,15 @@ static void render_main(int focus)
 		int hh = g_h / 30, gy = g_filter.y + g_filter.h;
 		int hy = gy + (g_list.y - gy - hh) / 2;
 		label(g_list.x + g_w/64, hy, "Game Directory", (unsigned)hh, COL_TEXT_DIM, 0);
+		/* SPIKE (cd-loading): physical-disc probe result, shown only while toggled on
+		 * via Directory Setup > Test Disc Drive. o=open t=READtoc trk=first|last
+		 * r=READcd x=bytes s=sector[0]. NT_SUCCESS = small/zero; 0xC0000000+ = error. */
+		if (g_dvd_diag) {
+			char d[80]; sprintf(d, "DVD o=%X t=%X trk=%04X r=%X x=%d s=%08X",
+			    xbox_physcd_open, xbox_physcd_toc, xbox_physcd_ntrk,
+			    xbox_physcd_read, xbox_physcd_xfer, xbox_physcd_sec0);
+			label(g_list.x + g_w/5, hy, d, (unsigned)hh, 0xff80ffd0, 0);
+		}
 	}
 
 	/* filter box shows the active filter (or the prompt) */
@@ -1370,9 +1502,14 @@ extern "C" const char *xbox_gui_run(void *device)
 				if (row->type == ROW_CHOICE) row->val = (row->val + 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val += 5; if (row->val > 100) row->val = 100; }
 			}
-			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan */
+			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan / disc test */
 				if (g_ov_sel <= 2) pick_open(g_ov_sel);
-				else scan_games();                    /* Rescan Library */
+				else if (g_ov_sel == 3) scan_games();           /* Rescan Library */
+				else {                                           /* Test Disc Drive: toggle + probe */
+					g_dvd_diag = !g_dvd_diag;
+					if (g_dvd_diag) xbox_physcd_run();
+					dir_rows[4].disp = g_dvd_diag ? "On" : "Off";
+				}
 			}
 			if (b_press) {
 				/* Resolution changed -> persist all settings and soft-reset so the new

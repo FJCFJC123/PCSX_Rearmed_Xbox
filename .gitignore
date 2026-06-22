@@ -36,6 +36,8 @@
 # ship GUI art (textures + SFX) in the repo; the BIOS in Media/ stays ignored
 /Media/*
 !/Media/gui/
+!/Media/dsstdfx.bin
+
 /Ape Escape*/
 /Armored Core*/
 /Crash Bash*/

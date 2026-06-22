@@ -276,6 +276,10 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="xbox\xbox_physcd.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <!-- ===== Audio: dfsound software SPU + Xbox DirectSound backend ===== -->
     <ClCompile Include="third_party\pcsx_rearmed\plugins\dfsound\spu.c">
       <CompileAs>CompileAsC</CompileAs>
@@ -309,6 +313,11 @@
     </ClCompile>
     <ClCompile Include="xbox\xbox_sound.c">
       <CompileAs>CompileAsC</CompileAs>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="xbox\xbox_hwspu.c">
+      <CompileAs>CompileAsC</CompileAs>
+      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="xbox\xbox_fastmem.c">

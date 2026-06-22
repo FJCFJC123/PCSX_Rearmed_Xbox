@@ -138,6 +138,12 @@ void CALLBACK SPUwriteRegister(unsigned long reg, unsigned short val,
     //-------------------------------------------------//
     case H_SPUdata:
       *(unsigned short *)(spu.spuMemC + spu.spuAddr) = HTOLE16(val);
+      {   // hardware-SPU: data-port streaming -> evict overlapping HW voices to software
+       extern int xbox_hwspu_enabled;
+       extern void xbox_hwspu_ram_written(unsigned int, unsigned int);
+       if (xbox_hwspu_enabled)
+        xbox_hwspu_ram_written(spu.spuAddr, 2);
+      }
       spu.spuAddr += 2;
       spu.spuAddr &= 0x7fffe;
       check_irq_io(spu.spuAddr);
