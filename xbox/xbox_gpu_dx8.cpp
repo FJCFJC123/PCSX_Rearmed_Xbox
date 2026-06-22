@@ -811,7 +811,8 @@ static int g_diag_prims, g_diag_tex, g_diag_hit, g_diag_miss, g_diag_upl, g_diag
 static unsigned g_prs_us, g_flp_us;   /* DIAG: present-copy (comp->bb quad) + Present()/flip times, microseconds */
 static unsigned g_cpu_us;             /* DIAG: CPU work between presents (emu + GP0 render), idle removed, us */
 /* DIAG: the per-frame timings jitter at 60Hz and are unreadable; show 500ms AVERAGES instead. */
-static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg;
+static unsigned g_cpu_avg, g_prs_avg, g_flp_avg, g_gpu_avg, g_spu_avg;
+extern "C" unsigned int xbox_spu_us_frame;   /* SPU-mix us/frame, read+reset here */
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
@@ -915,7 +916,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 {
 	const int x = 8, y = 8, dy = 12;
 	g_ov_n = 0;
-	ov_rect(3.0f, 3.0f, 110.0f, (float)(14*dy + 6), 0xff101018);   /* panel backdrop */
+	ov_rect(3.0f, 3.0f, 110.0f, (float)(15*dy + 6), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
@@ -930,6 +931,7 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +11*dy, "UPL", (unsigned)g_diag_upl,   0xffff8000);   /* unified-feed blits */
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
+	ov_row(x, y +14*dy, "SPU", g_spu_avg,              0xffffa030);   /* dfsound do_samples() mix us/frame, avg (hardware-SPU offload target) */
 	ov_flush();
 }
 
@@ -1083,9 +1085,11 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	/* Smooth the jittery per-frame timings into 500ms averages so they're readable. */
 	{
 		static unsigned w_frames, w_t0;
-		static unsigned long long w_cpu, w_prs, w_flp, w_gpu;
+		static unsigned long long w_cpu, w_prs, w_flp, w_gpu, w_spu;
 		unsigned twin = GetTickCount();
-		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu; w_frames++;
+		w_cpu += g_cpu_us; w_prs += g_prs_us; w_flp += g_flp_us; w_gpu += (unsigned)g_diag_gpu;
+		w_spu += xbox_spu_us_frame; xbox_spu_us_frame = 0;   /* SPU mix us this frame */
+		w_frames++;
 		if (w_t0 == 0) w_t0 = twin;
 		else if (twin - w_t0 >= 500) {
 			if (w_frames) {
@@ -1093,8 +1097,9 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 				g_prs_avg = (unsigned)(w_prs / w_frames);
 				g_flp_avg = (unsigned)(w_flp / w_frames);
 				g_gpu_avg = (unsigned)(w_gpu / w_frames);
+				g_spu_avg = (unsigned)(w_spu / w_frames);
 			}
-			w_cpu = w_prs = w_flp = w_gpu = 0; w_frames = 0; w_t0 = twin;
+			w_cpu = w_prs = w_flp = w_gpu = w_spu = 0; w_frames = 0; w_t0 = twin;
 		}
 	}
 }

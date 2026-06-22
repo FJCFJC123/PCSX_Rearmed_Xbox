@@ -148,6 +148,13 @@ static void StartSound(int ch)
 {
  StartSoundMain(ch);
  StartSoundSB(&spu.sb[ch]);
+
+ {                                                    // hardware-SPU prototype (branch hard-spu)
+  extern int xbox_hwspu_enabled;
+  extern void xbox_hwspu_keyon(int);
+  if (xbox_hwspu_enabled)
+   xbox_hwspu_keyon(ch);
+ }
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -646,6 +653,28 @@ static void do_channels(int ns_to)
    if (!(mask & 1)) continue;                      // channel not playing? next
 
    s_chan = &spu.s_chan[ch];
+
+   {  // hardware-SPU (branch hard-spu): ADPCM voices play on the NV2A. Advance
+      // dfsound's state cheaply (position+loop+IRQ via skip, envelope via Skip)
+      // and DON'T mix into SSumLR -- that bypassed per-sample mix is the CPU win.
+      // Noise / FMOD voices stay in software (kept audible by the normal mix).
+    extern int xbox_hwspu_enabled;
+    extern unsigned int xbox_hwspu_sw_mask;
+    if (xbox_hwspu_enabled && !s_chan->bNoise && !s_chan->bFMod
+        && !(xbox_hwspu_sw_mask & (1u << ch))) {
+     d = do_samples_skip(ch, ns_to);
+     if (!s_chan->bStarting) {
+      d = SkipADSR(&s_chan->ADSRX, d);
+      if (d < ns_to) {
+       spu.dwChannelsAudible &= ~(1 << ch);
+       s_chan->ADSRX.State = ADSR_RELEASE;
+       s_chan->ADSRX.EnvelopeVol = 0;
+      }
+     }
+     continue;                                      // no decode / MixADSR / mix_chan
+    }
+   }
+
    if (s_chan->bNoise)
     d = do_samples_noise(ChanBuf, ch, ns_to);
    else
@@ -1191,12 +1220,26 @@ void schedule_next_irq(void)
 
 void CALLBACK SPUasync(unsigned int cycle, unsigned int flags)
 {
+ {                                                    // SPU-mix profiler (overlay "SPU" row)
+  extern void xbox_spu_prof_begin(void);
+  xbox_spu_prof_begin();
+ }
  do_samples(cycle, 0);
+ {
+  extern void xbox_spu_prof_end(void);
+  xbox_spu_prof_end();
+ }
 
  if (spu.spuCtrl & CTRL_IRQ)
   schedule_next_irq();
 
  if (flags & 1) {
+  {                                                   // hardware-SPU prototype (branch hard-spu)
+   extern int xbox_hwspu_enabled;
+   extern void xbox_hwspu_frame(void);
+   if (xbox_hwspu_enabled)
+    xbox_hwspu_frame();
+  }
   out_current->feed(spu.pSpuBuffer, (unsigned char *)spu.pS - spu.pSpuBuffer);
   spu.pS = (short *)spu.pSpuBuffer;
 

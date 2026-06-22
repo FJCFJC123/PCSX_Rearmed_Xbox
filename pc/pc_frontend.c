@@ -359,6 +359,14 @@ static void create_window(void)
 }
 
 unsigned int xbox_spu_desync;   /* satisfies dfsound spu.c diag ref on this build */
+unsigned int xbox_spu_us_frame; /* SPU-mix profiler ref; no overlay on PC -> stubs */
+void xbox_spu_prof_begin(void) {}
+void xbox_spu_prof_end(void) {}
+int  xbox_hwspu_enabled;        /* hardware SPU is Xbox-only -> stubs for the PC link */
+unsigned int xbox_hwspu_sw_mask;
+void xbox_hwspu_keyon(int ch) { (void)ch; }
+void xbox_hwspu_frame(void) {}
+void xbox_hwspu_ram_written(unsigned int a, unsigned int l) { (void)a; (void)l; }
 #ifdef PC_DX8
 /* DX8/D3D9 build: the glue's vout_update doesn't pump Win32 messages (the software
  * vout_update did), so pump here. EmuUpdate->xbox_frame_limit is called per-frame
