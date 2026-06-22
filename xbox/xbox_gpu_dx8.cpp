@@ -1144,15 +1144,16 @@ static void draw_corner(void)
 {
 	MEMORYSTATUS ms;
 	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
-	int mx = g_fb_w / 40, my = g_fb_h / 40;        /* ~2.5% overscan-safe inset, scales w/ res */
+	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible PICTURE (aspect-aware) */
 	int pw = 11 * adv;                             /* label(3) + gap + ~6-digit value */
-	int px = g_fb_w - mx - pw;                     /* right-aligned to the actual backbuffer width */
-	int tx = px + 3 * S, ty = my + 3 * S;
+	int px = g_img_x + g_img_w - mx - pw;          /* right edge of the picture, not the framebuffer */
+	int py = g_img_y + my;                         /* top of the picture + inset (clears letterbox bar) */
+	int tx = px + 3 * S, ty = py + 3 * S;
 	unsigned usedmb;
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)px, (float)my, (float)pw, (float)(6*dy + 6*S), 0xff101018);
+	ov_rect((float)px, (float)py, (float)pw, (float)(6*dy + 6*S), 0xff101018);
 	ov_row(tx, ty + 0*dy, "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(tx, ty + 1*dy, "RAM", usedmb,      0xff00ffff);   /* MB in use */
 	ov_row(tx, ty + 2*dy, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
@@ -1164,10 +1165,11 @@ static void draw_corner(void)
 static void draw_overlay(int flush_count, unsigned spin_ms)
 {
 	int S = ov_scale(), dy = 12 * S, adv = 8 * S;
-	int mx = g_fb_w / 40, my = g_fb_h / 40;        /* ~2.5% overscan-safe inset, scales w/ res */
-	int x = mx + 3 * S, y = my + 3 * S;
+	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible PICTURE (aspect-aware) */
+	int px = g_img_x + mx, py = g_img_y + my;      /* top-left of the picture + inset */
+	int x = px + 3 * S, y = py + 3 * S;
 	g_ov_n = 0;
-	ov_rect((float)mx, (float)my, (float)(14*adv), (float)(15*dy + 6*S), 0xff101018);   /* panel backdrop */
+	ov_rect((float)px, (float)py, (float)(14*adv), (float)(15*dy + 6*S), 0xff101018);   /* panel backdrop */
 	ov_row(x, y + 0*dy, "FPS", g_fps_value,            g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(x, y + 1*dy, "CPU", g_cpu_avg,              0xff00ff90);   /* CPU work/frame us, 500ms avg (grows = bandwidth-bound) */
 	ov_row(x, y + 2*dy, "GPU", g_gpu_avg,              g_gpu_avg >= 50 ? 0xffff5050 : 0xff00ffff); /* renderer %% of frame, avg */
