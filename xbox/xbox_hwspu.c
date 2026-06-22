@@ -33,6 +33,22 @@
 
 /* device is owned by xbox_sound.c (only one DirectSound object on Xbox). */
 extern LPDIRECTSOUND xbox_sound_device(void);
+extern int           xbox_sound_reverb_ok(void);   /* GP-DSP I3DL2 reverb armed? */
+
+/* cached once (reverb image is downloaded at SPUopen, before any voice) */
+static int reverb_avail(void)
+{
+ static int v = -1;
+ if (v < 0) v = xbox_sound_reverb_ok();
+ return v;
+}
+
+/* mixbin assignment for a reverb-capable voice: dry L/R + a send to the I3DL2
+ * reverb effect (muted until the voice's PS1 reverb bit is set). */
+static DSMIXBINVOLUMEPAIR g_cre_pairs[3] = {
+ { DSMIXBIN_FRONT_LEFT, 0 }, { DSMIXBIN_FRONT_RIGHT, 0 }, { DSMIXBIN_I3DL2, -10000 }
+};
+static const DSMIXBINS g_cre_mixbins = { 3, g_cre_pairs };
 
 int xbox_hwspu_enabled = 0;        /* off by default; GUI Audio > "HW SPU" controls it */
 int xbox_hwspu_solo    = 0;        /* unused in Phase 3 (sw mix carries noise/fmod/CD) */
@@ -179,9 +195,9 @@ static void release_voice(int ch)
 static void voice_update_volume(int ch)
 {
  SPUCHAN            *c = &spu.s_chan[ch];
- DSMIXBINVOLUMEPAIR  pr[2];
+ DSMIXBINVOLUMEPAIR  pr[3];
  DSMIXBINS           mb;
- int env, vl, vr;
+ int env, vl, vr, n;
  LONG edb, ldb, rdb;
 
  env = c->ADSRX.EnvelopeVol;
@@ -196,7 +212,14 @@ static void voice_update_volume(int ch)
 
  pr[0].dwMixBin = DSMIXBIN_FRONT_LEFT;  pr[0].lVolume = ldb;
  pr[1].dwMixBin = DSMIXBIN_FRONT_RIGHT; pr[1].lVolume = rdb;
- mb.dwMixBinCount = 2;
+ n = 2;
+ if (reverb_avail()) {
+  /* PS1 reverb-enabled voices send to the I3DL2 effect (DSP); others muted. */
+  LONG send = c->bRVBActive ? (ldb > rdb ? ldb : rdb) : -10000;
+  pr[2].dwMixBin = DSMIXBIN_I3DL2; pr[2].lVolume = send;
+  n = 3;
+ }
+ mb.dwMixBinCount = (DWORD)n;
  mb.lpMixBinVolumePairs = pr;
  IDirectSoundBuffer_SetMixBinVolumes(g_vbuf[ch], &mb);
 }
@@ -235,7 +258,8 @@ static void build_voice(int ch)
  desc.dwFlags       = DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLFREQUENCY;
  desc.dwBufferBytes = n * 2;
  desc.lpwfxFormat   = &wf;
- desc.lpMixBins     = NULL;            /* default mono -> FRONT_LEFT + FRONT_RIGHT */
+ /* reverb-capable: assign dry L/R + I3DL2 send bins; else default mono (L/R). */
+ desc.lpMixBins     = reverb_avail() ? &g_cre_mixbins : NULL;
 
  if (FAILED(IDirectSound_CreateSoundBuffer(ds, &desc, &g_vbuf[ch], NULL)))
   { g_vbuf[ch] = NULL; return; }
