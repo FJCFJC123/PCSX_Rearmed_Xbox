@@ -34,6 +34,7 @@
 /* device is owned by xbox_sound.c (only one DirectSound object on Xbox). */
 extern LPDIRECTSOUND xbox_sound_device(void);
 extern int           xbox_sound_reverb_ok(void);   /* GP-DSP I3DL2 reverb armed? */
+extern void          xbox_sound_set_i3dl2(const DSI3DL2LISTENER *lis);
 
 /* cached once (reverb image is downloaded at SPUopen, before any voice) */
 static int reverb_avail(void)
@@ -322,6 +323,61 @@ void xbox_hwspu_ram_written(unsigned int addr, unsigned int len)
   }
 }
 
+/* Dynamic reverb: map the PS1 SPU reverb state -> an I3DL2 environment and re-arm
+ * it when the game changes its reverb (per-area/scene), so reverb tracks the game
+ * instead of one fixed room. Approximate (I3DL2 != the PS1 comb/all-pass network)
+ * but it follows the game's intent. Runs entirely on the GP DSP -> still no CPU.
+ *
+ * Mapping (v1, TUNE on hardware):
+ *  - decay time  <- reverb working-area size (0x40000 - StartAddr): bigger = longer.
+ *  - reverb level <- PS1 reverb output volume (rvb VolLeft/VolRight).
+ *  Other params left at the dsstdfx default-room values for now. */
+static void update_reverb_env(void)
+{
+ static int last_start = -2, last_vl = 0x7fffffff, last_vr = 0x7fffffff;
+ int start, vl, vr, size, rv, r2;
+ DSI3DL2LISTENER lis;
+
+ if (!reverb_avail() || !spu.rvb)
+  return;
+
+ start = spu.rvb->StartAddr;
+ vl    = spu.rvb->VolLeft;
+ vr    = spu.rvb->VolRight;
+ if (start == last_start && vl == last_vl && vr == last_vr)
+  return;                              /* unchanged -> don't re-arm every frame */
+ last_start = start; last_vl = vl; last_vr = vr;
+
+ size = (start > 0 && start < 0x40000) ? (0x40000 - start) : 0;
+ rv = vl < 0 ? -vl : vl;
+ r2 = vr < 0 ? -vr : vr;
+ if (r2 > rv) rv = r2;
+ if (rv > 32767) rv = 32767;
+
+ /* dsstdfx default-room baseline */
+ lis.lRoom = -1000;            lis.lRoomHF = -100;
+ lis.flRoomRolloffFactor = 0.0f;
+ lis.flDecayTime = 1.0f;       lis.flDecayHFRatio = 0.83f;
+ lis.lReflections = -2602;     lis.flReflectionsDelay = 0.007f;
+ lis.lReverb = 200;            lis.flReverbDelay = 0.011f;
+ lis.flDiffusion = 100.0f;     lis.flDensity = 100.0f;
+ lis.flHFReference = 5000.0f;
+
+ if (size > 0) {
+  /* float math only (no float->int cast -> no __ftol2_sse). K=0.6 = tuning knob. */
+  float dt = (float)size / 22050.0f * 0.6f;
+  if (dt < 0.2f)  dt = 0.2f;
+  if (dt > 12.0f) dt = 12.0f;
+  lis.flDecayTime = dt;
+ }
+ /* reverb return level from PS1 reverb output volume, integer mB (-10000..+200) */
+ lis.lReverb = -10000 + (rv * 10200) / 32767;
+ if (lis.lReverb < -10000) lis.lReverb = -10000;
+ if (lis.lReverb > 2000)   lis.lReverb = 2000;
+
+ xbox_sound_set_i3dl2(&lis);
+}
+
 void xbox_hwspu_frame(void)
 {
  int ch;
@@ -346,4 +402,6 @@ void xbox_hwspu_frame(void)
    IDirectSoundBuffer_SetFrequency(g_vbuf[ch], pitch_to_freq(spu.s_chan[ch].iRawPitch));
    voice_update_volume(ch);
   }
+
+ update_reverb_env();                            /* track PS1 reverb changes (DSP) */
 }
