@@ -103,14 +103,15 @@ static void read_gamepad(struct PadDataS *pad)
 		was_down = down;
 	}
 
-	/* DIAG combo: Back + White + Black (edge) -> toggle VRAM-RT recording, to measure
-	 * how much of GEO is hybrid overhead. 3 buttons so it won't fire by accident; while
-	 * OFF, framebuffer-feedback (loaders) breaks -- it's a measurement tool. */
+	/* DIAG combo: Triangle + L-trigger + R-trigger (edge) -> toggle VRAM-RT recording,
+	 * to measure how much of GEO is hybrid overhead. 3 deliberate inputs so it won't fire
+	 * by accident (distinct from the reset combo, which also needs White+Black); while OFF,
+	 * framebuffer-feedback (loaders) breaks -- it's a measurement tool. */
 	{
 		static int rec_was;
-		int rec_down = (w & XINPUT_GAMEPAD_BACK)
-		            && a[XINPUT_GAMEPAD_WHITE] > ANALOG_THRESH
-		            && a[XINPUT_GAMEPAD_BLACK] > ANALOG_THRESH;
+		int rec_down = a[XINPUT_GAMEPAD_Y]             > ANALOG_THRESH
+		            && a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH
+		            && a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH;
 		if (rec_down && !rec_was) xbox_dx8_rt_record_toggle();
 		rec_was = rec_down;
 	}
