@@ -111,6 +111,17 @@ static int            g_reverb_ok;
 
 int xbox_sound_reverb_ok(void) { return g_reverb_ok; }
 
+/* Re-arm the I3DL2 environment at runtime (xbox_hwspu maps PS1 reverb state ->
+ * these params and calls this when the game changes its reverb). No-op until the
+ * image is downloaded. */
+void xbox_sound_set_i3dl2(const DSI3DL2LISTENER *lis)
+{
+	if (!g_reverb_ok || !lis)
+		return;
+	IDirectSound_SetI3DL2Listener(g_ds, lis, DS3D_IMMEDIATE);
+	IDirectSound_CommitEffectData(g_ds);
+}
+
 static void xdsound_init_reverb(void)
 {
 	HANDLE h; DWORD sz, rd = 0;
