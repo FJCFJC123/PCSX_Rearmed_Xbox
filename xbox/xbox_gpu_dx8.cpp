@@ -100,7 +100,7 @@ struct RTV { float x, y, z; DWORD color; float u, v; };
 #define RT_VTX   16384
 #define RT_CMD   2048
 #define RT_UPBUF (1024 * 1024)
-static RTV g_rtv[RT_VTX];
+static RTV *g_rtv;   /* write-combined (alloc'd in create_tex_pool) -> streaming writes bypass L2 */
 static int g_rtn;
 static struct { int type, start, count, texkind, slot, palslot, blend, fx, fy, fw, fh, bufoff; DWORD fc; } g_rtcmd[RT_CMD];
 static int g_rtcmdn;
@@ -629,6 +629,14 @@ static void create_tex_pool(void)   /* once, OUTSIDE any scene */
 	int i;
 	if (g_pool_done) return;
 	g_pool_done = 1;
+	/* g_rtv in WRITE-COMBINED memory: the per-draw recording streams ~134KB/frame into it
+	 * and only the driver reads it back at rt_flush -> WC writes bypass the PIII's 128KB L2
+	 * (no thrash), the safe alternative to movntq (which aliases x87). Fallback: cached. */
+	if (!g_rtv) {
+		g_rtv = (RTV *)MmAllocateContiguousMemoryEx(RT_VTX * sizeof(RTV), 0, 0x7FFFFFFF, 0x1000,
+		                                            PAGE_READWRITE | PAGE_WRITECOMBINE);
+		if (!g_rtv) g_rtv = (RTV *)malloc(RT_VTX * sizeof(RTV));
+	}
 	/* On a 128MB console we lift the kernel's 64MB contiguous-alloc cap, then put
 	 * the WHOLE cache in the upper bank (NV2A samples it fine) so the low 64MB --
 	 * the audio DMA's only reach -- stays free. Stock console: 256 D3D textures. */
