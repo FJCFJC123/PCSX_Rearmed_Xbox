@@ -91,8 +91,6 @@ static IDirect3DTexture8 *g_frt;          /* the VRAM-RT (X1R5G5B5, 1MB) */
 static IDirect3DSurface8 *g_frt_surf;
 static IDirect3DTexture8 *g_frt_copy;     /* snapshot intermediate for RT->RT (1MB) */
 static IDirect3DSurface8 *g_frt_copy_surf;
-#define FVF_RT (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)   /* native-coord RT pass (ortho, XYZ) */
-struct RTV { float x, y, z; DWORD color; float u, v; };
 
 /* ordered RT command stream: type 0 = geometry, 1 = fill, 2 = upload, 4 = feedback
  * write-back. Geometry carries texkind (0 flat / 1 16bpp / 2 paletted) + slot +
@@ -100,7 +98,6 @@ struct RTV { float x, y, z; DWORD color; float u, v; };
 #define RT_VTX   16384
 #define RT_CMD   2048
 #define RT_UPBUF (1024 * 1024)
-static int g_rtn;   /* (legacy: g_rtv removed -- the RT now replays g_btex/g_bflat) */
 /* RTF gate: the RT geometry replay (rt_flush's 2nd full render) is the FPS lever -- it's
  * only NEEDED on frames that read VRAM back (feedback/loaders). Set when the glue routes a
  * feedback/VRAM read through draw_tris_fb this frame; if clear at present, skip replaying
@@ -118,12 +115,6 @@ static int g_rt_upn;
 #define RT_CW 32
 #define RT_CH 16
 static unsigned char g_rt_dirty[RT_CW * RT_CH];
-
-/* DIAG TOGGLE (White+Black): skip the per-draw VRAM-RT recording to measure how much
- * of GEO is hybrid-overhead vs base rendering. When OFF, feedback reads break (loaders
- * bleed) -- it's a measurement tool, not a shipping option. */
-int g_rt_record = 1;
-extern "C" void xbox_dx8_rt_record_toggle(void) { g_rt_record ^= 1; }
 
 /* RT-pass vertex shaders (unified renderer): the RT replays the per-FRAME screen
  * accumulators (g_btex/g_bflat) at NATIVE coords -- no separate g_rtv buffer. The fat
@@ -337,18 +328,6 @@ static void set_ortho(void)
 }
 
 /* ortho for the VRAM-RT pass: native VRAM space [0,1024]x[0,512] -> clip */
-static void set_rt_ortho(void)
-{
-	D3DMATRIX id   = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-	D3DMATRIX proj = { 2.0f/1024.0f, 0, 0, 0,
-	                   0, -2.0f/512.0f, 0, 0,
-	                   0, 0, 1, 0,
-	                   -1.0f, 1.0f, 0.0f, 1.0f };
-	g_dev->SetTransform(D3DTS_WORLD, &id);
-	g_dev->SetTransform(D3DTS_VIEW, &id);
-	g_dev->SetTransform(D3DTS_PROJECTION, &proj);
-}
-
 /* keep the border bars black without touching the persistent content area: clear
  * the strips outside the image area. Side strips for 4:3 pillarbox; top/bottom for
  * a 16:9 letterbox on a 4:3 backbuffer. No-op when the image fills the screen. */
@@ -1614,14 +1593,14 @@ static void rt_flush(int replay_geom)
 {
 	int i;
 	DWORD cur_vs = 0;   /* track the bound RT shader to avoid redundant SetVertexShader */
-	if (!g_frt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+	if (!g_frt_surf || g_rtcmdn == 0) { g_rtcmdn = 0; g_rt_upn = 0; return; }
 	/* RTF gate: when this frame did no VRAM read-back, the geometry replay (the expensive 2nd
 	 * render = the FPS lever) is unneeded. Still apply fills/uploads (persistent VRAM content
 	 * that a LATER frame may read); if there are none either, skip the whole pass + RT switch. */
 	if (!replay_geom) {
 		int has_persist = 0;
 		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 1 || g_rtcmd[i].type == 2) { has_persist = 1; break; }
-		if (!has_persist) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+		if (!has_persist) { g_rtcmdn = 0; g_rt_upn = 0; return; }
 	}
 	/* pre-pass: stage all upload pixels into g_vram_tex once (avoids locking a DEFAULT
 	 * texture mid render-loop). Overlapping same-region uploads resolve last-wins. */
@@ -1719,7 +1698,7 @@ static void rt_flush(int replay_geom)
 	g_dev->SetRenderTarget(g_comp, NULL);   /* restore display RT */
 	set_ortho();                            /* restore screen projection (XYZ geometry next frame) */
 	invalidate_state_cache();
-	g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0;
+	g_rtcmdn = 0; g_rt_upn = 0;
 }
 
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
