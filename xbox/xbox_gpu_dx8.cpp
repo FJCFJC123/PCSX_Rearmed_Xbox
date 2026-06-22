@@ -114,6 +114,12 @@ static int g_rt_upn;
 #define RT_CH 16
 static unsigned char g_rt_dirty[RT_CW * RT_CH];
 
+/* DIAG TOGGLE (White+Black): skip the per-draw VRAM-RT recording to measure how much
+ * of GEO is hybrid-overhead vs base rendering. When OFF, feedback reads break (loaders
+ * bleed) -- it's a measurement tool, not a shipping option. */
+int g_rt_record = 1;
+extern "C" void xbox_dx8_rt_record_toggle(void) { g_rt_record ^= 1; }
+
 static void rt_mark_dirty(int x0, int y0, int x1, int y1)
 {
 	int cx0 = x0 / 32, cy0 = y0 / 32, cx1 = (x1 - 1) / 32, cy1 = (y1 - 1) / 32, cx, cy;
@@ -570,7 +576,7 @@ extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 		o->color = v[i].color;
 	}
 	/* mirror into the VRAM-RT (native coords, flat) + mark rendered */
-	if (g_rtn + nv <= RT_VTX) {
+	if (g_rt_record && g_rtn + nv <= RT_VTX) {
 		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
 			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = o->v = 0.0f;
@@ -818,7 +824,7 @@ extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, 
 		o->u = v[i].u; o->v = v[i].v;
 	}
 	/* mirror into the VRAM-RT (native coords, 16bpp; texel UVs same as the display) */
-	if (g_rtn + nv <= RT_VTX) {
+	if (g_rt_record && g_rtn + nv <= RT_VTX) {
 		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
 			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
@@ -885,7 +891,7 @@ extern "C" void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslo
 		o->u = v[i].u; o->v = v[i].v;
 	}
 	/* mirror into the VRAM-RT (native coords, paletted: P8 index + CLUT) */
-	if (g_rtn + nv <= RT_VTX) {
+	if (g_rt_record && g_rtn + nv <= RT_VTX) {
 		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
 			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color; o->u = v[k].u; o->v = v[k].v;
@@ -918,7 +924,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 	}
 	/* write-back into the RT (RT->RT via the rt_flush snapshot): dest = native coords,
 	 * source UV = RT texel (same scaling). */
-	if (g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
+	if (g_rt_record && g_rtn + nv <= RT_VTX && g_rtcmdn < RT_CMD) {
 		int start = g_rtn, k; float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 		for (k = 0; k < nv; k++) { RTV *o = &g_rtv[g_rtn++];
 			o->x = v[k].nx; o->y = v[k].ny; o->z = 0.0f; o->color = v[k].color;
