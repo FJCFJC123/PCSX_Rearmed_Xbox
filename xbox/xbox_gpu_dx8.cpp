@@ -1056,8 +1056,11 @@ extern "C" unsigned g_spu_us_frame;   /* PHASE 0: software-SPU per-frame us (xbo
 extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl, int gpu_pct, int palmiss)
 { g_diag_prims = prims; g_diag_tex = tex; g_diag_hit = hit; g_diag_miss = miss; g_diag_upl = upl; g_diag_gpu = gpu_pct; g_diag_pms = palmiss; }
 
-static int g_overlay_on = 1;
-extern "C" void xbox_dx8_overlay(int on) { g_overlay_on = on; }
+/* overlay mode: 0 = off, 1 = perf panel, 2 = memory page. Cycled in-game (xbox_input.c)
+ * or set initially from the diag config. draw_corner (FPS/RAM) is always drawn regardless. */
+static int g_overlay_mode = 1;
+extern "C" void xbox_dx8_overlay(int mode) { g_overlay_mode = (mode < 0 || mode > 2) ? 0 : mode; }
+extern "C" void xbox_dx8_overlay_cycle(void) { g_overlay_mode = (g_overlay_mode + 1) % 3; }
 
 static unsigned int g_fps_frames, g_fps_t0, g_fps_value;
 
@@ -1185,6 +1188,29 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_row(x, y +12*dy, "SPN", spin_ms,                0xff40c0ff);   /* limiter headroom ms */
 	ov_row(x, y +13*dy, "SLT", (unsigned)(g_idxpool_n > 0 ? g_idxpool_n : g_texpool_n), 0xffa0a0a0); /* cache slots (P8 if active) */
 	ov_row(x, y +14*dy, "SPU", g_spu_avg, g_spu_avg >= 2000 ? 0xffff5050 : 0xff80ffd0); /* PHASE 0: software SPU us/frame, avg */
+	ov_flush();
+}
+
+/* MEMORY PAGE (overlay mode 2). STEP-1 STUB: live total/used/free only, via the
+ * dot-font, so the cycle is testable. Step 3 replaces this with the itemized
+ * category readout + the vertical bank bar (atlas font). */
+static void draw_mem_overlay(void)
+{
+	MEMORYSTATUS ms;
+	int S = ov_scale(), dy = 12 * S;
+	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible picture (aspect-aware) */
+	int px = g_img_x + mx, py = g_img_y + my;
+	int x = px + 3 * S, y = py + 3 * S;
+	unsigned totmb, usedmb, freemb;
+	GlobalMemoryStatus(&ms);
+	totmb  = (unsigned)(ms.dwTotalPhys  >> 20);
+	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
+	freemb = (unsigned)(ms.dwAvailPhys  >> 20);
+	g_ov_n = 0;
+	ov_rect((float)px, (float)py, (float)(14*8*S), (float)(3*dy + 6*S), 0xff101018);
+	ov_row(x, y + 0*dy, "TOT", totmb,  0xffffd040);
+	ov_row(x, y + 1*dy, "USE", usedmb, 0xff00ffff);
+	ov_row(x, y + 2*dy, "FRE", freemb, freemb < 3 ? 0xffff5050 : 0xff40ff40);
 	ov_flush();
 }
 
@@ -1437,7 +1463,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	      g_fps_frames = 0; g_fps_t0 = tnow; } }
 
 	if (g_p8_spike) p8_spike_draw();          /* SPIKE: validate P8+palette+swizzle */
-	if (g_overlay_on) draw_overlay(flush, spin_d);
+	if (g_overlay_mode == 1)      draw_overlay(flush, spin_d);   /* perf counters */
+	else if (g_overlay_mode == 2) draw_mem_overlay();            /* memory page */
 	draw_corner();                            /* PERMANENT: FPS + RAM (top-right) */
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
