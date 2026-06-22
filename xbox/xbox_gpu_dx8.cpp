@@ -1258,30 +1258,98 @@ static void draw_overlay(int flush_count, unsigned spin_ms)
 	ov_flush();
 }
 
-/* MEMORY PAGE (overlay mode 2). STEP-1 STUB: live total/used/free only, via the
- * dot-font, so the cycle is testable. Step 3 replaces this with the itemized
- * category readout + the vertical bank bar (atlas font). */
+/* ---- MEMORY PAGE (overlay mode 2): itemized readout (+ bank bar, step 3b) ----
+ * A SIZE-proportional breakdown, NOT a physical address map (the OS exposes only
+ * total/used/free, not per-allocation placement). Atlas font for legible labels;
+ * values are MB to 1 decimal. SYS = used - sum(itemized) absorbs kernel/heap/etc. */
+extern "C" unsigned xbox_pgxp_bytes(void);
+extern "C" unsigned xbox_gui_vram_bytes(void);
+
+/* bytes -> "X.Y" MB string (integer math; RXDK has no __ftol2_sse) */
+static void fmt_mb1(unsigned bytes, char *out)
+{
+	unsigned mb10 = (unsigned)(((unsigned long long)bytes * 10u) >> 20);   /* bytes*10 / 1MB */
+	int n;
+	ov_u2s(mb10 / 10u, out);
+	for (n = 0; out[n]; n++) ;
+	out[n++] = '.';
+	out[n++] = (char)('0' + (mb10 % 10u));
+	out[n]   = 0;
+}
+
+/* category band colours (number row + matching bar segment in step 3b) */
+#define COL_PS1  0xff6090ff
+#define COL_JIT  0xffff8040
+#define COL_TEX  0xff40d0a0
+#define COL_RT   0xffc060ff
+#define COL_BUF  0xffd0d040
+#define COL_PGXP 0xffff60a0
+#define COL_GUI  0xff80c0ff
+#define COL_SYS  0xff909090
+#define COL_FREE 0xff40ff40
+
 static void draw_mem_overlay(void)
 {
 	MEMORYSTATUS ms;
-	int S = ov_scale(), dy = 12 * S;
-	int mx = g_img_w / 40, my = g_img_h / 40;      /* inset within the visible picture (aspect-aware) */
+	int S = ov_scale();
+	int h  = 9 * S;            /* body cap height */
+	int rh = 12 * S;           /* row pitch */
+	int th = 12 * S;           /* title height */
+	int valoff = h * 4;        /* value column offset */
+	int mx = g_img_w / 40, my = g_img_h / 40;
 	int px = g_img_x + mx, py = g_img_y + my;
-	int x = px + 3 * S, y = py + 3 * S;
-	unsigned totmb, usedmb, freemb;
+	int x  = px + 4 * S, y;
+	int panel_w = h * 9, panel_h = th + 8*S + 16*rh;
+	char num[16];
+	unsigned total, freeb, used, sys, sum;
+	int upper = g_tex_upper;
+	unsigned ps1  = (8u<<20) + 0x80000u + 0x10000u + 0x10000u;   /* RAM window + BIOS + psxP + psxH */
+	unsigned jit  = 8u << 20;                                     /* CODE_BUFFER_SIZE */
+	unsigned idx  = (unsigned)g_idxpool_n * (256u*256u*1u);
+	unsigned fb   = (unsigned)g_texpool_n * (256u*256u*2u);
+	unsigned pal  = (unsigned)g_palpool_n * 128u;                 /* P32 data (obj overhead -> SYS) */
+	unsigned comp = (unsigned)g_fb_w * (unsigned)g_fb_h * 4u;
+	unsigned rts  = 3u*(1024u*512u*2u) + comp;                    /* frt + frt_copy + vram_tex + comp */
+	unsigned swap = 3u * comp;                                    /* triple-buffered FLIP */
+	unsigned pbuf = 2u << 20;
+	unsigned cbuf = (unsigned)(sizeof(g_rtv)+sizeof(g_rtcmd)+sizeof(g_rt_upbuf)+sizeof(g_bflat)+sizeof(g_btex));
+	unsigned pgxp = xbox_pgxp_bytes();
+	unsigned gui  = xbox_gui_vram_bytes();
+
 	GlobalMemoryStatus(&ms);
-	totmb  = (unsigned)(ms.dwTotalPhys  >> 20);
-	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
-	freemb = (unsigned)(ms.dwAvailPhys  >> 20);
+	total = (unsigned)ms.dwTotalPhys;
+	freeb = (unsigned)ms.dwAvailPhys;
+	used  = total - freeb;
+	sum   = ps1+jit+idx+fb+pal+rts+swap+pbuf+cbuf+pgxp+gui;
+	sys   = (used > sum) ? used - sum : 0u;
+
 	g_ov_n = 0;
-	ov_rect((float)px, (float)py, (float)(14*8*S), (float)(4*dy + 6*S), 0xff101018);
-	ov_row(x, y + 1*dy, "TOT", totmb,  0xffffd040);
-	ov_row(x, y + 2*dy, "USE", usedmb, 0xff00ffff);
-	ov_row(x, y + 3*dy, "FRE", freemb, freemb < 3 ? 0xffff5050 : 0xff40ff40);
+	ov_rect((float)px, (float)py, (float)panel_w, (float)panel_h, 0xff101018);
 	ov_flush();
-	/* STEP-2 atlas-font test: a legible title via the GUI font above the dot-font rows */
+
 	g_otn = 0;
-	otext(x, y, "MEMORY", 10 * S, 0xffffffff);
+	y = py + 6 * S;
+	otext(x, y, upper ? "MEMORY 128M" : "MEMORY 64M", th, 0xffffffff);
+	y += th + 4*S;
+#define MROW(lbl, b, col) do { otext(x, y, (lbl), h, 0xffb0b0b0); fmt_mb1((b), num); \
+                               otext(x + valoff, y, num, h, (col)); y += rh; } while (0)
+	MROW("TOTAL", total, 0xffffd040);
+	MROW("USED",  used,  0xff00ffff);
+	MROW("FREE",  freeb, freeb < (3u<<20) ? 0xffff5050 : COL_FREE);
+	y += 3*S;
+	MROW("PS1",   ps1,  COL_PS1);
+	MROW("JIT",   jit,  COL_JIT);
+	MROW("INDEX", idx,  COL_TEX);
+	MROW("FB",    fb,   COL_TEX);
+	MROW("PAL",   pal,  COL_TEX);
+	MROW("RT",    rts,  COL_RT);
+	MROW("SWAP",  swap, COL_RT);
+	MROW("PUSH",  pbuf, COL_BUF);
+	MROW("CMD",   cbuf, COL_BUF);
+	MROW("PGXP",  pgxp, COL_PGXP);
+	MROW("GUI",   gui,  COL_GUI);
+	MROW("SYS",   sys,  COL_SYS);
+#undef MROW
 	oflush();
 }
 
