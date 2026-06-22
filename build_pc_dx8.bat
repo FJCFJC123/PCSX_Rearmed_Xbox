@@ -20,6 +20,8 @@ REM -DPC_DX8 switches the shared glue (xtl.h -> windows.h) and the frontend (sof
 REM present path out, D3D9 device creation + message pump in).
 set GPUDEFS=-DGPU_UNAI -DREARMED -DUSE_GPULIB=1 -DGPU_UNAI_NO_OLD -DPC_DX8
 set FI=/FI "%ROOT%\third_party\lightning_compat\xbox_lightning_compat.h"
+REM CHD support: libchdr + LZMA SDK + zstd shim (zlib already in %INC%).
+set CHDINC=/I "%ROOT%\third_party\libchdr\include" /I "%ROOT%\third_party\lzma\include" /I "%ROOT%\third_party\zstd_shim"
 set CC=cl /nologo /c /arch:SSE /Zi /O2 /D_CRT_SECURE_NO_WARNINGS %DEFS% %FI% %INC% /Fo"%OUT%\\"
 
 echo === lightning ===
@@ -28,7 +30,9 @@ echo === lightrec ===
 for %%f in (blockcache constprop emitter interpreter lightrec memmanager optimizer regcache) do %CC% /TC "%ROOT%\third_party\lightrec\%%f.c" || goto :err
 %CC% /TC "%ROOT%\third_party\lightrec\tlsf\tlsf.c" || goto :err
 echo === pcsx core ===
-for %%f in (gte gte_divider r3000a psxmem psxhw psxdma psxcounters psxevents mdec psxbios psxinterpreter misc cdrom sio decode_xa pad cdriso ppf) do %CC% /TC "%PR%\libpcsxcore\%%f.c" || goto :err
+for %%f in (gte gte_divider r3000a psxmem psxhw psxdma psxcounters psxevents mdec psxbios psxinterpreter misc cdrom sio decode_xa pad ppf) do %CC% /TC "%PR%\libpcsxcore\%%f.c" || goto :err
+REM cdriso built separately with HAVE_CHD so it reads .chd via libchdr (xbox_chd_open_win32)
+%CC% -DHAVE_CHD %CHDINC% /TC "%PR%\libpcsxcore\cdriso.c" || goto :err
 %CC% /TC "%PR%\libpcsxcore\lightrec\plugin.c" || goto :err
 %CC% /TC "%PR%\libpcsxcore\new_dynarec\emu_if.c" || goto :err
 echo === gpu (gpulib + DX8 glue renderer; NOT gpu_unai) ===
@@ -40,6 +44,11 @@ echo === dfsound (software SPU) ===
 for %%f in (spu dma freeze registers) do %CC% /TC "%PR%\plugins\dfsound\%%f.c" || goto :err
 echo === zlib (inflate for compressed CD) ===
 for %%f in (adler32 crc32 inffast inflate inftrees zutil) do %CC% /TC "%ROOT%\third_party\zlib\%%f.c" || goto :err
+echo === chd (libchdr + LZMA + zstd shim) ===
+for %%f in (LzmaDec LzmaEnc LzFind Alloc xbox_compat) do %CC% -D_7ZIP_ST -DZ7_ST -DZ7_NO_LARGE_PAGES %CHDINC% /TC "%ROOT%\third_party\lzma\src\%%f.c" || goto :err
+%CC% %CHDINC% /TC "%ROOT%\third_party\zstd_shim\zstd_shim.c" || goto :err
+for %%f in (libchdr_bitstream libchdr_huffman libchdr_cdrom libchdr_flac libchdr_chd) do %CC% %CHDINC% /TC "%ROOT%\third_party\libchdr\src\%%f.c" || goto :err
+%CC% -DPC_DX8 %CHDINC% /TC "%ROOT%\xbox\xbox_chd.c" || goto :err
 echo === portable glue (shared with Xbox) ===
 for %%f in (pcsx_stubs lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
 for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire xbox_pgxp) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err
