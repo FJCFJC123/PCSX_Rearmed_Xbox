@@ -1139,6 +1139,73 @@ static void ov_flush(void)   /* emit the accumulated overlay quads as one draw c
 	invalidate_state_cache();
 }
 
+/* ---- atlas-font overlay text (reuses the GUI font g_tx_font, 0 extra MB) -----
+ * Legible proportional text for the memory page. Glyph quads (DXVT = XYZRHW textured,
+ * same as the GUI texvert) batch into g_otv[], flushed once via oflush() with the atlas
+ * bound + standard alpha blend. NO float->int casts (RXDK has no __ftol2_sse). */
+extern "C" IDirect3DTexture8    *xbox_gui_font_tex(void);
+extern "C" const unsigned short *xbox_gui_font_adv(void);
+#define AF_CELL  64
+#define AF_COLS  16
+#define AF_EM    36
+#define AF_MID   33
+#define AF_TRACK 105
+static DXVT g_otv[3072];   /* textured glyph verts (6/glyph) */
+static int  g_otn;
+static void otext(int x, int y, const char *s, int height, DWORD c)
+{
+	const unsigned short *adv = xbox_gui_font_adv();
+	float scale = (float)height / (float)AF_EM;
+	float cell  = (float)AF_CELL * scale;
+	float penX  = (float)x;
+	float topY  = (float)y + (float)height * 0.5f - (float)AF_MID * scale;
+	if (!adv) return;
+	for (; *s; s++) {
+		int ci = (int)(unsigned char)*s - 32;
+		if (ci < 0 || ci > 94) ci = '?' - 32;
+		if (*s != ' ' && g_otn + 6 <= (int)(sizeof(g_otv)/sizeof(g_otv[0]))) {
+			int col = ci % AF_COLS, row = ci / AF_COLS;
+			float u0 = (float)(col * AF_CELL), v0 = (float)(row * AF_CELL);
+			float L = penX - 0.5f, R = penX + cell - 0.5f, T = topY - 0.5f, B = topY + cell - 0.5f;
+			DXVT *q = &g_otv[g_otn];
+			q[0].x=L; q[0].y=T; q[0].z=0; q[0].rhw=1; q[0].color=c; q[0].u=u0;           q[0].v=v0;
+			q[1].x=R; q[1].y=T; q[1].z=0; q[1].rhw=1; q[1].color=c; q[1].u=u0+AF_CELL;   q[1].v=v0;
+			q[2].x=R; q[2].y=B; q[2].z=0; q[2].rhw=1; q[2].color=c; q[2].u=u0+AF_CELL;   q[2].v=v0+AF_CELL;
+			q[3]=q[0]; q[4]=q[2];
+			q[5].x=L; q[5].y=B; q[5].z=0; q[5].rhw=1; q[5].color=c; q[5].u=u0;           q[5].v=v0+AF_CELL;
+			g_otn += 6;
+		}
+		penX += (float)adv[ci] / 16.0f * scale * (float)AF_TRACK / 100.0f;
+	}
+}
+static void oflush(void)
+{
+	IDirect3DTexture8 *font = xbox_gui_font_tex();
+	if (g_otn <= 0 || !font) { g_otn = 0; return; }
+	g_dev->SetTexture(0, font);
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP,   D3DTOP_MODULATE);   /* glyph * tint */
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAOP,   D3DTOP_MODULATE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+	g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSU,  D3DTADDRESS_CLAMP);
+	g_dev->SetTextureStageState(0, D3DTSS_ADDRESSV,  D3DTADDRESS_CLAMP);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+	g_dev->SetRenderState(D3DRS_SRCBLEND,  D3DBLEND_SRCALPHA);     /* font is straight (non-premul) alpha */
+	g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_otn / 3, g_otv, sizeof(DXVT));
+	g_otn = 0;
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, NULL);
+	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next batch to re-apply states */
+	invalidate_state_cache();
+}
+
 /* PERMANENT (not part of the toggle-able debug panel): FPS + total RAM used (MB),
  * top-right. Always drawn. */
 extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms */
@@ -1207,11 +1274,15 @@ static void draw_mem_overlay(void)
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	freemb = (unsigned)(ms.dwAvailPhys  >> 20);
 	g_ov_n = 0;
-	ov_rect((float)px, (float)py, (float)(14*8*S), (float)(3*dy + 6*S), 0xff101018);
-	ov_row(x, y + 0*dy, "TOT", totmb,  0xffffd040);
-	ov_row(x, y + 1*dy, "USE", usedmb, 0xff00ffff);
-	ov_row(x, y + 2*dy, "FRE", freemb, freemb < 3 ? 0xffff5050 : 0xff40ff40);
+	ov_rect((float)px, (float)py, (float)(14*8*S), (float)(4*dy + 6*S), 0xff101018);
+	ov_row(x, y + 1*dy, "TOT", totmb,  0xffffd040);
+	ov_row(x, y + 2*dy, "USE", usedmb, 0xff00ffff);
+	ov_row(x, y + 3*dy, "FRE", freemb, freemb < 3 ? 0xffff5050 : 0xff40ff40);
 	ov_flush();
+	/* STEP-2 atlas-font test: a legible title via the GUI font above the dot-font rows */
+	g_otn = 0;
+	otext(x, y, "MEMORY", 10 * S, 0xffffffff);
+	oflush();
 }
 
 /* ===================== P8 + PALETTE MECHANISM SPIKE =====================

@@ -762,6 +762,11 @@ static const unsigned short g_af_adv[95] = {  /* advance*16, ASCII 32..126 (base
 };
 static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i > 94) ? ('?' - 32) : i; }
 
+/* expose the loaded atlas + advance table so the renderer's memory overlay can reuse
+ * this font (it's resident the whole session -> 0 extra MB). See xbox_gpu_dx8.cpp otext(). */
+extern "C" IDirect3DTexture8     *xbox_gui_font_tex(void) { return g_tx_font.t; }
+extern "C" const unsigned short  *xbox_gui_font_adv(void) { return g_af_adv; }
+
 /* total pixel width of string s at the given height (integer math: the RXDK runtime
  * has no __ftol2_sse, so we avoid float->int casts entirely) */
 static int af_width(const char *s, unsigned height)
