@@ -12,6 +12,8 @@
  * buffer simply underruns (glitch) rather than running fast.
  */
 #include <xtl.h>
+#include <stdlib.h>
+#include <dsstdfx.h>      /* standard GP DSP effects image descriptor (I3DL2 reverb = FX index 3) */
 
 #include "out.h"
 
@@ -51,6 +53,8 @@ void xbox_spu_prof_end(void)
 	xbox_spu_us_frame += (unsigned int)((t.QuadPart - g_spu_t0) * 1000000 / g_spu_qpf);
 }
 
+static void xdsound_init_reverb(void);   /* defined below */
+
 static int xdsound_init(void)
 {
 	WAVEFORMATEX wf;
@@ -59,6 +63,8 @@ static int xdsound_init(void)
 
 	if (FAILED(DirectSoundCreate(NULL, &g_ds, NULL)))
 		return -1;
+
+	xdsound_init_reverb();   /* arm GP-DSP I3DL2 reverb if D:\dsstdfx.bin is present */
 
 	memset(&wf, 0, sizeof(wf));
 	wf.wFormatTag = WAVE_FORMAT_PCM;
@@ -93,6 +99,53 @@ static int xdsound_init(void)
 LPDIRECTSOUND xbox_sound_device(void)
 {
 	return g_ds;
+}
+
+/* ---- GP-DSP I3DL2 reverb (Phase 4) ------------------------------------------
+ * Download the standard effects image to the NV2A GP and arm an I3DL2 reverb
+ * environment. xbox_hwspu.c then routes reverb-enabled voices to the I3DL2 send
+ * mixbin, so PS1 reverb runs entirely on the DSP -- no CPU cost. Needs the image
+ * binary D:\dsstdfx.bin (packed from Media\); absent -> reverb stays off. */
+static unsigned char *g_fx_image;
+static int            g_reverb_ok;
+
+int xbox_sound_reverb_ok(void) { return g_reverb_ok; }
+
+static void xdsound_init_reverb(void)
+{
+	HANDLE h; DWORD sz, rd = 0;
+	DSEFFECTIMAGELOC loc;
+	LPDSEFFECTIMAGEDESC desc = NULL;
+	/* dsstdfx default room environment (lRoom,lRoomHF,rolloff,decay,decayHF,
+	 * reflections,reflDelay,reverb,reverbDelay,diffusion,density,hfRef) */
+	static const DSI3DL2LISTENER lis = {
+		-1000, -100, 0.0f, 1.49f, 0.83f, -2602, 0.007f, 200, 0.011f, 100.0f, 100.0f, 5000.0f
+	};
+
+	g_reverb_ok = 0;
+	/* Presence of the DSP image is the switch: ship D:\dsstdfx.bin for real Xbox
+	 * (reverb on); pack without it for xemu (which can't emulate the DSP image and
+	 * crashes on download) -> reverb cleanly off, voices dry. */
+	h = CreateFile("D:\\dsstdfx.bin", GENERIC_READ, FILE_SHARE_READ, NULL,
+	               OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return;                          /* no image -> reverb disabled, voices dry */
+	sz = GetFileSize(h, NULL);
+	if (sz == 0 || sz > 1024 * 1024) { CloseHandle(h); return; }
+	g_fx_image = (unsigned char *)malloc(sz);
+	if (!g_fx_image) { CloseHandle(h); return; }
+	ReadFile(h, g_fx_image, sz, &rd, NULL);
+	CloseHandle(h);
+	if (rd != sz) { free(g_fx_image); g_fx_image = NULL; return; }
+
+	loc.dwI3DL2ReverbIndex = GraphI3DL2_I3DL2Reverb;   /* 3 */
+	loc.dwCrosstalkIndex   = GraphXTalk_XTalk;         /* 4 */
+	if (FAILED(IDirectSound_DownloadEffectsImage(g_ds, g_fx_image, sz, &loc, &desc)))
+		return;
+
+	IDirectSound_SetI3DL2Listener(g_ds, &lis, DS3D_IMMEDIATE);
+	IDirectSound_CommitEffectData(g_ds);
+	g_reverb_ok = 1;
 }
 
 static void xdsound_finish(void)
