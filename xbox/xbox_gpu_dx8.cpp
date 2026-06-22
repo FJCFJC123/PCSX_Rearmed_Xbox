@@ -1299,7 +1299,8 @@ static void draw_mem_overlay(void)
 	int mx = g_img_w / 40, my = g_img_h / 40;
 	int px = g_img_x + mx, py = g_img_y + my;
 	int x  = px + 4 * S, y;
-	int panel_w = h * 9, panel_h = th + 8*S + 16*rh;
+	int bw = 12 * S;                                   /* bank-bar width */
+	int panel_w = h*9 + 8*S + bw, panel_h = th + 8*S + 16*rh;
 	char num[16];
 	unsigned total, freeb, used, sys, sum;
 	int upper = g_tex_upper;
@@ -1325,6 +1326,34 @@ static void draw_mem_overlay(void)
 
 	g_ov_n = 0;
 	ov_rect((float)px, (float)py, (float)panel_w, (float)panel_h, 0xff101018);
+	/* vertical bank bar: SIZE-proportional stack of the categories + a FREE band
+	 * (green) at the bottom, scaled to total RAM. NOT a physical address map. */
+	{
+		int bx = px + h*9 + 6*S;
+		int by = py + th + 12*S;
+		int bh = 15 * rh;
+		int i, n = 12;
+		unsigned acc = 0;
+		struct { unsigned b; DWORD c; } seg[12];
+		seg[0].b=ps1; seg[0].c=COL_PS1;  seg[1].b=jit;  seg[1].c=COL_JIT;
+		seg[2].b=idx; seg[2].c=COL_TEX;  seg[3].b=fb;   seg[3].c=COL_TEX;
+		seg[4].b=pal; seg[4].c=COL_TEX;  seg[5].b=rts;  seg[5].c=COL_RT;
+		seg[6].b=swap;seg[6].c=COL_RT;   seg[7].b=pbuf; seg[7].c=COL_BUF;
+		seg[8].b=cbuf;seg[8].c=COL_BUF;  seg[9].b=pgxp; seg[9].c=COL_PGXP;
+		seg[10].b=gui;seg[10].c=COL_GUI; seg[11].b=sys; seg[11].c=COL_SYS;
+		ov_rect((float)(bx-S), (float)(by-S), (float)(bw+2*S), (float)(bh+2*S), 0xff404048); /* frame */
+		for (i = 0; i < n && total; i++) {
+			int y0 = by + (int)(((unsigned long long)acc * (unsigned)bh) / total);
+			int y1;
+			acc += seg[i].b;
+			y1 = by + (int)(((unsigned long long)acc * (unsigned)bh) / total);
+			if (y1 > y0) ov_rect((float)bx, (float)y0, (float)bw, (float)(y1 - y0), seg[i].c);
+		}
+		if (total) {   /* FREE band: from the used mark down to the bar bottom */
+			int y0 = by + (int)(((unsigned long long)used * (unsigned)bh) / total);
+			if (by + bh > y0) ov_rect((float)bx, (float)y0, (float)bw, (float)(by + bh - y0), COL_FREE);
+		}
+	}
 	ov_flush();
 
 	g_otn = 0;
