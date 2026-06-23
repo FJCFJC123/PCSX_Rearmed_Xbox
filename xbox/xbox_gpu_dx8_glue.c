@@ -268,6 +268,16 @@ static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
 
 /* ----------------------------- textures -------------------------------- */
 static uint32_t g_texpage;          /* current GP0(E1) texpage (for sprites) */
+static uint32_t g_texwin;           /* current GP0(E2) texture window: maskX/Y, offsX/Y (8-px units).
+                                     * Remaps texel coords so a sub-texture tiles within the page;
+                                     * baked into the decoded slot (get_idx_slot/get_texture_16) and
+                                     * folded into the cache key so each window gets its own slot. */
+/* PS1 texture-window remap of one texel coord (8-px units). win==0 -> identity (no-op). The mask
+ * (m) is the bits to take from the offset; the rest come from the coord. Precompute m/o per decode. */
+#define TEXWIN_MX(w)  (((int)((w) & 0x1f)) << 3)
+#define TEXWIN_MY(w)  (((int)(((w) >> 5) & 0x1f)) << 3)
+#define TEXWIN_OX(w)  ((((int)(((w) >> 10) & 0x1f)) << 3) & TEXWIN_MX(w))
+#define TEXWIN_OY(w)  ((((int)(((w) >> 15) & 0x1f)) << 3) & TEXWIN_MY(w))
 static int g_cur_blend;             /* semi-transparency of the primitive being drawn
                                      * (0 opaque; 1-4 = PS1 ST mode+1). Set per-cmd. */
 
@@ -311,7 +321,7 @@ static unsigned short conv15(unsigned short t)
 #define TEX_PALETTED 0x40000000
 #define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
                                    * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
-static struct { uint32_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];
+static struct { uint64_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];   /* key: low32 = (tpage<<16)|clut, high32 = texwin */
 static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
 static unsigned g_lru_clock;
@@ -319,7 +329,7 @@ static unsigned g_frame_lru0;   /* g_lru_clock at the start of the current frame
 static int g_pal_binds;         /* distinct palettes bound THIS frame (reset per frame) */
 
 /* 16bpp expansion: decode the 256x256 texpage (4/8/15-bit + CLUT) into a pool slot. */
-static int get_texture_16(uint32_t tpage, uint32_t clut, uint32_t key, int mode)
+static int get_texture_16(uint32_t tpage, uint32_t clut, uint64_t key, int mode)
 {
 	static unsigned short rgba[256 * 256];   /* A1R5G5B5 texels */
 	unsigned short pal[256];
@@ -345,12 +355,17 @@ static int get_texture_16(uint32_t tpage, uint32_t clut, uint32_t key, int mode)
 	clutX = (clut & 0x3f) * 16; clutY = (clut >> 6) & 0x1ff;
 	if (mode == 0) for (i = 0; i < 16;  i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
 	else if (mode == 1) for (i = 0; i < 256; i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
-	for (tv = 0; tv < 256; tv++) {
-		int row = ((texY + tv) & 511) * 1024;
-		unsigned short *out = rgba + tv * 256;
-		if (mode == 0)        for (tu = 0; tu < 256; tu++) out[tu] = pal[(vram[row + ((texX + (tu >> 2)) & 1023)] >> ((tu & 3) * 4)) & 0xf];
-		else if (mode == 1)   for (tu = 0; tu < 256; tu++) out[tu] = pal[(vram[row + ((texX + (tu >> 1)) & 1023)] >> ((tu & 1) * 8)) & 0xff];
-		else                  for (tu = 0; tu < 256; tu++) out[tu] = conv15(vram[row + ((texX + tu) & 1023)]);
+	{	/* texture-window remap baked into the slot: slot[tv][tu] = texpage[winV(tv)][winU(tu)] */
+		uint32_t win = (uint32_t)(key >> 32);
+		int mwx = TEXWIN_MX(win), mwy = TEXWIN_MY(win), owx = TEXWIN_OX(win), owy = TEXWIN_OY(win);
+		for (tv = 0; tv < 256; tv++) {
+			int sv = (tv & ~mwy) | owy;
+			int row = ((texY + sv) & 511) * 1024;
+			unsigned short *out = rgba + tv * 256;
+			if (mode == 0)        for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; out[tu] = pal[(vram[row + ((texX + (su >> 2)) & 1023)] >> ((su & 3) * 4)) & 0xf]; }
+			else if (mode == 1)   for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; out[tu] = pal[(vram[row + ((texX + (su >> 1)) & 1023)] >> ((su & 1) * 8)) & 0xff]; }
+			else                  for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; out[tu] = conv15(vram[row + ((texX + su) & 1023)]); }
+		}
 	}
 	xbox_dx8_tex_update(slot, rgba);
 	return slot;
@@ -362,7 +377,7 @@ static int get_idx_slot(uint32_t tpage, int mode)
 {
 	static unsigned char idx[256 * 256];
 	const unsigned short *vram = gpu.vram;
-	uint32_t key = tpage & 0x1ff;
+	uint32_t key = (tpage & 0x1ff) | (g_texwin << 9);   /* window folded in: each window = own index slot */
 	int i, texX, texY, tu, tv, slot = -1, freeslot = -1;
 	unsigned best = 0xffffffffu;
 	int n = xbox_dx8_idx_slots();
@@ -378,11 +393,15 @@ static int get_idx_slot(uint32_t tpage, int mode)
 	g_tc_miss++;
 	g_idxc[slot].key = key; g_idxc[slot].valid = 1; g_idxc[slot].lru = ++g_lru_clock;
 	texX = (tpage & 0xf) * 64; texY = ((tpage >> 4) & 1) * 256;
-	for (tv = 0; tv < 256; tv++) {
-		int row = ((texY + tv) & 511) * 1024;
-		unsigned char *o = idx + tv * 256;
-		if (mode == 0) for (tu = 0; tu < 256; tu++) o[tu] = (unsigned char)((vram[row + ((texX + (tu >> 2)) & 1023)] >> ((tu & 3) * 4)) & 0xf);
-		else           for (tu = 0; tu < 256; tu++) o[tu] = (unsigned char)((vram[row + ((texX + (tu >> 1)) & 1023)] >> ((tu & 1) * 8)) & 0xff);
+	{	/* texture-window remap baked into the index slot (8-px units; win==0 -> identity) */
+		int mwx = TEXWIN_MX(g_texwin), mwy = TEXWIN_MY(g_texwin), owx = TEXWIN_OX(g_texwin), owy = TEXWIN_OY(g_texwin);
+		for (tv = 0; tv < 256; tv++) {
+			int sv = (tv & ~mwy) | owy;
+			int row = ((texY + sv) & 511) * 1024;
+			unsigned char *o = idx + tv * 256;
+			if (mode == 0) for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; o[tu] = (unsigned char)((vram[row + ((texX + (su >> 2)) & 1023)] >> ((su & 3) * 4)) & 0xf); }
+			else           for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; o[tu] = (unsigned char)((vram[row + ((texX + (su >> 1)) & 1023)] >> ((su & 1) * 8)) & 0xff); }
+		}
 	}
 	xbox_dx8_idx_update(slot, idx);
 	return slot;
@@ -479,7 +498,7 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 				return TEX_PALETTED | (is & 0x3ff) | ((ps & 0x3ff) << 10);   /* idx:10 bits, pal:10 bits */
 		}
 	}
-	{ uint32_t key = ((tpage & 0x1ff) << 16) | (clut & 0xffff);   /* 15-bit direct, or paletted overflow */
+	{ uint64_t key = ((uint64_t)g_texwin << 32) | ((tpage & 0x1ff) << 16) | (clut & 0xffff);   /* 15-bit direct, or paletted overflow; +texwin */
 	  return get_texture_16(tpage, clut, key, mode); }
 }
 
@@ -916,8 +935,19 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			g_draw_y = (c >> 10) & 0x1ff;
 			ex_regs[3] = c;
 			break;
-		case 0xe2: case 0xe4: case 0xe6:
-			ex_regs[(c >> 24) & 7] = c;   /* tex-window/clip = later phases */
+		case 0xe2:   /* texture window: maskX/Y, offsX/Y (8-px units) -> baked into texture decode */
+			ex_regs[2] = c;
+			g_texwin = c & 0xfffff;
+#ifdef PC_DX8
+			{ static uint32_t last = 0xffffffffu;   /* deduped + gated on F11 trace (off by default) */
+			  if (g_feedlog && (c & 0xfffff) != last) { last = c & 0xfffff;
+				printf("[texwin] mask=(%u,%u) offs=(%u,%u) raw=%05x\n",
+				       c & 0x1f, (c >> 5) & 0x1f, (c >> 10) & 0x1f, (c >> 15) & 0x1f, c & 0xfffff);
+				fflush(stdout); } }
+#endif
+			break;
+		case 0xe4: case 0xe6:
+			ex_regs[(c >> 24) & 7] = c;   /* draw-area clip / mask-bit = later phases */
 			break;
 
 		default:
