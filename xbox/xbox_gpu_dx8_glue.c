@@ -800,6 +800,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x24: case 0x25: case 0x26: case 0x27: {  /* textured 3pt */
 			int tex = get_texture(p[4] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[4] >> 16);
+			g_texpage = (p[4] >> 16) & 0xffff;   /* HW: textured-poly texpage attr updates the GP0 texpage reg -> following sprites inherit it (Driver 2 sets tile pages via off-screen tex tris) */
 			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]),
 			             c, p[3], UVU(p[4]), UVV(p[4]),
 			             c, p[5], UVU(p[6]), UVV(p[6]),
@@ -813,6 +814,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x2c: case 0x2d: case 0x2e: case 0x2f: {  /* textured quad */
 			int tex = get_texture(p[4] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[4] >> 16);
+			g_texpage = (p[4] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
 			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]),
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
 			tri_tex(tex, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]), c, p[7], UVU(p[8]), UVV(p[8]),
@@ -826,6 +828,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x34: case 0x35: case 0x36: case 0x37: {  /* gouraud-textured 3pt */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
+			g_texpage = (p[5] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
 			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
 		} break;
@@ -837,6 +840,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x3c: case 0x3d: case 0x3e: case 0x3f: {  /* gouraud-textured quad */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
+			g_texpage = (p[5] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
 			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
 			tri_tex(tex, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
