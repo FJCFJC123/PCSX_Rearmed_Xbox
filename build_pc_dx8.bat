@@ -8,7 +8,9 @@ REM software renderer (build_pc.bat) and free of NV2A hardware quirks.
 REM 32-bit because the lightrec/lightning JIT backend targets x86-32.
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" >nul
 
-set ROOT=H:\OG XBOX Port\SSB\PS1 Emu
+REM ROOT derives from this script's own folder so the build works in any worktree.
+set ROOT=%~dp0
+if "%ROOT:~-1%"=="\" set ROOT=%ROOT:~0,-1%
 set PR=%ROOT%\third_party\pcsx_rearmed
 set OUT=%TEMP%\pcobj_dx8
 if not exist "%OUT%" mkdir "%OUT%"
