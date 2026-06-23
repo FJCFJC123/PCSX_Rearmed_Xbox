@@ -113,7 +113,7 @@ void __cdecl main()
     int is128 = ms.dwTotalPhys > (80u << 20);      /* same threshold the texcache uses */
 
     int want = g_gui_settings.video_mode;
-    if (!is128) want = 0;                          /* HD needs the 128MB upper bank */
+    if (!is128 && want > 1) want = 1;              /* 64MB: allow up to 720p (mutually exclusive w/ PGXP); 1080i needs 128MB */
 
     /* candidate device modes, highest requested first, always ending at SD 640x480 */
     struct { int w, h; DWORD flags; } cand[3];
@@ -175,6 +175,9 @@ void __cdecl main()
               | ((vf & XC_VIDEO_FLAGS_WIDESCREEN) ? 8 : 0);
       xbox_dx8_set_vf(vfb); }
     xbox_dx8_set_screen(fb_w, fb_h);  /* output geometry (pillarbox 4:3 in HD); SD == unchanged */
+    /* 64MB: 720p and PGXP-Geometry each need the same scarce ~MB -> mutually exclusive.
+     * The GUI enforces this, but force PGXP off here too (covers a cross-console config). */
+    if (!is128 && fb_h > 480) g_gui_settings.pgxp = 0;
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
 
