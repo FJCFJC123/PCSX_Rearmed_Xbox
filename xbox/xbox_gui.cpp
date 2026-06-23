@@ -279,9 +279,6 @@ static void gui_load_settings(void)
 	if (xbox_dx8_ram_mb() < 96) {
 		vid_rows[5].nchoices = 2;
 		if (vid_rows[5].val > PGXP_GEOMETRY) vid_rows[5].val = PGXP_GEOMETRY;
-		/* 64MB: PGXP-Geometry and 720p are mutually exclusive (same scarce ~MB). On a
-		 * conflicting (cross-console) config, 720p wins -> force PGXP off. */
-		if (vid_rows[VID_RES_ROW].val > 0) vid_rows[5].val = 0;
 	} else {
 		vid_rows[5].nchoices = 4;
 	}
@@ -1218,12 +1215,8 @@ static void render_overlay(void)
 		int idx = g_ov_top + r; if (idx >= cat->nrows) break;
 		setrow *row = &cat->rows[idx];
 		int yy = ry + r * rowh + (rowh - (int)fhr)/2;
-		const char *lockhint = "  (128MB only)";
+		const char *lockhint = "  (128MB only)";   /* (no rows lock on 64MB now: 720p + PGXP coexist) */
 		int locked = 0;
-		if (g_ov_cat == 1 && !g_is128) {   /* 64MB: PGXP-Geometry XOR 720p (mutually exclusive) */
-			if (idx == VID_RES_ROW && vid_rows[5].val > 0)            { locked = 1; lockhint = "  (PGXP on)"; }
-			else if (idx == 5 && vid_rows[VID_RES_ROW].val > 0)       { locked = 1; lockhint = "  (720p on)"; }
-		}
 		D3DCOLOR nc = locked ? COL_BTN_BRD : (idx == g_ov_sel) ? COL_TEXT : COL_TEXT_DIM;
 		label(rx, yy, row->name, fhr, nc, 0);
 		if (row->type == ROW_CHOICE) {
@@ -1519,11 +1512,7 @@ extern "C" const char *xbox_gui_run(void *device)
 			if (up   && g_ov_sel > 0)             { g_ov_sel--; if (g_ov_sel < g_ov_top) g_ov_top = g_ov_sel; }
 			if (down && g_ov_sel < cat->nrows-1)  { g_ov_sel++; if (g_ov_sel >= g_ov_top + vis) g_ov_top = g_ov_sel - vis + 1; }
 			setrow *row = &cat->rows[g_ov_sel];
-			int row_locked = 0;   /* 64MB: PGXP-Geometry XOR 720p (mutually exclusive) */
-			if (g_ov_cat == 1 && !g_is128) {
-				if (g_ov_sel == VID_RES_ROW) row_locked = (vid_rows[5].val > 0);       /* PGXP on -> res locked to 480p */
-				else if (g_ov_sel == 5)      row_locked = (vid_rows[VID_RES_ROW].val > 0); /* 720p on -> PGXP locked off */
-			}
+			int row_locked = 0;   /* no video-row locks on 64MB now (720p + PGXP coexist; 1080i capped via nchoices) */
 			if (left && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + row->nchoices - 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val -= 5; if (row->val < 0) row->val = 0; }
