@@ -389,8 +389,8 @@ extern "C" void xbox_dx8_shutdown(void)
  * far less cache thrash (the old all-16bpp pool evicted 40-90 texpages/frame). The
  * 16bpp pool above is the 15-bit-direct + paletted-overflow fallback. */
 #define IDX_POOL_N  288  /* P8 index array size = 128MB count (was 192; +6MB at 64KB/slot). 64KB/slot */
-#define IDX_POOL_64 96   /* 64MB index count: TEST -- 208->96 (13MB->6MB), frees 7MB for PGXP-Geometry /
-                          * resolution experiments. Watch MIS/PMS on a texture-heavy game; raise back if churn. */
+#define IDX_POOL_64 64   /* 64MB index count: FLOOR PROBE -- 96->64 (6MB->4MB). 96 held 0 MIS/PMS across
+                          * Tony Hawk/Test Drive/Spyro/Crash Bash/CTR; see if 4MB finally churns. Frees 9MB total. */
 static IDirect3DTexture8 *g_idxpool[IDX_POOL_N];   /* P8 index textures, keyed on texpage */
 static int g_idxpool_n;
 /* Palettes are the scarce NV2A resource (384 froze the 64MB console; 64 is safe), so
