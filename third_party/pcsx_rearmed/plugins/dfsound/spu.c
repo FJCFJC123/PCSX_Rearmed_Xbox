@@ -694,6 +694,11 @@ static void do_channels(int ns_to)
                 (unsigned)s_chan->prevflags);
      }
      spu.dwChannelsAudible &= ~(1 << ch);
+     /* HW SPU: this voice's ADSR genuinely completed (not a streaming re-key, which
+      * restarts the envelope before it ends) -> drop its sticky software-fallback bit
+      * so the next key-on on this channel can re-adopt hardware. Fixes the monotonic
+      * SPU-mix growth from streaming audio (e.g. Driver 2's engine loop). */
+     { extern unsigned int xbox_hwspu_sw_mask; xbox_hwspu_sw_mask &= ~(1u << ch); }
      s_chan->ADSRX.State = ADSR_RELEASE;
      s_chan->ADSRX.EnvelopeVol = 0;
      memset(&ChanBuf[d], 0, (ns_to - d) * sizeof(ChanBuf[0]));
