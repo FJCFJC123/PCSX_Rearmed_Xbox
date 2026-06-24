@@ -162,6 +162,9 @@ static int  g_bmode = -1;             /* -1 empty, 0 flat, 1 textured */
 static int  g_bslot = -1;
 static int  g_bblend = 0;
 static int  g_flush_count = 0;
+static int  g_frame_feedback = 0;   /* RTF gate: set when this frame read VRAM back (draw_tris_fb);
+                                     * only then does rt_flush replay geometry (the expensive 2nd
+                                     * render). Mirrors the Xbox backend. Reset each present. */
 
 /* ---- hybrid VRAM-RT frame geometry (M2) -----------------------------------
  * As we draw the screen frame, accumulate a parallel copy in NATIVE VRAM coords
@@ -722,6 +725,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 {
 	int i, nv = ntris * 3;
 	if (!g_dev || !g_scene || ntris <= 0 || !g_vram_rt) return;
+	g_frame_feedback = 1;   /* this frame reads VRAM back -> the RT geometry replay IS needed */
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
 	if (g_bmode != 2 || g_bblend != blend) flush_batch();
 	if (g_bn + nv > BATCH_VTX) flush_batch();
@@ -902,11 +906,19 @@ static void set_rt_ortho(void)
 }
 
 /* replay the frame's accumulated native-coord geometry into the VRAM-RT */
-static void rt_flush(void)
+static void rt_flush(int replay_geom)
 {
 	IDirect3DSurface9 *bb = NULL;
 	int i, have_fb = 0;
 	if (!g_vram_rt_surf || g_rtcmdn == 0) { g_rtn = 0; g_rtcmdn = 0; return; }  /* nothing to mirror */
+	/* RTF gate: a frame with no VRAM read-back doesn't need the geometry replay (the expensive
+	 * 2nd full render). Still apply persistent fills/uploads (a later frame may read them); if
+	 * there are none either, skip the whole pass + RT switch. Mirrors the Xbox backend. */
+	if (!replay_geom) {
+		int has_persist = 0;
+		for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 1 || g_rtcmd[i].type == 2) { has_persist = 1; break; }
+		if (!has_persist) { g_rtn = 0; g_rtcmdn = 0; g_rt_upn = 0; return; }
+	}
 	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtn = 0; g_rtcmdn = 0; return; }
 	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
 	 * surface). Take it now, while the RT isn't the active target. */
@@ -957,6 +969,7 @@ static void rt_flush(void)
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_rtv + g_rtcmd[i].start, sizeof(RTV));
 		} else {                      /* geometry */
 			int tex = g_rtcmd[i].tex;
+			if (!replay_geom) continue;   /* RTF gate: skip the geometry replay on non-feedback frames */
 			apply_blend(g_rtcmd[i].blend);
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
 			if (tex < 0) { g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL); }
@@ -999,8 +1012,10 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
 
-	/* M2: replay this frame's geometry into the VRAM-RT (native VRAM coords) */
-	rt_flush();
+	/* M2: replay this frame's geometry into the VRAM-RT (native VRAM coords).
+	 * RTF gate: replay geometry only on feedback frames (frames that read VRAM back). */
+	rt_flush(g_frame_feedback);
+	g_frame_feedback = 0;   /* reset for the next frame */
 	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
 
 	/* FPS over ~500ms windows */
