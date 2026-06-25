@@ -23,6 +23,13 @@ typedef struct { float x, y; unsigned long color; float u, v, w; float nx, ny; }
 
 void xbox_dx8_set_device(void *dev);   /* IDirect3DDevice8* from main() */
 
+/* EXPERIMENTAL 240p (video_mode==3): arm the off-script progressive-240 scanout.
+ * main() arms it AFTER the front-end GUI (which stays 480i) so a no-signal result is
+ * recoverable by reboot. The backend applies it once on the next present(). CRT-only,
+ * unverified. xbox_dx8_240p_state(): 0=off, 1=armed, 2=applied; enc type in *enc. */
+void xbox_dx8_arm_240p(void);
+int  xbox_dx8_240p_state(int *enc);
+
 /* Output geometry. main() creates the backbuffer at fb_w x fb_h (640x480 SD,
  * 1280x720, or 1920x1080) and calls this once. The backend derives the 4:3
  * "image" area pillarboxed inside it (full height, centered horizontally); the

@@ -122,7 +122,7 @@ static const char *clock_v[]  = { "Wall-clock", "Audio-driven" };
 static const char *sort_v[]   = { "Name", "Recent" };
 static const char *chd_v[]    = { "Preload", "Live" };
 static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
-static const char *res_v[]    = { "480 (SD)", "720p", "1080i" };  /* output resolution */
+static const char *res_v[]    = { "480 (SD)", "720p", "1080i", "240p" };  /* output resolution; 240p=EXPERIMENTAL CRT-only (128MB GUI) */
 
 /* Output resolution is the last Video row. HD (720p/1080i) needs the 128MB upper
  * bank for the bigger framebuffer; on a 64MB console the row is locked to SD. */
@@ -272,8 +272,8 @@ static void gui_load_settings(void)
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
 	vid_rows[0].val  = clampi(g_gui_settings.aspect,       0, 2);   /* aspect ratio */
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
-	vid_rows[VID_RES_ROW].val = clampi(g_gui_settings.video_mode, 0, g_is128 ? 2 : 1); /* 64MB: up to 720p */
-	vid_rows[VID_RES_ROW].nchoices = g_is128 ? 3 : 2;   /* 64MB: 480/720p only (1080i needs 128MB) */
+	vid_rows[VID_RES_ROW].val = clampi(g_gui_settings.video_mode, 0, g_is128 ? 3 : 1); /* 64MB: up to 720p; 128MB adds 1080i + 240p */
+	vid_rows[VID_RES_ROW].nchoices = g_is128 ? 4 : 2;   /* 64MB: 480/720p only (1080i/240p exposed on 128MB) */
 	/* Memory/Full need the 128MB upper-bank RAM shadow -> on a 64MB console only
 	 * offer Off/Geometry (the boot path also clamps, this just hides the choices). */
 	if (xbox_dx8_ram_mb() < 96) {
@@ -308,7 +308,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.gui_sfx      = xbox_rows[3].val;
 	g_gui_settings.aspect       = vid_rows[0].val;   /* 4:3 / Stretch / 16:9 */
 	g_gui_settings.pgxp         = vid_rows[5].val;
-	g_gui_settings.video_mode   = clampi(vid_rows[VID_RES_ROW].val, 0, g_is128 ? 2 : 1);  /* 64MB: up to 720p */
+	g_gui_settings.video_mode   = clampi(vid_rows[VID_RES_ROW].val, 0, g_is128 ? 3 : 1);  /* 64MB: up to 720p; 128MB adds 1080i + 240p */
 	xbox_config_save();
 }
 

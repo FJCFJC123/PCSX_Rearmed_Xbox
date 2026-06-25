@@ -24,6 +24,12 @@ extern "C" PVOID WINAPI MmAllocateContiguousMemoryEx(ULONG Bytes, ULONG Lowest,
                         ULONG Highest, ULONG Alignment, ULONG Protect);
 extern "C" PVOID WINAPI MmGetPhysicalAddress(PVOID Base);
 extern "C" VOID  WINAPI MmFreeContiguousMemory(PVOID Base);
+/* SMBus access to the TV encoder (Conexant 0x8A / Focus 0xD4). The kernel's SMB_WR
+ * is HalWriteSMBusByte(TV_ENCODER_ID, reg, val); retail exposes the *Value form. */
+extern "C" LONG WINAPI HalWriteSMBusValue(UCHAR Addr, UCHAR Cmd, BOOLEAN Word, ULONG Val);
+extern "C" LONG WINAPI HalReadSMBusValue (UCHAR Addr, UCHAR Cmd, BOOLEAN Word, ULONG *Val);
+/* TV encoder option (flicker filter, query encoder type) -- kernel export, not in headers */
+extern "C" VOID WINAPI AvSendTVEncoderOption(PVOID RegisterBase, ULONG Option, ULONG Param, PULONG Result);
 
 static int g_pfn_patched;                 /* DIAG: cap immediate located (DRY RUN: not written) */
 static int g_pfn_reg = -1;                /* DIAG: which reg the mov targets (0=eax..7=edi) */
@@ -1269,6 +1275,20 @@ static void oflush(void)
  * top-right. Always drawn. */
 extern "C" int g_reset_hold_ms;   /* DIAG (xbox_input.c): reset-combo hold in ms */
 
+/* TV encoder type for the corner readout (AV_QUERY_ENCODER_TYPE=16): 0=Conexant CX2587x,
+ * 1=Focus FS45x, (2=Xcalibur if the kernel reports it). Tells us whether the analog 240p
+ * NI_OUT path even applies to this console. Queried once, cached; safe read-only call. */
+static int g_enc_type = -1;
+static unsigned enc_type(void)
+{
+	if (g_enc_type < 0) {
+		unsigned long t = 0xff;
+		AvSendTVEncoderOption(NULL, 16, 0, &t);
+		g_enc_type = (int)t;
+	}
+	return (unsigned)g_enc_type;
+}
+
 static void draw_corner(void)
 {
 	MEMORYSTATUS ms;
@@ -1282,13 +1302,14 @@ static void draw_corner(void)
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)px, (float)py, (float)pw, (float)(6*dy + 6*S), 0xff101018);
+	ov_rect((float)px, (float)py, (float)pw, (float)(7*dy + 6*S), 0xff101018);
 	ov_row(tx, ty + 0*dy, "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
 	ov_row(tx, ty + 1*dy, "RAM", usedmb,      0xff00ffff);   /* MB in use */
 	ov_row(tx, ty + 2*dy, "RES", (unsigned)g_fb_w, 0xffffd040); /* backbuffer width: 640 SD / 1280 720p / 1920 1080i */
 	ov_row(tx, ty + 3*dy, "VM",  (unsigned)g_req_vmode, 0xffff80ff); /* requested mode from cfg: 0 SD / 1 720p / 2 1080i */
 	ov_row(tx, ty + 4*dy, "VF",  (unsigned)g_vf_bits, 0xff80c0ff);   /* HD support: 1=480p 2=720p 4=1080i 8=wide (0/1 = SD-only cable) */
-	ov_row(tx, ty + 5*dy, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
+	ov_row(tx, ty + 5*dy, "ENC", enc_type(), 0xffffa0ff);    /* TV encoder: 0=Conexant 1=Focus 2=Xcalibur (240p NI_OUT = Conexant only) */
+	ov_row(tx, ty + 6*dy, "RST", (unsigned)g_reset_hold_ms, g_reset_hold_ms > 0 ? 0xff40ff40 : 0xff406040); /* reset-combo hold ms */
 	ov_flush();
 }
 static void draw_overlay(int flush_count, unsigned spin_ms)
@@ -1701,6 +1722,234 @@ static void rt_flush(int replay_geom)
 	g_rtcmdn = 0; g_rt_upn = 0;
 }
 
+/* ============================ EXPERIMENTAL: 240p output ============================
+ * The OG Xbox has NO D3D-blessed sub-480 mode -- the XDK mode table bottoms out at
+ * 640x480 (verified against a retail title's mode walker + the May-2020 kernel leak's
+ * avmode.h). True 240p is therefore off-script: bring up a normal 480i NTSC device,
+ * then reprogram the scanout to a PROGRESSIVE 240-line raster.
+ *
+ * Mechanism (from the leak's ntos/av/modeset.c + nv_ref_2a.h):
+ *   - 480i NTSC = 525-line frame = two 262.5-line fields; the trailing HALF line is
+ *     what slots field 2 between field 1. Make the vertical total an INTEGER (~262) and
+ *     every field lands on the SAME lines -> the CRT redraws the same 240 lines 60x/s
+ *     = progressive 240p.
+ *   - NV2A CRTC vertical timing = PRAMDAC FP_* regs, MMIO at 0xFD000000 (Xbox has a
+ *     flat address space, so the XBE can write GPU MMIO directly): FP_VDISPLAY_END
+ *     0x680800, FP_VTOTAL 0x680804.
+ *   - In SDTV the TV encoder (Conexant 0x8A / Focus 0xD4) is the timing MASTER (CRTC
+ *     slaved, CR0x28=0x80) and synthesizes the field/burst, so we ALSO drop the flicker
+ *     filter (a vertical blend -- pointless for progressive) and leave a best-effort raw
+ *     encoder poke hook. The leak documents NO encoder interlace-off register, so the
+ *     NV2A half-line removal is the GROUNDED lever; the raw encoder write is the unknown.
+ *
+ * CRT-ONLY and unverified. Gated behind video_mode==3 and applied only AFTER the GUI
+ * (which stays 480i), so a no-signal result is recoverable by reboot. A wrong write just
+ * blanks the signal -- it cannot damage hardware. */
+#define NV2A_MMIO                   0xFD000000u
+/* NV2A PRAMDAC flat-panel VERTICAL timing block (nv_ref_2a.h). All 7 must move together
+ * or the raster is incoherent and the CRTC hangs. Horizontal/clock/encoder stay at 480i
+ * (240p shares 480i's 15kHz hsync), so ONLY this block changes. */
+#define NV_PRAMDAC_FP_VDISPLAY_END  0x680800u
+#define NV_PRAMDAC_FP_VTOTAL        0x680804u
+#define NV_PRAMDAC_FP_VCRTC         0x680808u
+#define NV_PRAMDAC_FP_VSYNC_START   0x68080cu
+#define NV_PRAMDAC_FP_VSYNC_END     0x680810u
+#define NV_PRAMDAC_FP_VVALID_START  0x680814u
+#define NV_PRAMDAC_FP_VVALID_END    0x680818u
+#define NV_PRAMDAC_FP_DEBUG_0       0x680880u   /* pclk-stall control (modeset.c guard) */
+#define NV_PRMCIO_INP0_COLOR        0x6013dau   /* VGA input-status byte; bit3 = vretrace */
+#define NV_PRMCIO_CRX               0x6013d4u   /* VGA CRTC index port (modeset.c CRTC_WR) */
+#define NV_PRMCIO_CR                0x6013d5u   /* VGA CRTC data port */
+
+/* Timing rewrite control. The NAKED FP_VTOTAL/VDISPLAY write FROZE real NV2A on the bios
+ * screen (2026-06-23; xemu was fine -- it doesn't model the CRTC) because rewriting CRTC
+ * timing mid-scanout hangs the GPU. P240_DO_VTOTAL=1 uses a GUARDED sequence (disable
+ * pclk stalling via FP_DEBUG_0 + sync to vblank + write + restore -- the minimal subset
+ * of modeset.c's unlock/resync dance). Set 0 to ship flicker-off-only (boots, not 240p).
+ * NOTE 2026-06-24: the NV2A is the timing MASTER (encoder SLAVER=1 follows its sync), so
+ * its vertical timing DOES drive the output. The earlier FP-only halve black-screened
+ * because NV2A vertical timing lives in TWO register sets (PRAMDAC FP + VGA CRTC) -- both
+ * are halved coherently. Halving alone split the image into 3 chunks -- because the
+ * COMPOSITOR was still 480, so the NV2A scanned 480 framebuffer rows into a 240-active
+ * frame (2x wrap). PAIRED WITH the compositor at 640x240 (main.cpp sets it for mode 3),
+ * the 240 rows fill the 240 active lines 1:1 (no chunks) AND the NV2A's 262-line frame
+ * matches the encoder's rate (no roll). So ON, as part of the full coherent 240p pipeline:
+ * compositor 240 + NV2A 262 + encoder noninterlaced. */
+#define P240_DO_VTOTAL  1
+
+/* Per-encoder vertical reprogram (the SDTV timing MASTER). The NV2A halve alone leaves
+ * the encoder at 480i -> the frame paints twice. True 240p needs the encoder's vertical
+ * line count halved too. Each encoder spreads vertical timing across MANY registers (no
+ * single VTOTAL); the candidate sets in apply_240p_encoder() were found by diffing the
+ * leak's AvpTVRegisters NTSC(525) vs PAL(625) rows. The 262-line VALUES + the interlace-
+ * enable bit still need the datasheet + CRT validation. Conexant NI_OUT is wired
+ * (datasheet-exact) but ONLY matters for ANALOG CRT output -- HDMI taps (Project
+ * Stellar / XboxHD+) read the NV2A DIGITAL bus and bypass the encoder, and NI_OUT
+ * changes the FIELD pin some taps sync on (-> black). So this is ANALOG-ONLY: it
+ * applies to COMPONENT (YPbPr) and the AV port, NOT the HDMI tap. ON for a component
+ * + CRT/240p-scaler test; turn OFF (and P240_DO_VTOTAL too) if outputting via HDMI. */
+#define P240_DO_ENCODER 1
+
+static volatile int g_240p_armed;    /* main() sets this after the GUI */
+static int          g_240p_state;    /* 0 off, 1 armed, 2 applied */
+static int          g_240p_enc = -1; /* encoder type: 0=Conexant 871, 1=Focus, -1 unknown */
+
+extern "C" void xbox_dx8_arm_240p(void)
+{
+	g_240p_armed = 1;
+	if (g_240p_state == 0) g_240p_state = 1;
+}
+extern "C" int xbox_dx8_240p_state(int *enc)
+{
+	if (enc) *enc = g_240p_enc;
+	return g_240p_state;
+}
+
+#if P240_DO_ENCODER
+/* Switch the encoder to noninterlaced (progressive) output so it stops emitting 480i
+ * (which made the 262-line NV2A frame paint twice). enc: 0=Conexant CX25870/871 (0x8A),
+ * 1=Focus FS453/4 (0xD4), else=Xcalibur (1.6). Datasheet-grounded per encoder. */
+static void apply_240p_encoder(int enc)
+{
+	switch (enc) {
+	case 0: {
+		/* CONEXANT CX25870/871 @ 0x8A, register 0xA2 (datasheet 100381B):
+		 *   bit 0 NI_OUT    = 1 -> noninterlaced 262-line output (sec 1.3.33, Fig 1-17)
+		 *   bit 3 VSYNC_DUR = 1 -> 3-line INTEGER vsync (0 = 2.5-line half-line = the roll)
+		 * VSYNC_DUR experiment: =1 (3-line) gave a clean image w/ a smooth vertical roll in
+		 * master mode; trying =0 (2.5-line vsync WITH serration pulses = the standard NTSC
+		 * vertical-sync the CRT's AFC locks to) to see if vertical catches. So write NI_OUT
+		 * only (0x01), leaving VSYNC_DUR=0. RMW to keep PAL_MD/625LINE/SETUP/FM/DIS_SCRST.
+		 * (Color refinement TODO: 30Hz subcarrier offset MSC[31:0] @ 0xB4/0xB2/0xB0/0xAE.) */
+		ULONG v = 0;
+		HalReadSMBusValue(0x8A, 0xA2, FALSE, &v);
+		HalWriteSMBusValue(0x8A, 0xA2, FALSE, (v | 0x01) & ~0x08u);   /* NI_OUT on, VSYNC_DUR off */
+		/* SLAVE mode (kernel default, SLAVER=1 in 0xBA): the encoder follows the NV2A's
+		 * HSYNC/VSYNC -> genlocked to the NV2A (no free-run drift). Master mode (SLAVER=0)
+		 * removed the horizontal chunking but left the encoder free-running -> the NV2A
+		 * didn't follow -> smooth vertical roll. So we stay SLAVE and instead feed the NV2A
+		 * a coherent progressive 262/240-active frame (P240_DO_VTOTAL + compositor 240) so
+		 * the encoder has a stable source to lock to. (No 0xBA write -> leave SLAVER=1.) */
+		break;
+	}
+	case 1:
+		/* FOCUS FS453/4 @ 0xD4: the HW reference (V3.0) documents SDTV output as ALWAYS
+		 * interlaced (encode/interlace after vertical scaling) -- no NI_OUT-equivalent bit
+		 * in this doc. True 240p on a Focus console needs the fuller register spec or an
+		 * alternative (e.g. driving VTOTAL/VACTIVE/VSC so fields repeat). NOT wired yet. */
+		break;
+	default:
+		/* XCALIBUR (Xbox 1.6) -- NVIDIA on-die, no public datasheet, not in the leak.
+		 * SLOT RESERVED until a register source is found. */
+		break;
+	}
+}
+#endif
+
+#if P240_DO_VTOTAL
+/* VGA CRTC index/data access (NV2A MMIO), same as modeset.c's CRTC_WR/CRTC_RD. */
+static UCHAR crtc_rd(UCHAR reg)
+{
+	*(volatile UCHAR *)(NV2A_MMIO + NV_PRMCIO_CRX) = reg;
+	return *(volatile UCHAR *)(NV2A_MMIO + NV_PRMCIO_CR);
+}
+static void crtc_wr(UCHAR reg, UCHAR val)
+{
+	*(volatile UCHAR *)(NV2A_MMIO + NV_PRMCIO_CRX) = reg;
+	*(volatile UCHAR *)(NV2A_MMIO + NV_PRMCIO_CR) = val;
+}
+/* Halve the NV2A's VGA-CRTC vertical timing (10-bit values packed across CR06/07/09/
+ * 10/11/12/15/16). The NV2A defines vertical timing in BOTH the PRAMDAC FP regs AND
+ * this VGA CRTC set; they must agree or the raster is incoherent -> black (that was the
+ * earlier FP-only bug). Read-reconstruct-halve-repack so we scale whatever the kernel
+ * set and preserve non-vertical bits. (<1024 lines so the NV extended overflow regs stay
+ * zero -- only the standard VGA overflow matters.) Caller does this in the guarded window. */
+static void crtc_halve_vertical(void)
+{
+	UCHAR cr07 = crtc_rd(0x07), cr09 = crtc_rd(0x09), cr11 = crtc_rd(0x11);
+	int vt  = crtc_rd(0x06) | ((cr07 & 1) << 8)        | (((cr07 >> 5) & 1) << 9);
+	int vd  = crtc_rd(0x12) | (((cr07 >> 1) & 1) << 8) | (((cr07 >> 6) & 1) << 9);
+	int vrs = crtc_rd(0x10) | (((cr07 >> 2) & 1) << 8) | (((cr07 >> 7) & 1) << 9);
+	int vbs = crtc_rd(0x15) | (((cr07 >> 3) & 1) << 8) | (((cr09 >> 5) & 1) << 9);
+	int vrw = ((cr11 & 0x0F) - (vrs & 0x0F)) & 0x0F;      /* vsync width (lines) */
+	int vbw = (crtc_rd(0x16) - (vbs & 0xFF)) & 0xFF;      /* vblank width (lines) */
+	int nvt = vt >> 1, nvd = vd >> 1, nvrs = vrs >> 1, nvbs = vbs >> 1;
+	int nvre = (nvrs + (vrw ? vrw : 2)) & 0x0F;
+	int nvbe = (nvbs + (vbw >> 1)) & 0xFF;
+	UCHAR ncr07 = (UCHAR)((cr07 & 0x10)                  /* keep line-compare bit8 */
+		| ((nvt  >> 8) & 1)        | (((nvd  >> 8) & 1) << 1)
+		| (((nvrs >> 8) & 1) << 2) | (((nvbs >> 8) & 1) << 3)
+		| (((nvt  >> 9) & 1) << 5) | (((nvd  >> 9) & 1) << 6) | (((nvrs >> 9) & 1) << 7));
+	UCHAR ncr09 = (UCHAR)((cr09 & ~0x20) | (((nvbs >> 9) & 1) << 5));
+	crtc_wr(0x11, (UCHAR)(cr11 & 0x7F));                  /* clear CR0-7 write-protect */
+	crtc_wr(0x06, (UCHAR)(nvt  & 0xFF));
+	crtc_wr(0x07, ncr07);
+	crtc_wr(0x09, ncr09);
+	crtc_wr(0x10, (UCHAR)(nvrs & 0xFF));
+	crtc_wr(0x12, (UCHAR)(nvd  & 0xFF));
+	crtc_wr(0x15, (UCHAR)(nvbs & 0xFF));
+	crtc_wr(0x16, (UCHAR)nvbe);
+	crtc_wr(0x11, (UCHAR)((cr11 & 0x70) | (nvre & 0x0F)));/* CR11: vsync-end nibble, protect off */
+}
+#endif
+
+static void apply_240p(void)
+{
+	unsigned long enc = 0;
+
+	/* Detect/report the encoder (AV_QUERY_ENCODER_TYPE = 16): 0=Conexant 871, 1=Focus.
+	 * Proven-safe: KFC's runtime makes these AvSendTVEncoderOption calls. */
+	AvSendTVEncoderOption(NULL, 16, 0, &enc);
+	g_240p_enc = (int)enc;
+
+	/* Flicker filter off (AV_OPTION_FLICKER_FILTER = 11, param 0) -- the vertical blend
+	 * only hides interline twitter, which progressive output doesn't have. */
+	AvSendTVEncoderOption(NULL, 11, 0, NULL);
+
+#if P240_DO_VTOTAL
+	/* THE grounded lever: collapse the 480i frame to a progressive 240-line raster.
+	 * COHERENT vertical-block rewrite -- the 2-register version froze because VSYNC/
+	 * VVALID/VCRTC stayed at 480i values while VTOTAL/VDISPLAY halved (vsync landed past
+	 * the end of a 262-line frame -> impossible timing -> NV2A hang). 240p shares 480i's
+	 * 15kHz hsync, so only the VERTICAL block moves: read the live kernel-programmed 480i
+	 * values and halve the whole group together (frame 525 -> 262, etc.). GUARDED: pclk
+	 * stalling off + vblank sync + restore (modeset.c); bounded spins can't deadlock. */
+	{
+		static const unsigned int vreg[7] = {
+			NV_PRAMDAC_FP_VDISPLAY_END, NV_PRAMDAC_FP_VTOTAL, NV_PRAMDAC_FP_VCRTC,
+			NV_PRAMDAC_FP_VSYNC_START,  NV_PRAMDAC_FP_VSYNC_END,
+			NV_PRAMDAC_FP_VVALID_START, NV_PRAMDAC_FP_VVALID_END
+		};
+		volatile unsigned long *dbg0 = (volatile unsigned long *)(NV2A_MMIO + NV_PRAMDAC_FP_DEBUG_0);
+		volatile unsigned char *inp0 = (volatile unsigned char *)(NV2A_MMIO + NV_PRMCIO_INP0_COLOR);
+		unsigned long saved_dbg = *dbg0;
+		unsigned long half[7];
+		int i, s;
+		for (i = 0; i < 7; i++)                                  /* snapshot 480i values, halve each */
+			half[i] = (*(volatile unsigned long *)(NV2A_MMIO + vreg[i]) & 0xffff) >> 1;
+		*dbg0 = 0x21121111;                                      /* disable pclk stalling (modeset.c) */
+		for (s = 0; s < 2000000 &&  (*inp0 & 0x08); s++) ;       /* leave any current vblank */
+		for (s = 0; s < 2000000 && !(*inp0 & 0x08); s++) ;       /* wait for vblank start */
+		__asm sfence;
+		for (i = 0; i < 7; i++)                                  /* write the FP block coherently */
+			*(volatile unsigned long *)(NV2A_MMIO + vreg[i]) = half[i];
+		crtc_halve_vertical();                                   /* AND the VGA CRTC set -- both must agree */
+		for (s = 0; s < 2000000 &&  (*inp0 & 0x08); s++) ;
+		for (s = 0; s < 2000000 && !(*inp0 & 0x08); s++) ;
+		*dbg0 = saved_dbg;                                       /* restore pclk stalling */
+	}
+#endif
+
+	/* Encoder vertical reprogram (the missing piece for true single-frame 240p).
+	 * Gated off until the per-encoder {reg,val} tables are filled from datasheets. */
+#if P240_DO_ENCODER
+	apply_240p_encoder((int)enc);   /* NI_OUT is sticky (survives soft reset) -> apply once */
+#endif
+
+	g_240p_state = 2;
+}
+/* ================================================================================ */
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -1710,6 +1959,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	LARGE_INTEGER tnow_qpc;
 	(void)src_x; (void)src_y; (void)w; (void)h;
 	if (!g_dev) return;
+	if (g_240p_armed) { g_240p_armed = 0; apply_240p(); }   /* EXPERIMENTAL 240p: once, post-GUI (NI_OUT is sticky) */
 	if (!s_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = f.QuadPart ? f.QuadPart : 1; }
 	/* CPU work since the last present ended = emulation + GP0 rendering (resolution-INDEPENDENT
 	 * in instructions). If this grows at 1080i it's UMA bandwidth contention (the larger scanout

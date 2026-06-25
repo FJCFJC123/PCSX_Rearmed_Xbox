@@ -24,6 +24,7 @@ extern "C" int  run_pcsx_bios_render(void);
 extern "C" int  run_pcsx_cd_boot(const char *iso_path);
 extern "C" const char *xbox_gui_run(void *device);
 extern "C" void xbox_gui_release_textures(void);
+extern "C" void xbox_dx8_arm_240p(void);   /* EXPERIMENTAL 240p: arm after the GUI */
 
 /* case-insensitive string equality (RXDK CRT is thin; avoid stricmp dependency) */
 static int ci_eq(const char *a, const char *b)
@@ -112,7 +113,11 @@ void __cdecl main()
     MEMORYSTATUS ms; GlobalMemoryStatus(&ms);
     int is128 = ms.dwTotalPhys > (80u << 20);      /* same threshold the texcache uses */
 
-    int want = g_gui_settings.video_mode;
+    /* EXPERIMENTAL 240p (mode 3): build the device as 480i NTSC (the base our half-line
+     * removal collapses to progressive 240p), NOT 720p/1080i/480p. Forced interlaced
+     * because 480p (31kHz) is the wrong base for the trick. Armed after the GUI below. */
+    int p240 = (g_gui_settings.video_mode == 3);
+    int want = p240 ? 0 : g_gui_settings.video_mode;
     if (!is128 && want > 1) want = 1;              /* 64MB: allow up to 720p (mutually exclusive w/ PGXP); 1080i needs 128MB */
 
     /* candidate device modes, highest requested first, always ending at SD 640x480 */
@@ -125,7 +130,8 @@ void __cdecl main()
     cand[ncand].w = 640; cand[ncand].h = 480;
     /* SD: progressive only when 480p is available, else interlaced (forcing
      * progressive on a composite/480i cable makes CreateDevice fail). */
-    cand[ncand].flags = (vf & XC_VIDEO_FLAGS_HDTV_480p)
+    cand[ncand].flags = p240 ? D3DPRESENTFLAG_INTERLACED          /* 240p needs the 480i base */
+                       : (vf & XC_VIDEO_FLAGS_HDTV_480p)
                             ? D3DPRESENTFLAG_PROGRESSIVE : D3DPRESENTFLAG_INTERLACED;
     ncand++;
 
@@ -183,6 +189,12 @@ void __cdecl main()
     {
         const char *sel = xbox_gui_run(dev);
         xbox_gui_release_textures();   /* reclaim ~2.8MB of GUI frame/button textures (keep the font) */
+        /* EXPERIMENTAL 240p: arm AFTER the GUI (which stayed 480i) so a no-signal result
+         * is recoverable -- reboot lands back in the 480i GUI to change the setting. Also
+         * drop the compositor to 640x240 so the rendered content fills the 240-active
+         * frame 1:1 (matches the NV2A 262-line halve -- avoids the 480-into-240 chunking).
+         * The backend applies the scanout reprogram once on the first game present(). */
+        if (p240 && dev) { xbox_dx8_set_screen(640, 240); xbox_dx8_arm_240p(); }
         const char *rom = sel ? sel : find_rom();
         if (rom) {
             rom = resolve_chd(rom);          /* .chd -> extract to X/Y/Z, boot the .cue */
