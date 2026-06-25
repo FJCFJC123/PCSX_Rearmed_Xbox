@@ -146,6 +146,9 @@ static IDirect3DTexture9 *g_copy_rt;       /* intermediate for RT->RT VRAM-to-VR
 static IDirect3DSurface9 *g_copy_surf;
 static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
+static int g_show_gpu_vram;   /* F12 debug: present raw gpu.vram (PS1 VRAM) instead of the frame */
+extern "C" void xbox_dx8_show_gpu_vram(int on) { g_show_gpu_vram = on; }
+extern "C" const unsigned short *xbox_glue_gpu_vram(void);   /* raw PS1 VRAM (glue accessor) */
 
 /* GP0(80) VRAM-to-VRAM copy on the RENDERED content (the RT), not gpu.vram (which
  * lacks our rendered geometry). Two-step via g_copy_rt since a surface can't be both
@@ -419,6 +422,22 @@ static void do_dump_backbuffer(void)
 /* F10 entry: defer the dump to post-EndScene (a mid-scene GetRenderTargetData misses
  * un-flushed draws, e.g. the loader text -> it looked "absent" though it's on screen). */
 extern "C" void xbox_dx8_dump_backbuffer(void) { g_bb_dump_pending = 1; }
+static int g_bb_roll;   /* F6 roll-capture: dump bb every frame for N frames (catches transients) */
+extern "C" void xbox_dx8_roll_capture(int n) { g_bb_roll = n; }
+/* Clear the display backbuffer to black, independent of the current render target (ColorFill
+ * targets the backbuffer surface directly). Called on a display-width change so stale content
+ * from the previous (narrower) mode doesn't show in the newly-exposed area -- e.g. Driver 2's
+ * new-game transition where the game widens to 640 but only fills/draws the left 320, leaving
+ * the old menu in the right half until it redraws a frame later. */
+extern "C" void xbox_dx8_clear_backbuffer(void)
+{
+	IDirect3DSurface9 *bb = 0;
+	if (!g_dev) return;
+	if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+		g_dev->ColorFill(bb, NULL, D3DCOLOR_XRGB(0, 0, 0));
+		bb->Release();
+	}
+}
 
 static void begin_frame(void)
 {
@@ -1004,6 +1023,34 @@ static void draw_fullscreen_tex(IDirect3DTexture9 *t)
 	invalidate_state_cache();
 }
 
+/* Approach B (recovered from main 7a5e99c): snapshot the current backbuffer into a sysmem
+ * buffer (ARGB) so the glue can sample it when the game SAVEs an on-screen region into an
+ * off-screen VRAM scratch (Driver 2 menu highlight save/restore). Returns the persistent-
+ * backbuffer pixels (last presented frame survives via D3DSWAPEFFECT_COPY), which for a
+ * static menu is the correct row content. */
+static unsigned int *g_bb_snap;
+static int g_bb_snap_w, g_bb_snap_h;
+extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h)
+{
+	IDirect3DSurface9 *bb = 0, *sys = 0; D3DSURFACE_DESC d; D3DLOCKED_RECT lr;
+	if (w) *w = 0; if (h) *h = 0;
+	if (!g_dev || FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return 0;
+	bb->GetDesc(&d);
+	if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { bb->Release(); return 0; }
+	if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL))) { bb->Release(); return 0; }
+	if (SUCCEEDED(g_dev->GetRenderTargetData(bb, sys)) && SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+		if (!g_bb_snap || g_bb_snap_w != (int)d.Width || g_bb_snap_h != (int)d.Height) {
+			free(g_bb_snap); g_bb_snap = (unsigned int *)malloc(d.Width * d.Height * 4);
+			g_bb_snap_w = (int)d.Width; g_bb_snap_h = (int)d.Height;
+		}
+		if (g_bb_snap) { int r; for (r = 0; r < (int)d.Height; r++) memcpy(g_bb_snap + r * d.Width, (const char *)lr.pBits + r * lr.Pitch, d.Width * 4); }
+		sys->UnlockRect();
+	}
+	sys->Release(); bb->Release();
+	if (w) *w = g_bb_snap_w; if (h) *h = g_bb_snap_h;
+	return g_bb_snap;
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -1017,6 +1064,23 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	rt_flush(g_frame_feedback);
 	g_frame_feedback = 0;   /* reset for the next frame */
 	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
+	if (g_show_gpu_vram && g_vram_tex) {   /* F12: view raw gpu.vram (PS1 VRAM) */
+		const unsigned short *src = xbox_glue_gpu_vram();
+		D3DLOCKED_RECT lr;
+		if (src && SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+			int row, col;
+			for (row = 0; row < 512; row++) {
+				const unsigned short *s = src + row * 1024;
+				unsigned short *d = (unsigned short *)((char *)lr.pBits + row * lr.Pitch);
+				for (col = 0; col < 1024; col++) {
+					unsigned short t = s[col];   /* PS1 BGR555 -> X1R5G5B5 */
+					d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));
+				}
+			}
+			g_vram_tex->UnlockRect(0);
+			draw_fullscreen_tex(g_vram_tex);
+		}
+	}
 
 	/* FPS over ~500ms windows */
 	g_fps_frames++;
@@ -1032,6 +1096,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
 	if (g_bb_dump_pending) { g_bb_dump_pending = 0; do_dump_backbuffer(); }   /* capture the flushed frame */
+	if (g_bb_roll > 0) { g_bb_roll--; do_dump_backbuffer(); }   /* F6 roll-capture: dump every frame */
 	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
 	begin_frame();
 }

@@ -64,6 +64,23 @@ static void dump_vram_full(void)
  *                   BLUE  = textured draws/4 (1px each).
  * A green bar that fills the screen every frame == the cache is thrashing. */
 static int g_off_x, g_off_y;       /* GP0(E5) drawing offset */
+/* ACCURATE screen origin: PS1 has no explicit "buffer origin"; the set of DISPLAY-src values
+ * (GP1 05) reveals the framebuffer bases. The buffer a primitive lands in = the largest base
+ * <= its E5 offset. screen = vertex + off - base: == vertex for screen-relative games (off ==
+ * base, e.g. Spyro/Ape Escape -> no regression), and recentres buffer-centered geometry whose
+ * vertices straddle 0 (Crash: off = base + 256 -> +256). Replaces the wrong draw-area origin
+ * (E3 can be a clip sub-region, not the buffer top -- that broke the BIOS logo). */
+#define DISP_BASE_MAX 8
+static int g_base_x[DISP_BASE_MAX], g_base_y[DISP_BASE_MAX], g_nbase_x, g_nbase_y;
+static void disp_base_add(int *set, int *n, int v) {
+	int i; for (i = 0; i < *n; i++) if (set[i] == v) return;
+	if (*n < DISP_BASE_MAX) set[(*n)++] = v;
+}
+static int disp_base_of(const int *set, int n, int off) {  /* largest base <= off, else 0 */
+	int i, best = 0, found = 0;
+	for (i = 0; i < n; i++) if (set[i] <= off && (!found || set[i] > best)) { best = set[i]; found = 1; }
+	return found ? best : 0;
+}
 /* framebuffer -> output-image transform (updated from gpu.screen each frame). The
  * image area is g_img_w_px x g_img_h_px pixels, offset g_px_off from the left for
  * the 4:3 pillarbox in HD modes. SD: img == 640x480, offset 0 (unchanged). */
@@ -106,6 +123,7 @@ unsigned int g_dbg_prims, g_dbg_sxsy, g_dbg_wh, g_dbg_bg, g_dbg_pix;
 static int g_disp_x, g_disp_y, g_disp_w = 320, g_disp_h = 240;
 static int g_vram_display = 1;
 static float g_geo_miny = 1e9f, g_geo_maxy = -1e9f;  /* DIAG: 3D geometry screen-Y span */
+static float g_geo_minx = 1e9f, g_geo_maxx = -1e9f;  /* DIAG: 3D geometry RAW-X span (pre-scale) */
 static void dbg_frame_counts(void)
 {
 	int mw = g_tc_miss;       if (mw > 640) mw = 640;
@@ -158,6 +176,7 @@ static void dbg_frame_counts(void)
 			xbox_dx8_clear_rect(0, 224, 150, 14, 0xff00ff40);
 	}
 	g_geo_miny = 1e9f; g_geo_maxy = -1e9f;
+	g_geo_minx = 1e9f; g_geo_maxx = -1e9f;
 	g_tc_hit = g_tc_miss = g_tex_draws = 0;
 }
 
@@ -169,7 +188,17 @@ static int sext11(unsigned int v) { int x = (int)(v & 0x7ff); return (x & 0x400)
  * cancel and the screen position is simply the raw coordinate. This is identical to
  * the old "coord + E5 - display" for single-buffered content (BIOS) AND maps BOTH
  * pages on-screen for double-buffered content (Ape Escape). */
-static float vx(uint32_t w) { return (float)sext11(w) * g_sx + (float)g_px_off; }
+/* ACCURATE screen transform: PS1 vertices are relative to the E5 drawing offset; actual VRAM
+ * X = vertex + off_x. We draw the active buffer and present it, so its display origin is the
+ * draw-area X (the buffer's left edge). Screen X = vertex + off_x - draw_x. For screen-relative
+ * games off_x == draw_x so this is a no-op (== old "raw" path); for centered-vertex / horizontal
+ * double-buffered games (Crash: off_x = draw_x + 256) it re-centers content that was off-left. */
+static float vx(uint32_t w) {
+	int rx = sext11(w) + g_off_x - disp_base_of(g_base_x, g_nbase_x, g_off_x);
+	if (rx < g_geo_minx) g_geo_minx = rx;   /* DIAG: corrected-X span */
+	if (rx > g_geo_maxx) g_geo_maxx = rx;
+	return (float)rx * g_sx + (float)g_px_off;
+}
 
 /* The real PS1 GPU silently DROPS any primitive whose bbox exceeds 1023 wide or
  * 511 tall. Games rely on it -- they fire garbage offscreen verts and trust the
@@ -192,13 +221,15 @@ static float vy(uint32_t w)
 {
 	/* screen-relative coord, shifted up by the overscan crop then zoomed:
 	 * the visible band [crop, h-crop] maps to [0,480] (hides top+bottom overscan) */
-	float r = (float)(sext11(w >> 16) - g_crop) * g_sy + (float)g_py_off;
+	float r = (float)(sext11(w >> 16) + g_off_y - disp_base_of(g_base_y, g_nbase_y, g_off_y) - g_crop) * g_sy + (float)g_py_off;
 	if (r < g_geo_miny) g_geo_miny = r;
 	if (r > g_geo_maxy) g_geo_maxy = r;
 	return r;
 }
-static float tx(int fx) { return (float)fx * g_sx + (float)g_px_off; }  /* sprite x */
-static float ty(int fy) { return (float)(fy - g_crop) * g_sy + (float)g_py_off; }  /* sprite y */
+/* sprite x/y: same accurate origin as polygons (vx/vy) -- PS1 sprite coords are relative to the
+ * E5 offset too. screen = coord + off - buffer base (== coord for screen-relative games). */
+static float tx(int fx) { return (float)(fx + g_off_x - disp_base_of(g_base_x, g_nbase_x, g_off_x)) * g_sx + (float)g_px_off; }
+static float ty(int fy) { return (float)(fy + g_off_y - disp_base_of(g_base_y, g_nbase_y, g_off_y) - g_crop) * g_sy + (float)g_py_off; }
 static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
 { return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
 
@@ -639,8 +670,68 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 
 int  renderer_init(void)    { return xbox_dx8_init(); }
 void renderer_finish(void)  { xbox_dx8_finish(); }
-void renderer_notify_screen_change(const struct psx_gpu_screen *s) { (void)s; }
+void renderer_notify_screen_change(const struct psx_gpu_screen *s)
+{
+#ifdef PC_DX8
+	/* gpulib calls this on a GP1(08) display-mode change (before the frame's GP0 draws). On a
+	 * display-WIDTH change, clear the backbuffer so stale content from the previous narrower
+	 * mode doesn't linger in the newly-exposed area (Driver 2 new-game split: widens to 640 but
+	 * only draws the left 320 this frame). The following draws then render onto black. */
+	static int last_w = -1;
+	if (s) {
+		if (last_w != -1 && s->w != last_w) {
+			extern void xbox_dx8_clear_backbuffer(void);
+			xbox_dx8_clear_backbuffer();
+		}
+		last_w = s->w;
+	}
+#else
+	(void)s;
+#endif
+}
 void renderer_sync_ecmds(uint32_t *ecmds) { (void)ecmds; }
+/* debug accessor: raw PS1 VRAM pointer for the backend's F12 gpu.vram view (PC). */
+const unsigned short *xbox_glue_gpu_vram(void) { return (const unsigned short *)gpu.vram; }
+/* Approach B (recovered from main 7a5e99c): gpulib calls this from do_vram_copy on a
+ * VRAM->VRAM copy. Games that SAVE an on-screen region into an off-screen scratch and
+ * RESTORE it (Driver 2's menu highlight: copy row -> scratch, draw highlight, copy
+ * scratch -> row) got garbage, because our HW path draws to the backbuffer, not gpu.vram,
+ * so the saved scratch never held real pixels. On a copy whose SRC is on-screen and DST is
+ * off-screen, fill the scratch in gpu.vram from the actual backbuffer (mapped the same way
+ * the display blit maps VRAM->screen); the restore then copies real content. No VRAM
+ * replication, no accumulation. PC path; Xbox NV2A backbuffer read = TODO. */
+void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
+{
+#ifdef PC_DX8
+	extern const unsigned int *xbox_dx8_bb_snapshot(int *, int *);
+	unsigned short *vram = (unsigned short *)gpu.vram;
+	const unsigned int *bb; int bw = 0, bh = 0, px, py;
+	int dispR = g_disp_x + g_disp_w, dispB = g_disp_y + g_disp_h;
+	int src_on  =  (sx < dispR && sx + w > g_disp_x && sy < dispB && sy + h > g_disp_y);
+	int dst_off = !(dx < dispR && dx + w > g_disp_x && dy < dispB && dy + h > g_disp_y);
+	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || g_scr_w <= 0 || g_scr_h <= 0) return;
+	bb = xbox_dx8_bb_snapshot(&bw, &bh);
+	if (!bb || bw <= 0 || bh <= 0) return;
+	printf("[vramsave] SAVE copy src=(%d,%d) -> scratch=(%d,%d) %dx%d (filling from backbuffer)\n",
+	       sx, sy, dx, dy, w, h); fflush(stdout);
+	for (py = 0; py < h; py++) {
+		for (px = 0; px < w; px++) {
+			/* map the VRAM source pixel to backbuffer (screen) coords -- same transform the
+			 * display blit uses (renderer_update_caches BLIT path). */
+			int scx = (sx + px - g_ox) * g_img_w_px / g_scr_w + g_px_off;
+			int scy = (sy + py - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+			unsigned int p; unsigned R, G, B;
+			if (scx < 0 || scy < 0 || scx >= bw || scy >= bh) continue;
+			p = bb[scy * bw + scx];                 /* X8R8G8B8: 0x00RRGGBB */
+			R = (p >> 16) & 0xff; G = (p >> 8) & 0xff; B = p & 0xff;
+			vram[((dy + py) & 511) * 1024 + ((dx + px) & 1023)] =
+				(unsigned short)(((B >> 3) << 10) | ((G >> 3) << 5) | (R >> 3));   /* -> BGR555 */
+		}
+	}
+#else
+	(void)sx; (void)sy; (void)dx; (void)dy; (void)w; (void)h;   /* TODO: Xbox NV2A backbuffer read */
+#endif
+}
 /* gpulib calls this when the game writes VRAM (image upload / VRAM-to-VRAM copy).
  * REGION-BASED invalidation: drop only cached textures whose source texpage/CLUT
  * overlaps the written rect, so the next get_texture re-decodes the new pixels.
@@ -652,6 +743,17 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
 	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
+#ifdef PC_DX8
+	/* DIAG: sample the first source pixels of menu-row-sized uploads (255x36) so we can tell
+	 * whether the game uploads garbage (data bad at upload) or our blit mangles good data. */
+	if (gpu.vram && w == 255 && h == 36 && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512) {
+		/* sample the TEXT region: mid-row (y+18), middle x (x+96..x+136) where glyphs sit */
+		const unsigned short *s = (const unsigned short *)gpu.vram + (y + 18) * 1024 + x + 96;
+		printf("[upldata] dst=(%d,%d) mid: %04x %04x %04x %04x %04x %04x %04x %04x\n",
+		       x, y, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+		fflush(stdout);
+	}
+#endif
 	/* mirror the VRAM write (upload / VRAM-to-VRAM copy) into the VRAM-RT so
 	 * framebuffer-feedback reads of uploaded content are correct. Shared PC + NV2A. */
 	if (gpu.vram && w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512) {
@@ -1016,6 +1118,16 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		h = stable_h;
 	}
 #ifdef PC_DX8
+	/* DIAG: confirm the F-key poll runs (vout_update reached) and whether GetAsyncKeyState sees
+	 * the keys. Prints ~every 64 presents; nonzero F## = key currently down at poll time. */
+	{ static int hb;
+	  if ((hb++ & 63) == 0) {
+	      printf("[fkey] poll#%d F7=%d F8=%d F10=%d F11=%d F12=%d\n", hb,
+	             (GetAsyncKeyState(VK_F7) & 0x8000) != 0, (GetAsyncKeyState(VK_F8) & 0x8000) != 0,
+	             (GetAsyncKeyState(VK_F10) & 0x8000) != 0, (GetAsyncKeyState(VK_F11) & 0x8000) != 0,
+	             (GetAsyncKeyState(VK_F12) & 0x8000) != 0);
+	      fflush(stdout);
+	  } }
 	{ static int prev; int down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 	  if (down && !prev) { g_feedlog = !g_feedlog;
 	      printf("[feed] ==== TRACE %s (F11) ====\n", g_feedlog ? "ON" : "OFF"); fflush(stdout); }
@@ -1030,6 +1142,24 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	  if (d9 && !prev9) { st = !st; xbox_dx8_clear_each(st);
 	      printf("[feed] ==== CLEAR-EACH-FRAME %s (F9) ====\n", st ? "ON" : "OFF"); fflush(stdout); }
 	  prev9 = d9; }
+	/* F7 = dump every populated texture-cache slot to tex_NN.bmp (decoded textures) */
+	{ static int prev7; int d7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+	  extern void xbox_dx8_dump_tex_pool(void);
+	  if (d7 && !prev7) { printf("[feed] ==== TEX-POOL DUMP (F7) ====\n"); fflush(stdout); xbox_dx8_dump_tex_pool(); }
+	  prev7 = d7; }
+	/* F12 = toggle a LIVE view of raw gpu.vram (PS1 VRAM) fullscreen, to compare against the
+	 * VRAM-RT view (F8) and the actual display -- shows where menu content diverges. */
+	{ static int prev12, st; int d12 = (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+	  extern void xbox_dx8_show_gpu_vram(int);
+	  if (d12 && !prev12) { st = !st; xbox_dx8_show_gpu_vram(st);
+	      printf("[feed] ==== SHOW gpu.vram %s (F12) ====\n", st ? "ON" : "OFF"); fflush(stdout); }
+	  prev12 = d12; }
+	/* F6 = ROLL CAPTURE: dump the backbuffer every frame for 90 frames -- catches brief
+	 * transients (e.g. the new-game split frame) a single-shot F10 dump would miss. */
+	{ static int prev6; int d6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
+	  extern void xbox_dx8_roll_capture(int);
+	  if (d6 && !prev6) { printf("[feed] ==== ROLL CAPTURE 90 frames (F6) ====\n"); fflush(stdout); xbox_dx8_roll_capture(90); }
+	  prev6 = d6; }
 #endif
 	/* (RT alias removed: gpu.vram is plain cached heap now; geometry draws straight to
 	 * the backbuffer and uploaded 2D images are blitted onto it -- no NV2A alias.) */
@@ -1059,6 +1189,8 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	g_scr_w = w; g_scr_h = h - 2 * crop;
 	/* publish the display area (renderer_update_caches uses it to detect 2D writes) */
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
+	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
+	disp_base_add(g_base_y, &g_nbase_y, src_y);
 	/* UNIFIED FEED SPIKE: no display heuristic, no per-frame VRAM-bg blit. Uploaded 2D
 	 * images were already drawn onto the backbuffer at upload time (renderer_update_caches),
 	 * geometry draws on the same backbuffer, and it persists -> just present it. */
@@ -1100,6 +1232,12 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 			fflush(stdout);
 			psx = src_x; psy = src_y; pw = w; ph = h; pst = gpu->status;
 		}
+		/* DIAG: per-frame geometry placement -- raw vertex X span vs the E5 offset and the
+		 * display window. Tells us if content is drawn left (small raw X) and whether the
+		 * offset/display should be folded into the screen transform (Crash left-render). */
+		if (g_feedlog && g_geo_maxx > -1e8f)
+			printf("[geo] rawX=[%d..%d] off=(%d,%d) draw=(%d,%d) disp src_x=%d w=%d\n",
+			       (int)g_geo_minx, (int)g_geo_maxx, g_off_x, g_off_y, g_draw_x, g_draw_y, src_x, w);
 		if (g_feedlog) xbox_dx8_clear_rect(312, 6, 16, 16, 0xffff0000);   /* REC dot */
 		if (g_primlog) xbox_dx8_clear_rect(286, 6, 16, 16, 0xff00ff00);   /* green dot: prim log on */
 	}

@@ -596,6 +596,9 @@ static noinline void start_vram_transfer(struct psx_gpu *gpu, uint32_t pos_word,
 
   if (is_read) {
     const uint16_t *mem = VRAM_MEM_XY(gpu->vram, gpu->dma.x, gpu->dma.y);
+#ifdef PC_DX8
+    printf("[vramread] VRAM->CPU (%d,%d %dx%d)\n", gpu->dma.x, gpu->dma.y, gpu->dma.w, gpu->dma.h); fflush(stdout);
+#endif
     gpu->status |= PSX_GPU_STATUS_IMG;
     // XXX: wrong for width 1
     gpu->gp0 = LE16TOH(mem[0]) | ((uint32_t)LE16TOH(mem[1]) << 16);
@@ -694,6 +697,8 @@ int do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params
   }
 
   renderer_update_caches(dx, dy, w, h, 0);
+  { extern void renderer_vram_copy(int, int, int, int, int, int);   /* Approach B save/restore */
+    renderer_vram_copy(sx, sy, dx, dy, w, h); }
   return 4;
 }
 
