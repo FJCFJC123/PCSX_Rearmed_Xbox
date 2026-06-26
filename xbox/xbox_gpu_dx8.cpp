@@ -1768,14 +1768,12 @@ static void rt_flush(int replay_geom)
  * of modeset.c's unlock/resync dance). Set 0 to ship flicker-off-only (boots, not 240p).
  * NOTE 2026-06-24: the NV2A is the timing MASTER (encoder SLAVER=1 follows its sync), so
  * its vertical timing DOES drive the output. The earlier FP-only halve black-screened
- * because NV2A vertical timing lives in TWO register sets (PRAMDAC FP + VGA CRTC) -- both
- * are halved coherently. Halving alone split the image into 3 chunks -- because the
- * COMPOSITOR was still 480, so the NV2A scanned 480 framebuffer rows into a 240-active
- * frame (2x wrap). PAIRED WITH the compositor at 640x240 (main.cpp sets it for mode 3),
- * the 240 rows fill the 240 active lines 1:1 (no chunks) AND the NV2A's 262-line frame
- * matches the encoder's rate (no roll). So ON, as part of the full coherent 240p pipeline:
- * compositor 240 + NV2A 262 + encoder noninterlaced. */
-#define P240_DO_VTOTAL  1
+ * because NV2A vertical timing lives in TWO register sets (PRAMDAC FP + VGA CRTC).
+ * OFF for the encoder-tuning session: the NV2A timing write is our most freeze-prone code
+ * (intermittent hangs on HW) and we don't need it to tune the ENCODER. Pure encoder
+ * (NI_OUT + the tunable input-timing regs) on the NV2A's native timing gives a stable,
+ * readable rolling baseline to dial from. Re-enable once the encoder values are nailed. */
+#define P240_DO_VTOTAL  0
 
 /* Per-encoder vertical reprogram (the SDTV timing MASTER). The NV2A halve alone leaves
  * the encoder at 480i -> the frame paints twice. True 240p needs the encoder's vertical
@@ -1789,6 +1787,18 @@ static void rt_flush(int replay_geom)
  * applies to COMPONENT (YPbPr) and the AV port, NOT the HDMI tap. ON for a component
  * + CRT/240p-scaler test; turn OFF (and P240_DO_VTOTAL too) if outputting via HDMI. */
 #define P240_DO_ENCODER 1
+
+/* 1:1 native-240p encoder INPUT timing. The Conexant has a full input-timing + scaler +
+ * output pipeline; we'd only flipped NI_OUT (output) while the INPUT regs still said
+ * 525/480 interlaced -> mismatch -> roll. For pixel-exact 1:1 we tell it the input is now
+ * 262/240 progressive (matching the halved NV2A) with UNITY vertical scale, then issue
+ * TIMING_RST (reg 0x6C bit7) -- which the datasheet REQUIRES after a video-type change and
+ * which we'd never done. V_SCALE[13:0]=(VSR-1)*4096; VSR=1 (1:1) -> 0 (prose says "4096 to
+ * disable" but the formula gives 0 for unity; flip the #define if 0 doesn't lock). */
+#define P240_DO_INPUT   1     /* reprogram encoder input timing for 1:1 (vs NI_OUT-only) */
+#define P240_V_LINESI   262   /* total input lines (must match NV2A VTOTAL) */
+#define P240_V_ACTIVEI  240   /* active input lines */
+#define P240_V_SCALE    4096  /* datasheet: "set 4096 to disable scaling for noninterlaced input" (0 gave static) */
 
 static volatile int g_240p_armed;    /* main() sets this after the GUI */
 static int          g_240p_state;    /* 0 off, 1 armed, 2 applied */
@@ -1806,6 +1816,127 @@ extern "C" int xbox_dx8_240p_state(int *enc)
 }
 
 #if P240_DO_ENCODER
+/* ---- live 240p timing tuner (Conexant) --------------------------------------
+ * Dialing analog 240p by rebuild-per-guess is too slow, so these Conexant timing
+ * fields are tunable live on the CRT: D-pad Up/Down selects a field, the analog
+ * triggers (L=dec, R=inc) nudge it, and each change is written to the encoder +
+ * TIMING_RST immediately. Values shown on the 240p tuner overlay. Order/index used
+ * by tune_apply() below -- keep in sync. Seeded from the datasheet 1:1 guess + the
+ * kernel's live porch values (VBLANKI/VBLANKO/VACTIVEO) at first apply. */
+/* step deliberately BIG so one tap = an obvious change (confirm the writes affect output;
+ * dial finer later). D-pad L/R = 1 step, triggers = 4 steps. */
+static struct { const char *nm; int val, lo, hi, step; } g_tune[] = {
+	{ "VSCALE",   P240_V_SCALE,   0,   16383, 2048 }, /* 0: vertical scaler coeff   */
+	{ "VLINESI",  P240_V_LINESI,  200, 600,   32   }, /* 1: total input lines       */
+	{ "VACTIVEI", P240_V_ACTIVEI, 100, 540,   32   }, /* 2: active input lines      */
+	{ "VBLANKI",  22,             0,   120,   16   }, /* 3: input blank lines       */
+	{ "VBLANKO",  22,             0,   120,   16   }, /* 4: first active OUTPUT line */
+	{ "VACTIVEO", 240,            100, 540,   32   }, /* 5: active output lines      */
+};
+#define TUNE_N ((int)(sizeof(g_tune)/sizeof(g_tune[0])))
+static int g_tune_sel;
+static int g_tune_rb = -1;   /* readback of the last-written field's primary reg (write-stuck check) */
+static const UCHAR g_tune_prim[TUNE_N] = { 0x98, 0x90, 0x94, 0x92, 0x82, 0x84 };  /* [7:0] reg per field */
+
+/* Write ONLY field `idx` to the Conexant (packed per the register map) + TIMING_RST.
+ * Per-field (not all-at-once) so we can isolate which timing value fixes the roll vs.
+ * which causes static -- change one variable at a time from the working baseline. */
+static void tune_write(int idx)
+{
+	int val = g_tune[idx].val;
+	ULONG r = 0, r2 = 0, t = 0;
+	switch (idx) {
+	case 0:  /* VSCALE: 0x98[7:0], 0x9A[5:0] */
+		HalReadSMBusValue(0x8A, 0x9A, FALSE, &r);
+		HalWriteSMBusValue(0x8A, 0x98, FALSE, val & 0xFF);
+		HalWriteSMBusValue(0x8A, 0x9A, FALSE, (r & ~0x3Fu) | ((val >> 8) & 0x3F));
+		break;
+	case 1:  /* VLINESI: 0x90[7:0], 0x96[1:0], 0x38[1] */
+		HalReadSMBusValue(0x8A, 0x96, FALSE, &r);
+		HalReadSMBusValue(0x8A, 0x38, FALSE, &r2);
+		HalWriteSMBusValue(0x8A, 0x90, FALSE, val & 0xFF);
+		HalWriteSMBusValue(0x8A, 0x96, FALSE, (r & ~0x03u) | ((val >> 8) & 0x03));
+		HalWriteSMBusValue(0x8A, 0x38, FALSE, (r2 & ~0x02u) | (((val >> 10) & 1) << 1));
+		break;
+	case 2:  /* VACTIVEI: 0x94[7:0], 0x96[3:2] */
+		HalReadSMBusValue(0x8A, 0x96, FALSE, &r);
+		HalWriteSMBusValue(0x8A, 0x94, FALSE, val & 0xFF);
+		HalWriteSMBusValue(0x8A, 0x96, FALSE, (r & ~0x0Cu) | (((val >> 8) & 0x03) << 2));
+		break;
+	case 3:  /* VBLANKI: 0x92[7:0] */
+		HalWriteSMBusValue(0x8A, 0x92, FALSE, val & 0xFF);
+		break;
+	case 4:  /* VBLANKO: 0x82[7:0] */
+		HalWriteSMBusValue(0x8A, 0x82, FALSE, val & 0xFF);
+		break;
+	case 5:  /* VACTIVEO: 0x84[7:0], 0x86[7] */
+		HalReadSMBusValue(0x8A, 0x86, FALSE, &r);
+		HalWriteSMBusValue(0x8A, 0x84, FALSE, val & 0xFF);
+		HalWriteSMBusValue(0x8A, 0x86, FALSE, (r & ~0x80u) | (((val >> 8) & 1) << 7));
+		break;
+	}
+	Sleep(2);
+	HalReadSMBusValue(0x8A, 0x6C, FALSE, &t);
+	HalWriteSMBusValue(0x8A, 0x6C, FALSE, t | 0x80u);   /* TIMING_RST latches the change */
+	/* read the primary register back so the overlay can confirm the SMBus write stuck */
+	{ ULONG rb = 0; HalReadSMBusValue(0x8A, g_tune_prim[idx], FALSE, &rb); g_tune_rb = (int)(rb & 0xFF); }
+}
+
+/* Seed every tuner field from the Conexant's LIVE values (the kernel's working 480i set),
+ * so we nudge from reality (you'll see VLINESI=525 etc., not a guess). */
+static void tune_seed(void)
+{
+	ULONG r90=0, r92=0, r94=0, r96=0, r98=0, r9a=0, r82=0, r84=0, r86=0, r38=0;
+	HalReadSMBusValue(0x8A, 0x90, FALSE, &r90); HalReadSMBusValue(0x8A, 0x92, FALSE, &r92);
+	HalReadSMBusValue(0x8A, 0x94, FALSE, &r94); HalReadSMBusValue(0x8A, 0x96, FALSE, &r96);
+	HalReadSMBusValue(0x8A, 0x98, FALSE, &r98); HalReadSMBusValue(0x8A, 0x9A, FALSE, &r9a);
+	HalReadSMBusValue(0x8A, 0x82, FALSE, &r82); HalReadSMBusValue(0x8A, 0x84, FALSE, &r84);
+	HalReadSMBusValue(0x8A, 0x86, FALSE, &r86); HalReadSMBusValue(0x8A, 0x38, FALSE, &r38);
+	g_tune[0].val = (r98 & 0xFF) | ((r9a & 0x3F) << 8);                       /* VSCALE   */
+	g_tune[1].val = (r90 & 0xFF) | ((r96 & 0x03) << 8) | (((r38 >> 1) & 1) << 10); /* VLINESI */
+	g_tune[2].val = (r94 & 0xFF) | (((r96 >> 2) & 0x03) << 8);                /* VACTIVEI */
+	g_tune[3].val = r92 & 0xFF;                                               /* VBLANKI  */
+	g_tune[4].val = r82 & 0xFF;                                               /* VBLANKO  */
+	g_tune[5].val = (r84 & 0xFF) | (((r86 >> 7) & 1) << 8);                   /* VACTIVEO */
+}
+
+/* Input hook (from xbox_input.c). sel_d: -1/+1 changes selected field; adj_d nudges the
+ * selected field by adj_d*step and writes ONLY that field. No-op unless 240p is active. */
+extern "C" void xbox_dx8_240p_tune(int sel_d, int adj_d)
+{
+	if (g_240p_state != 2) return;
+	if (sel_d) g_tune_sel = (g_tune_sel + sel_d + TUNE_N) % TUNE_N;
+	if (adj_d) {
+		int *v = &g_tune[g_tune_sel].val;
+		*v += adj_d * g_tune[g_tune_sel].step;
+		if (*v < g_tune[g_tune_sel].lo) *v = g_tune[g_tune_sel].lo;
+		if (*v > g_tune[g_tune_sel].hi) *v = g_tune[g_tune_sel].hi;
+		tune_write(g_tune_sel);
+	}
+}
+
+/* Tuner overlay: lists each field + value, selected one highlighted. Drawn in present. */
+static void draw_tune_overlay(void)
+{
+	int S = ov_scale(), dy = 12 * S, i;
+	int px = g_img_x + g_img_w / 40, py = g_img_y + g_img_h / 3;
+	int tx = px + 3 * S, ty = py + 3 * S;
+	if (g_240p_state != 2) return;
+	g_ov_n = 0;
+	ov_rect((float)px, (float)py, (float)(13 * 8 * S), (float)((TUNE_N + 1) * dy + 6 * S), 0xff101018);
+	for (i = 0; i < TUNE_N; i++)
+		ov_row(tx, ty + i * dy, g_tune[i].nm, (unsigned)g_tune[i].val,
+		       i == g_tune_sel ? 0xff40ff40 : 0xffb0b0b0);
+	/* readback row: should match the selected field's low byte (val & 0xFF) if the write
+	 * stuck. Green = matches (write works), red = mismatch/frozen (SMBus write not landing). */
+	if (g_tune_rb >= 0) {
+		int want = g_tune[g_tune_sel].val & 0xFF;
+		ov_row(tx, ty + TUNE_N * dy, "RB", (unsigned)g_tune_rb,
+		       g_tune_rb == want ? 0xff40ff40 : 0xffff4040);
+	}
+	ov_flush();
+}
+
 /* Switch the encoder to noninterlaced (progressive) output so it stops emitting 480i
  * (which made the 262-line NV2A frame paint twice). enc: 0=Conexant CX25870/871 (0x8A),
  * 1=Focus FS453/4 (0xD4), else=Xcalibur (1.6). Datasheet-grounded per encoder. */
@@ -1824,12 +1955,17 @@ static void apply_240p_encoder(int enc)
 		ULONG v = 0;
 		HalReadSMBusValue(0x8A, 0xA2, FALSE, &v);
 		HalWriteSMBusValue(0x8A, 0xA2, FALSE, (v | 0x01) & ~0x08u);   /* NI_OUT on, VSYNC_DUR off */
-		/* SLAVE mode (kernel default, SLAVER=1 in 0xBA): the encoder follows the NV2A's
-		 * HSYNC/VSYNC -> genlocked to the NV2A (no free-run drift). Master mode (SLAVER=0)
-		 * removed the horizontal chunking but left the encoder free-running -> the NV2A
-		 * didn't follow -> smooth vertical roll. So we stay SLAVE and instead feed the NV2A
-		 * a coherent progressive 262/240-active frame (P240_DO_VTOTAL + compositor 240) so
-		 * the encoder has a stable source to lock to. (No 0xBA write -> leave SLAVER=1.) */
+#if P240_DO_INPUT
+		/* Seed the tuner's PORCH fields (VBLANKI/VBLANKO/VACTIVEO) from the kernel's live
+		 * 480i values (known-good NTSC vertical positioning), then write the whole 1:1 input-
+		 * timing set via tune_apply (V_LINESI/V_ACTIVEI/V_SCALE come from the #define seeds).
+		 * From here the live tuner adjusts any field on the CRT. */
+		/* Seed the tuner from the encoder's LIVE 480i values; do NOT write anything yet.
+		 * Boot stays in the readable NI_OUT rolling state (the full input-timing write gave
+		 * static). The tuner then changes ONE field at a time from the real kernel values, so
+		 * we always dial in from a picture we can see and can isolate each variable. */
+		tune_seed();
+#endif
 		break;
 	}
 	case 1:
@@ -1985,6 +2121,9 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (g_overlay_mode == 1)      draw_overlay(flush, spin_d);   /* perf counters */
 	else if (g_overlay_mode == 2) draw_mem_overlay();            /* memory page */
 	draw_corner();                            /* PERMANENT: FPS + RAM (top-right) */
+#if P240_DO_ENCODER
+	draw_tune_overlay();                      /* 240p live timing tuner (no-op unless 240p) */
+#endif
 	clear_pillarbox_bars();                   /* keep HD side bars black (no-op in SD) */
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }

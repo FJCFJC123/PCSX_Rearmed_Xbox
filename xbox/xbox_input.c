@@ -26,6 +26,7 @@
 #define RESET_COMBO_HOLD_MS 1000
 extern void xbox_soft_reset(void);        /* xbox_paths.c */
 extern void xbox_dx8_overlay_cycle(void);     /* xbox_gpu_dx8.cpp: off->perf->memory */
+extern void xbox_dx8_240p_tune(int sel_d, int adj_d);  /* xbox_gpu_dx8.cpp: live 240p tuner */
 int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
 unsigned g_pad_reads;                /* DIAG: PAD1_readPort calls this frame (overlay PAD row); reset by present */
 
@@ -100,6 +101,27 @@ static void read_gamepad(struct PadDataS *pad)
 		int down = (w & XINPUT_GAMEPAD_LEFT_THUMB) && (w & XINPUT_GAMEPAD_RIGHT_THUMB);
 		if (down && !was_down) xbox_dx8_overlay_cycle();
 		was_down = down;
+	}
+
+	/* 240p live timing tuner (no-op unless 240p active): D-pad Up/Down selects a field,
+	 * Left/Right nudge by 1 step, L/R triggers nudge by 4 steps. Edge-triggered (one per
+	 * press). Step size per field is set big in xbox_gpu_dx8.cpp so a single tap makes an
+	 * obvious change -- we're confirming the writes affect output before dialing finer. */
+	{
+		static int p_up, p_dn, p_lf, p_rg, p_lt, p_rt;
+		int sel_d = 0, adj_d = 0;
+		int up = !!(w & XINPUT_GAMEPAD_DPAD_UP),   dn = !!(w & XINPUT_GAMEPAD_DPAD_DOWN);
+		int lf = !!(w & XINPUT_GAMEPAD_DPAD_LEFT), rg = !!(w & XINPUT_GAMEPAD_DPAD_RIGHT);
+		int lt = a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH;
+		int rt = a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH;
+		if (up && !p_up) sel_d = -1;
+		if (dn && !p_dn) sel_d =  1;
+		if (lf && !p_lf) adj_d = -1;
+		if (rg && !p_rg) adj_d =  1;
+		if (lt && !p_lt) adj_d = -4;
+		if (rt && !p_rt) adj_d =  4;
+		p_up = up; p_dn = dn; p_lf = lf; p_rg = rg; p_lt = lt; p_rt = rt;
+		if (sel_d || adj_d) xbox_dx8_240p_tune(sel_d, adj_d);
 	}
 
 #define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)

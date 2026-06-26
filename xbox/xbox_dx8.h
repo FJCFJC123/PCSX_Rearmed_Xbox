@@ -29,6 +29,9 @@ void xbox_dx8_set_device(void *dev);   /* IDirect3DDevice8* from main() */
  * unverified. xbox_dx8_240p_state(): 0=off, 1=armed, 2=applied; enc type in *enc. */
 void xbox_dx8_arm_240p(void);
 int  xbox_dx8_240p_state(int *enc);
+/* live 240p timing tuner: sel_d (-1/+1) picks the field, adj_d (-1/+1) nudges it.
+ * Called each frame from xbox_input.c; no-op unless 240p is active. */
+void xbox_dx8_240p_tune(int sel_d, int adj_d);
 
 /* Output geometry. main() creates the backbuffer at fb_w x fb_h (640x480 SD,
  * 1280x720, or 1920x1080) and calls this once. The backend derives the 4:3
