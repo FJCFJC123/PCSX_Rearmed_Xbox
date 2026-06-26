@@ -272,7 +272,8 @@ static void gui_load_settings(void)
 	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
 	vid_rows[0].val  = clampi(g_gui_settings.aspect,       0, 2);   /* aspect ratio */
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
-	vid_rows[VID_RES_ROW].val = g_is128 ? clampi(g_gui_settings.video_mode, 0, 2) : 0; /* HD needs 128MB */
+	vid_rows[VID_RES_ROW].val = clampi(g_gui_settings.video_mode, 0, g_is128 ? 2 : 1); /* 64MB: up to 720p */
+	vid_rows[VID_RES_ROW].nchoices = g_is128 ? 3 : 2;   /* 64MB: 480/720p only (1080i needs 128MB) */
 	/* Memory/Full need the 128MB upper-bank RAM shadow -> on a 64MB console only
 	 * offer Off/Geometry (the boot path also clamps, this just hides the choices). */
 	if (xbox_dx8_ram_mb() < 96) {
@@ -307,7 +308,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.gui_sfx      = xbox_rows[3].val;
 	g_gui_settings.aspect       = vid_rows[0].val;   /* 4:3 / Stretch / 16:9 */
 	g_gui_settings.pgxp         = vid_rows[5].val;
-	g_gui_settings.video_mode   = g_is128 ? vid_rows[VID_RES_ROW].val : 0;  /* HD locked on 64MB */
+	g_gui_settings.video_mode   = clampi(vid_rows[VID_RES_ROW].val, 0, g_is128 ? 2 : 1);  /* 64MB: up to 720p */
 	xbox_config_save();
 }
 
@@ -1214,7 +1215,8 @@ static void render_overlay(void)
 		int idx = g_ov_top + r; if (idx >= cat->nrows) break;
 		setrow *row = &cat->rows[idx];
 		int yy = ry + r * rowh + (rowh - (int)fhr)/2;
-		int locked = (g_ov_cat == 1 && idx == VID_RES_ROW && !g_is128);  /* HD needs 128MB */
+		const char *lockhint = "  (128MB only)";   /* (no rows lock on 64MB now: 720p + PGXP coexist) */
+		int locked = 0;
 		D3DCOLOR nc = locked ? COL_BTN_BRD : (idx == g_ov_sel) ? COL_TEXT : COL_TEXT_DIM;
 		label(rx, yy, row->name, fhr, nc, 0);
 		if (row->type == ROW_CHOICE) {
@@ -1223,7 +1225,7 @@ static void render_overlay(void)
 			if (!locked) { line[j++] = '<'; line[j++] = ' '; }
 			while (*v && j < 36) line[j++] = *v++;
 			if (!locked) { line[j++] = ' '; line[j++] = '>'; }
-			else { const char *h = "  (128MB only)"; while (*h && j < 46) line[j++] = *h++; }
+			else { const char *h = lockhint; while (*h && j < 46) line[j++] = *h++; }
 			line[j] = 0;
 			label(vx, yy, line, fhr, locked ? COL_BTN_BRD : COL_TEXT, vw);
 		} else if (row->type == ROW_ACTION) {
@@ -1510,7 +1512,7 @@ extern "C" const char *xbox_gui_run(void *device)
 			if (up   && g_ov_sel > 0)             { g_ov_sel--; if (g_ov_sel < g_ov_top) g_ov_top = g_ov_sel; }
 			if (down && g_ov_sel < cat->nrows-1)  { g_ov_sel++; if (g_ov_sel >= g_ov_top + vis) g_ov_top = g_ov_sel - vis + 1; }
 			setrow *row = &cat->rows[g_ov_sel];
-			int row_locked = (g_ov_cat == 1 && g_ov_sel == VID_RES_ROW && !g_is128); /* HD needs 128MB */
+			int row_locked = 0;   /* no video-row locks on 64MB now (720p + PGXP coexist; 1080i capped via nchoices) */
 			if (left && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + row->nchoices - 1) % row->nchoices;
 				else if (row->type == ROW_SLIDER) { row->val -= 5; if (row->val < 0) row->val = 0; }

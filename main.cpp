@@ -113,7 +113,7 @@ void __cdecl main()
     int is128 = ms.dwTotalPhys > (80u << 20);      /* same threshold the texcache uses */
 
     int want = g_gui_settings.video_mode;
-    if (!is128) want = 0;                          /* HD needs the 128MB upper bank */
+    if (!is128 && want > 1) want = 1;              /* 64MB: allow up to 720p (mutually exclusive w/ PGXP); 1080i needs 128MB */
 
     /* candidate device modes, highest requested first, always ending at SD 640x480 */
     struct { int w, h; DWORD flags; } cand[3];
