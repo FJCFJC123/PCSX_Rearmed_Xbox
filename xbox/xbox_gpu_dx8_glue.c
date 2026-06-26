@@ -699,21 +699,26 @@ const unsigned short *xbox_glue_gpu_vram(void) { return (const unsigned short *)
  * so the saved scratch never held real pixels. On a copy whose SRC is on-screen and DST is
  * off-screen, fill the scratch in gpu.vram from the actual backbuffer (mapped the same way
  * the display blit maps VRAM->screen); the restore then copies real content. No VRAM
- * replication, no accumulation. PC path; Xbox NV2A backbuffer read = TODO. */
+ * replication, no accumulation. Backend-agnostic: xbox_dx8_bb_snapshot() returns the composited
+ * frame as X8R8G8B8 on both the PC (D3D9 backbuffer) and Xbox NV2A (g_comp LIN RT) backends. */
 void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 {
-#ifdef PC_DX8
-	extern const unsigned int *xbox_dx8_bb_snapshot(int *, int *);
+	/* Zero-copy snapshot: returns the locked composited-frame pointer + byte pitch (no full-frame
+	 * malloc -- that failed at the RAM edge). MUST pair with xbox_dx8_bb_snapshot_end(). */
+	extern const unsigned int *xbox_dx8_bb_snapshot(int *, int *, int *);
+	extern void xbox_dx8_bb_snapshot_end(void);
 	unsigned short *vram = (unsigned short *)gpu.vram;
-	const unsigned int *bb; int bw = 0, bh = 0, px, py;
+	const unsigned int *bb; int bw = 0, bh = 0, pitch = 0, px, py;
 	int dispR = g_disp_x + g_disp_w, dispB = g_disp_y + g_disp_h;
 	int src_on  =  (sx < dispR && sx + w > g_disp_x && sy < dispB && sy + h > g_disp_y);
 	int dst_off = !(dx < dispR && dx + w > g_disp_x && dy < dispB && dy + h > g_disp_y);
 	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || g_scr_w <= 0 || g_scr_h <= 0) return;
-	bb = xbox_dx8_bb_snapshot(&bw, &bh);
-	if (!bb || bw <= 0 || bh <= 0) return;
+	bb = xbox_dx8_bb_snapshot(&bw, &bh, &pitch);
+	if (!bb || bw <= 0 || bh <= 0 || pitch <= 0) { xbox_dx8_bb_snapshot_end(); return; }
+#ifdef PC_DX8
 	printf("[vramsave] SAVE copy src=(%d,%d) -> scratch=(%d,%d) %dx%d (filling from backbuffer)\n",
 	       sx, sy, dx, dy, w, h); fflush(stdout);
+#endif
 	for (py = 0; py < h; py++) {
 		for (px = 0; px < w; px++) {
 			/* map the VRAM source pixel to backbuffer (screen) coords -- same transform the
@@ -722,15 +727,13 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 			int scy = (sy + py - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 			unsigned int p; unsigned R, G, B;
 			if (scx < 0 || scy < 0 || scx >= bw || scy >= bh) continue;
-			p = bb[scy * bw + scx];                 /* X8R8G8B8: 0x00RRGGBB */
+			p = *(const unsigned int *)((const char *)bb + (size_t)scy * pitch + (size_t)scx * 4);  /* X8R8G8B8 */
 			R = (p >> 16) & 0xff; G = (p >> 8) & 0xff; B = p & 0xff;
 			vram[((dy + py) & 511) * 1024 + ((dx + px) & 1023)] =
 				(unsigned short)(((B >> 3) << 10) | ((G >> 3) << 5) | (R >> 3));   /* -> BGR555 */
 		}
 	}
-#else
-	(void)sx; (void)sy; (void)dx; (void)dy; (void)w; (void)h;   /* TODO: Xbox NV2A backbuffer read */
-#endif
+	xbox_dx8_bb_snapshot_end();
 }
 /* gpulib calls this when the game writes VRAM (image upload / VRAM-to-VRAM copy).
  * REGION-BASED invalidation: drop only cached textures whose source texpage/CLUT
