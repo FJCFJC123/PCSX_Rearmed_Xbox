@@ -1210,6 +1210,13 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 			LONGLONG frame = now.QuadPart - g_frame_t0;
 			if (frame > 0) gpu_pct = (int)((g_rtime * 100) / frame);
 			if (gpu_pct > 999) gpu_pct = 999;
+#ifdef PC_DX8
+			/* DIAG: present cadence. Even dt with uneven prims => game render uneven (counter
+			 * timing); bursty dt => our vblank/present timing uneven. */
+			if (g_feedlog) { printf("[pace] dt=%uus prims=%d src=(%d,%d)\n",
+			                        (g_qpf > 0) ? (unsigned)((frame * 1000000) / g_qpf) : 0,
+			                        prims, src_x, src_y); fflush(stdout); }
+#endif
 		}
 		g_frame_t0 = now.QuadPart;
 		g_geom_us = (g_qpf > 0) ? (unsigned)((g_rtime * 1000000) / g_qpf) : 0;   /* geometry us this frame */
