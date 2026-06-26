@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 
 /* =====================================================================
  * lightrec fast-mem: 2MB PS1 RAM mirrored 4x in a contiguous 8MB window.
@@ -128,6 +129,25 @@ void *xbox_pcmem_contig_alloc(size_t size, int want_upper, size_t align)
 	if (off + size > top) return 0;                      /* bank exhausted */
 	*cur = off + size;
 	return g_pool + off;
+}
+
+/* gpu.vram (PS1 VRAM) from the contiguous pool -- mimics the NV2A, where gpu.vram
+ * is MmAllocateContiguousMemoryEx'd from the same contiguous pool as the textures.
+ * Lazy-inits the pool (128MB default) and caches the block so repeated GPUinit/
+ * shutdown cycles (game switches) reuse it (the bump allocator doesn't free); each
+ * call re-zeroes it to match gpulib's fresh-calloc semantics. Falls back to calloc. */
+void *xbox_pcmem_vram_alloc(unsigned int size)
+{
+	static void *s_vram; static unsigned int s_size;
+	if (!s_vram) {
+		if (!g_pool) xbox_pcmem_init(128);
+		s_vram = xbox_pcmem_contig_alloc(size, 0 /*low bank*/, 0x1000);
+		if (!s_vram) { s_vram = calloc(size, 1); fprintf(stdout, "[xmem] gpu.vram pool full -> calloc fallback\n"); }
+		else fprintf(stdout, "[xmem] gpu.vram %u KB from contiguous pool @ %p (NV2A-style)\n", size >> 10, s_vram);
+		s_size = size;
+	}
+	if (s_vram && size <= s_size) memset(s_vram, 0, size);   /* fresh, like the calloc path */
+	return s_vram;
 }
 
 void xbox_pcmem_teardown(void)
