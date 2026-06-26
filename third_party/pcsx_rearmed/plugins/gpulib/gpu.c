@@ -325,6 +325,11 @@ static int map_vram(void)
    * makes those CPU reads uncached -> ~10fps texture-decode regression. The alias
    * is gone (geometry draws to the backbuffer), so plain calloc is correct + fast. */
   gpu.vram = vram_ptr_orig = calloc(VRAM_SIZE, 1);
+#elif defined(PC_DX8)
+  /* mimic the NV2A: PS1 VRAM from the emulated Xbox contiguous pool (xbox_pcmem),
+   * like MmAllocateContiguousMemoryEx on the console (see pc/pc_xbox_mem.c). */
+  { extern void *xbox_pcmem_vram_alloc(unsigned int size);
+    gpu.vram = vram_ptr_orig = (uint16_t *)xbox_pcmem_vram_alloc(VRAM_SIZE); }
 #elif GPULIB_USE_MMAP
   gpu.vram = vram_ptr_orig = gpu.mmap(VRAM_SIZE);
 #else
@@ -370,7 +375,10 @@ long GPUshutdown(void)
   ret = vout_finish();
 
   if (vram_ptr_orig != NULL) {
-#if GPULIB_USE_MMAP
+#if defined(PC_DX8)
+    /* xbox_pcmem pool block (or its cached calloc): not freed here -- reused across
+     * GPUinit/shutdown cycles, released at process exit (see xbox_pcmem_vram_alloc). */
+#elif GPULIB_USE_MMAP
     gpu.munmap(vram_ptr_orig, VRAM_SIZE);
 #else
     free(vram_ptr_orig);
