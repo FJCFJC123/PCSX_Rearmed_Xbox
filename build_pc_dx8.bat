@@ -17,7 +17,9 @@ if not exist "%OUT%" mkdir "%OUT%"
 del /q "%OUT%\*.obj" >nul 2>&1
 
 set INC=/I "%PR%\libpcsxcore" /I "%PR%\libpcsxcore\new_dynarec" /I "%PR%\include" /I "%PR%" /I "%PR%\plugins\gpulib" /I "%PR%\plugins\gpu_unai" /I "%PR%\plugins\dfsound" /I "%PR%\frontend" /I "%ROOT%\xbox" /I "%ROOT%\third_party\zlib" /I "%ROOT%\third_party\lightning\include" /I "%ROOT%\third_party\lightrec" /I "%ROOT%\third_party\lightrec\tlsf" /I "%ROOT%\third_party\xbox_shim"
-set DEFS=-DNDEBUG -DPS1_DEBUG -DP_HAVE_MMAP=0 -DP_HAVE_POSIX_MEMALIGN=0 -DLIGHTREC -DLIGHTREC_STATIC -DLIGHTREC_CUSTOM_MAP=0 -DLIGHTREC_CODE_INV=1 -DLIGHTREC_ENABLE_THREADED_COMPILER=0 -DLIGHTREC_ENABLE_DISASSEMBLER=0 -DLIGHTREC_NO_DEBUG=1
+REM LIGHTREC_CUSTOM_MAP=1 on PC: run the JIT from the Xbox-style fast-mem RAM mirror
+REM (pc/pc_xbox_mem.c provides xbox_fastmem_*; pcsx_stubs.c's custom-map path uses it).
+set DEFS=-DNDEBUG -DPS1_DEBUG -DP_HAVE_MMAP=0 -DP_HAVE_POSIX_MEMALIGN=0 -DLIGHTREC -DLIGHTREC_STATIC -DLIGHTREC_CUSTOM_MAP=1 -DLIGHTREC_CODE_INV=1 -DLIGHTREC_ENABLE_THREADED_COMPILER=0 -DLIGHTREC_ENABLE_DISASSEMBLER=0 -DLIGHTREC_NO_DEBUG=1
 REM -DPC_DX8 switches the shared glue (xtl.h -> windows.h) and the frontend (software
 REM present path out, D3D9 device creation + message pump in).
 set GPUDEFS=-DGPU_UNAI -DREARMED -DUSE_GPULIB=1 -DGPU_UNAI_NO_OLD -DPC_DX8
@@ -58,6 +60,7 @@ echo === PC frontend + host glue + sound ===
 %CC% %GPUDEFS% /TC "%ROOT%\pc\pc_frontend.c" || goto :err
 %CC% /TC "%ROOT%\pc\pc_sound.c" || goto :err
 %CC% /TC "%ROOT%\pc\pc_input.c" || goto :err
+%CC% /TC "%ROOT%\pc\pc_xbox_mem.c" || goto :err
 %CC% /TC "%ROOT%\pcsx_glue.c" || goto :err
 
 echo === link ===
