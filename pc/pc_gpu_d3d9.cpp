@@ -1030,10 +1030,13 @@ static void draw_fullscreen_tex(IDirect3DTexture9 *t)
  * static menu is the correct row content. */
 static unsigned int *g_bb_snap;
 static int g_bb_snap_w, g_bb_snap_h;
-extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h)
+/* Shared contract with the NV2A backend: returns the composited frame + its byte pitch; the glue
+ * reads directly and then calls xbox_dx8_bb_snapshot_end(). PC packs into a sysmem buffer (pitch =
+ * width*4) so _end is a no-op; NV2A holds a lock that _end releases. */
+extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
 {
 	IDirect3DSurface9 *bb = 0, *sys = 0; D3DSURFACE_DESC d; D3DLOCKED_RECT lr;
-	if (w) *w = 0; if (h) *h = 0;
+	if (w) *w = 0; if (h) *h = 0; if (pitch) *pitch = 0;
 	if (!g_dev || FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return 0;
 	bb->GetDesc(&d);
 	if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { bb->Release(); return 0; }
@@ -1047,9 +1050,10 @@ extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h)
 		sys->UnlockRect();
 	}
 	sys->Release(); bb->Release();
-	if (w) *w = g_bb_snap_w; if (h) *h = g_bb_snap_h;
+	if (w) *w = g_bb_snap_w; if (h) *h = g_bb_snap_h; if (pitch) *pitch = g_bb_snap_w * 4;
 	return g_bb_snap;
 }
+extern "C" void xbox_dx8_bb_snapshot_end(void) { }   /* PC: sysmem snapshot already released */
 
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {

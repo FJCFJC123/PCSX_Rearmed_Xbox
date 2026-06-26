@@ -1701,6 +1701,51 @@ static void rt_flush(int replay_geom)
 	g_rtcmdn = 0; g_rt_upn = 0;
 }
 
+/* Approach B (NV2A side of the glue's renderer_vram_copy): give the glue the composited frame so it
+ * can sample on-screen pixels when a game SAVEs an on-screen region into an off-screen VRAM scratch
+ * and later restores it (Driver 2 menu-highlight). ZERO-COPY: a full-frame sysmem buffer can't be
+ * malloc'd at the RAM edge, so we DON'T copy -- we flush + BlockUntilIdle, hold the g_comp lock, and
+ * hand the glue the locked pointer + byte pitch to read directly; xbox_dx8_bb_snapshot_end() then
+ * unlocks and reopens the scene. The scene is closed across the read (no GPU writing g_comp). Reopen
+ * does NOT call begin_frame -- that would reset the frame's vertex accumulators that rt_flush replays.
+ * On-demand (only on a qualifying VRAM->VRAM copy), so the GPU stall stays off the gameplay hot path. */
+static int g_snap_locked, g_snap_reopen;
+static void snap_reopen_scene(void)
+{
+	if (!g_snap_reopen) return;
+	if (g_comp) g_dev->SetRenderTarget(g_comp, NULL);
+	g_dev->BeginScene();
+	g_scene = 1;
+	set_states();
+	invalidate_state_cache();
+	g_snap_reopen = 0;
+}
+extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
+{
+	D3DLOCKED_RECT lr;
+	if (w) *w = 0;
+	if (h) *h = 0;
+	if (pitch) *pitch = 0;
+	if (!g_dev || !g_comp_tex || !g_comp) return 0;
+	flush_batch();                 /* commit any queued geometry into g_comp */
+	if (g_scene) { g_dev->EndScene(); g_scene = 0; g_snap_reopen = 1; }
+	g_dev->BlockUntilIdle();
+	if (FAILED(g_comp_tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) {
+		snap_reopen_scene();
+		return 0;
+	}
+	g_snap_locked = 1;
+	if (w) *w = g_fb_w;
+	if (h) *h = g_fb_h;
+	if (pitch) *pitch = (int)lr.Pitch;
+	return (const unsigned int *)lr.pBits;   /* CALLER MUST call xbox_dx8_bb_snapshot_end() when done */
+}
+extern "C" void xbox_dx8_bb_snapshot_end(void)
+{
+	if (g_snap_locked) { g_comp_tex->UnlockRect(0); g_snap_locked = 0; }
+	snap_reopen_scene();
+}
+
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
