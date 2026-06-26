@@ -1051,34 +1051,6 @@ extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h)
 	return g_bb_snap;
 }
 
-/* UNIFIED RENDERER: present the DISPLAYED VRAM buffer (front) from g_frt at the display src rect,
- * scaled to the framebuffer -- the HW analog of the software renderer presenting gpu.vram(src).
- * g_frt persists like VRAM and (with every-frame replay) holds both buffers complete, so src is
- * always the COMPLETE front buffer even while the game builds the back -> no double-buffer
- * build-straddle flicker. */
-static int g_present_frt = 1;
-static void present_from_frt_src(int sx, int sy, int sw, int sh)
-{
-	DXVT q[6]; int i;
-	float W = (float)g_fb_w, H = (float)g_fb_h;
-	float u0, v0, u1, v1;
-	if (!g_vram_rt || sw <= 0 || sh <= 0) return;
-	u0 = sx / 1024.0f; v0 = sy / 512.0f; u1 = (sx + sw) / 1024.0f; v1 = (sy + sh) / 512.0f;
-	q[0].x=0; q[0].y=0; q[0].u=u0; q[0].v=v0;
-	q[1].x=W; q[1].y=0; q[1].u=u1; q[1].v=v0;
-	q[2].x=W; q[2].y=H; q[2].u=u1; q[2].v=v1;
-	q[3]=q[0]; q[4]=q[2];
-	q[5].x=0; q[5].y=H; q[5].u=u0; q[5].v=v1;
-	for (i=0;i<6;i++){ q[i].z=0; q[i].rhw=1; q[i].color=0xffffffff; }
-	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-	g_dev->SetTexture(0, g_vram_rt);
-	g_dev->SetFVF(FVF_TEX);
-	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
-	invalidate_state_cache();
-}
-
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 {
 	int flush;
@@ -1086,11 +1058,13 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
 
-	/* Unified renderer: replay geometry into g_frt EVERY frame (not RTF-gated) so g_frt is a
-	 * complete VRAM mirror, then present the DISPLAYED front buffer from g_frt(src). */
-	rt_flush(g_present_frt ? 1 : g_frame_feedback);
+	(void)src_x; (void)src_y; (void)w; (void)h;
+	/* replay this frame's geometry into the VRAM-RT (native coords); RTF-gated to feedback
+	 * frames. We present the COMPOSITION (the persistent backbuffer = g_comp equivalent),
+	 * NOT g_frt -- matching the NV2A backend, which presents g_comp and uses g_frt only for
+	 * feedback reads. (Unified-accumulator + faithful g_frt is the next step.) */
+	rt_flush(g_frame_feedback);
 	g_frame_feedback = 0;   /* reset for the next frame */
-	if (g_present_frt) present_from_frt_src(src_x, src_y, w, h);
 	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
 	if (g_show_gpu_vram && g_vram_tex) {   /* F12: view raw gpu.vram (PS1 VRAM) */
 		const unsigned short *src = xbox_glue_gpu_vram();
