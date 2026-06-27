@@ -148,6 +148,19 @@ static IDirect3DTexture9 *g_vram_rt;
 static IDirect3DSurface9 *g_vram_rt_surf;
 static IDirect3DTexture9 *g_copy_rt;       /* intermediate for RT->RT VRAM-to-VRAM copies */
 static IDirect3DSurface9 *g_copy_surf;
+
+/* ---- display double-buffer (the menu/overlay strobe fix) -------------------
+ * Two persistent SCREEN-sized RTs = the two PS1 VRAM display buffers the game
+ * ping-pongs between (band 0 = VRAM y<128, band 1 = y>=128). Geometry + fills
+ * render into the band CURRENTLY BEING DRAWN (g_draw_band, signalled by the glue
+ * from the draw-area); present blits the band BEING DISPLAYED (from src_y). The
+ * in-progress back buffer is never shown, so double-buffered games stop strobing
+ * -- the cheap HW form of DuckStation/P.E.Op.S.'s "display reads the front rect of
+ * persistent VRAM" (2 RTs instead of a software VRAM rasterizer). */
+static IDirect3DTexture9 *g_dbuf[2];
+static IDirect3DSurface9 *g_dbuf_surf[2];
+static int g_dbuf_w, g_dbuf_h;   /* size the RTs were created at (recreate on resize) */
+static int g_draw_band;          /* band the game is currently drawing into */
 static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
 static int g_show_gpu_vram;   /* F12 debug: present raw gpu.vram (PS1 VRAM) instead of the frame */
@@ -449,13 +462,55 @@ extern "C" void xbox_dx8_clear_backbuffer(void)
 	}
 }
 
+/* (re)create the two screen-sized display-band RTs; persistent (cleared to black
+ * once here, never per-frame). Called from begin_frame; recreates on resolution change. */
+static void ensure_dbuf(void)
+{
+	int i;
+	if (!g_dev || g_fb_w <= 0 || g_fb_h <= 0) return;
+	if (g_dbuf[0] && g_dbuf_w == g_fb_w && g_dbuf_h == g_fb_h) return;
+	for (i = 0; i < 2; i++) {
+		if (g_dbuf_surf[i]) { g_dbuf_surf[i]->Release(); g_dbuf_surf[i] = 0; }
+		if (g_dbuf[i])      { g_dbuf[i]->Release();      g_dbuf[i] = 0; }
+		if (FAILED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
+		                                D3DPOOL_DEFAULT, &g_dbuf[i], NULL)))
+			g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+			                     D3DPOOL_DEFAULT, &g_dbuf[i], NULL);
+		if (g_dbuf[i]) g_dbuf[i]->GetSurfaceLevel(0, &g_dbuf_surf[i]);
+	}
+	g_dbuf_w = g_fb_w; g_dbuf_h = g_fb_h;
+	{   /* init both bands to black (persistent like the VRAM-RT) */
+		IDirect3DSurface9 *bb = NULL;
+		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
+			for (i = 0; i < 2; i++) if (g_dbuf_surf[i]) {
+				g_dev->SetRenderTarget(0, g_dbuf_surf[i]);
+				g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
+			}
+			if (bb) { g_dev->SetRenderTarget(0, bb); bb->Release(); }
+		}
+	}
+}
+
+/* Glue tells us which VRAM display buffer the game is now drawing into. Switch the
+ * active render target to that band's RT (flushing the previous band's pending geometry
+ * first) so the back buffer is built independently of the displayed front. */
+extern "C" void xbox_dx8_set_draw_band(int band)
+{
+	band = band ? 1 : 0;
+	if (band == g_draw_band) return;
+	flush_batch();
+	g_draw_band = band;
+	if (g_scene && g_dbuf_surf[band]) { g_dev->SetRenderTarget(0, g_dbuf_surf[band]); set_ortho(); }
+}
+
 static void begin_frame(void)
 {
-	/* persistent framebuffer via D3DSWAPEFFECT_COPY (set at device create): Present
-	 * preserves the backbuffer, so we DON'T clear -- a PS1 double-buffer flip that
-	 * re-shows an already-presented page keeps its pixels. */
 	g_dev->BeginScene();
 	g_scene = 1;
+	ensure_dbuf();
+	/* render the frame into the CURRENT draw-band RT (not the swap-chain backbuffer).
+	 * persistent: not cleared per frame -- the game's own fill-rects clear regions. */
+	if (g_dbuf_surf[g_draw_band]) { g_dev->SetRenderTarget(0, g_dbuf_surf[g_draw_band]); set_ortho(); }
 	if (g_clear_each) g_dev->Clear(0, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0);
 	set_states();
 	invalidate_state_cache();
@@ -526,6 +581,10 @@ extern "C" void xbox_dx8_shutdown(void)
 	if (g_copy_rt) { g_copy_rt->Release(); g_copy_rt = 0; }
 	if (g_rtdecl_tex)  { g_rtdecl_tex->Release();  g_rtdecl_tex = 0; }
 	if (g_rtdecl_flat) { g_rtdecl_flat->Release(); g_rtdecl_flat = 0; }
+	{ int i; for (i = 0; i < 2; i++) {
+		if (g_dbuf_surf[i]) { g_dbuf_surf[i]->Release(); g_dbuf_surf[i] = 0; }
+		if (g_dbuf[i])      { g_dbuf[i]->Release();      g_dbuf[i] = 0; }
+	} g_dbuf_w = g_dbuf_h = 0; }
 	if (g_dev) { g_dev->Release(); g_dev = 0; }
 }
 
@@ -1095,15 +1154,24 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
 
-	(void)src_x; (void)src_y; (void)w; (void)h;
-	/* replay this frame's geometry into the VRAM-RT (native coords); RTF-gated to feedback
-	 * frames. We present the COMPOSITION (the persistent backbuffer = g_comp equivalent),
-	 * NOT g_frt -- matching the NV2A backend, which presents g_comp and uses g_frt only for
-	 * feedback reads. (Unified-accumulator + faithful g_frt is the next step.) */
+	(void)src_x; (void)w; (void)h;
+	/* replay this frame's geometry into the feedback VRAM-RT (native coords; RTF-gated). */
 	rt_flush(g_frame_feedback);
 	g_frame_feedback = 0;   /* reset for the next frame */
-	if (g_show_vram_rt && g_vram_rt) draw_fullscreen_tex(g_vram_rt);   /* F8: view the RT */
-	if (g_show_gpu_vram && g_vram_tex) {   /* F12: view raw gpu.vram (PS1 VRAM) */
+
+	/* switch from the draw-band RT to the real swap-chain backbuffer, then blit the
+	 * DISPLAYED band (the front buffer, chosen by src_y) onto it. The in-progress back
+	 * band is never shown -> double-buffered games stop strobing. */
+	{
+		IDirect3DSurface9 *bb = 0;
+		if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+			g_dev->SetRenderTarget(0, bb); bb->Release();
+		}
+	}
+	set_ortho();
+	if (g_show_vram_rt && g_vram_rt) {            /* F8: view the feedback VRAM-RT */
+		draw_fullscreen_tex(g_vram_rt);
+	} else if (g_show_gpu_vram && g_vram_tex) {   /* F12: view raw gpu.vram (PS1 VRAM) */
 		const unsigned short *src = xbox_glue_gpu_vram();
 		D3DLOCKED_RECT lr;
 		if (src && SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
@@ -1119,6 +1187,9 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			g_vram_tex->UnlockRect(0);
 			draw_fullscreen_tex(g_vram_tex);
 		}
+	} else {                                      /* present the DISPLAYED band (front buffer) */
+		int dband = (src_y >= 128) ? 1 : 0;
+		if (g_dbuf[dband]) draw_fullscreen_tex(g_dbuf[dband]);
 	}
 
 	/* FPS over ~500ms windows */
