@@ -912,9 +912,23 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #endif
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
 			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
+#ifdef PC_DX8
+			/* Route the clear to the band the FILL itself targets (from fy), not a stale
+			 * draw-band -- the fill often precedes the E5 offset, and clearing the wrong band
+			 * wipes the persistent background of the displayed front. Map relative to that
+			 * band's own base so it lands aligned with the geometry. */
+			{ int fdbx = disp_base_of(g_base_x, g_nbase_x, fx);
+			  int fdby = disp_base_of(g_base_y, g_nbase_y, fy);
+			  extern void xbox_dx8_set_draw_band(int);
+			  xbox_dx8_set_draw_band(fdby >= 128 ? 1 : 0);
+			  xbox_dx8_clear_rect((fx - fdbx) * g_img_w_px / g_scr_w + g_px_off,
+			                      (fy - fdby - g_crop) * g_img_h_px / g_scr_h + g_py_off,
+			                      fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c)); }
+#else
 			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
 			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
 			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
+#endif
 		} break;
 
 		/* flat poly (3pt). textured (0x24-0x27) drawn flat for now. */
@@ -1029,6 +1043,13 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			g_off_x = sext11(c);
 			g_off_y = sext11(c >> 11);
 			ex_regs[5] = c;
+#ifdef PC_DX8
+			/* route subsequent draws to the RT for the VRAM buffer they target (the draw
+			 * band = the buffer base vy() uses) so the back buffer builds independently of
+			 * the displayed front -> double-buffered games stop strobing. */
+			{ extern void xbox_dx8_set_draw_band(int);
+			  xbox_dx8_set_draw_band(disp_base_of(g_base_y, g_nbase_y, g_off_y) >= 128 ? 1 : 0); }
+#endif
 			break;
 		case 0xe1:  /* texpage (used by textured sprites) */
 			g_texpage = c & 0xffff;
