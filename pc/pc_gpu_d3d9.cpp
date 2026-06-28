@@ -160,7 +160,8 @@ static IDirect3DSurface9 *g_copy_surf;
 static IDirect3DTexture9 *g_dbuf[2];
 static IDirect3DSurface9 *g_dbuf_surf[2];
 static int g_dbuf_w, g_dbuf_h;   /* size the RTs were created at (recreate on resize) */
-static int g_draw_band;          /* band the game is currently drawing into */
+static int g_draw_band;          /* band the game is currently drawing into (the back) */
+static int g_present_band;       /* last COMPLETED band (the front) -- what we present, held until the next buffer swap */
 static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the frame */
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
 static int g_show_gpu_vram;   /* F12 debug: present raw gpu.vram (PS1 VRAM) instead of the frame */
@@ -498,7 +499,10 @@ extern "C" void xbox_dx8_set_draw_band(int band)
 {
 	band = band ? 1 : 0;
 	if (band == g_draw_band) return;
+	/* the game switched draw buffers -> the band we were drawing is now COMPLETE (the new
+	 * front). Present that one and hold it until the next swap -- never the band being rebuilt. */
 	flush_batch();
+	g_present_band = g_draw_band;
 	g_draw_band = band;
 	if (g_scene && g_dbuf_surf[band]) { g_dev->SetRenderTarget(0, g_dbuf_surf[band]); set_ortho(); }
 }
@@ -1115,6 +1119,53 @@ static void draw_fullscreen_tex(IDirect3DTexture9 *t)
 	invalidate_state_cache();
 }
 
+/* Mirror a VRAM->VRAM copy that targets a DISPLAY BUFFER into the matching display band.
+ * The game parks a background off-screen in VRAM and copies it into the back/front buffer
+ * each frame (Test Drive menu: src 640,256 -> dst 0,0 and 0,256). gpulib does that copy in
+ * gpu.vram, but our geometry-only g_dbuf never sees it, so the band shows black. Here we stage
+ * the source region (from gpu.vram, via g_vram_tex) and draw it into g_dbuf[band] at the dst
+ * screen rect -- BENEATH the overlay geometry (which is batched and flushed afterwards). */
+extern "C" void xbox_dx8_vram_blit_band(const unsigned short *vram, int sx, int sy, int srcw, int srch,
+                                        int band, int dx, int dy, int dw, int dh)
+{
+	D3DLOCKED_RECT lr; RECT st; DXVT q[6]; int row, j;
+	if (!g_dev || !g_scene || !g_vram_tex || !vram || band < 0 || band > 1 || !g_dbuf_surf[band]) return;
+	if (srcw <= 0 || srch <= 0 || sx < 0 || sy < 0 || sx + srcw > 1024 || sy + srch > 512) return;
+	st.left = sx; st.top = sy; st.right = sx + srcw; st.bottom = sy + srch;
+	if (FAILED(g_vram_tex->LockRect(0, &lr, &st, 0))) return;
+	for (row = 0; row < srch; row++) {
+		const unsigned short *s = vram + (size_t)(sy + row) * 1024 + sx;
+		unsigned short *d = (unsigned short *)((char *)lr.pBits + row * lr.Pitch);
+		int col;
+		for (col = 0; col < srcw; col++) {   /* PS1 BGR555 -> X1R5G5B5 (swap R<->B), opaque */
+			unsigned short t = s[col];
+			d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));
+		}
+	}
+	g_vram_tex->UnlockRect(0);
+	flush_batch();                                   /* land pending band geometry before switching RT */
+	g_dev->SetRenderTarget(0, g_dbuf_surf[band]);
+	set_ortho();
+	{
+		float x0 = (float)dx, y0 = (float)dy, x1 = (float)(dx + dw), y1 = (float)(dy + dh);
+		float u0 = sx / 1024.0f, v0 = sy / 512.0f, u1 = (sx + srcw) / 1024.0f, v1 = (sy + srch) / 512.0f;
+		q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0;
+		q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0;
+		q[2].x = x1; q[2].y = y1; q[2].u = u1; q[2].v = v1;
+		q[3] = q[0]; q[4] = q[2];
+		q[5].x = x0; q[5].y = y1; q[5].u = u0; q[5].v = v1;
+		for (j = 0; j < 6; j++) { q[j].z = 0; q[j].rhw = 1; q[j].color = 0xffffffff; }
+		g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+		g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		g_dev->SetTexture(0, g_vram_tex);
+		g_dev->SetFVF(FVF_TEX);
+		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+		invalidate_state_cache();
+	}
+	if (g_dbuf_surf[g_draw_band]) { g_dev->SetRenderTarget(0, g_dbuf_surf[g_draw_band]); set_ortho(); }
+}
+
 /* Approach B (recovered from main 7a5e99c): snapshot the current backbuffer into a sysmem
  * buffer (ARGB) so the glue can sample it when the game SAVEs an on-screen region into an
  * off-screen VRAM scratch (Driver 2 menu highlight save/restore). Returns the persistent-
@@ -1150,7 +1201,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	flush_batch();
 	flush = g_flush_count; g_flush_count = 0;
 
-	(void)src_x; (void)w; (void)h;
+	(void)src_x; (void)src_y; (void)w; (void)h;
 	/* replay this frame's geometry into the feedback VRAM-RT (native coords; RTF-gated). */
 	rt_flush(g_frame_feedback);
 	g_frame_feedback = 0;   /* reset for the next frame */
@@ -1183,9 +1234,8 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			g_vram_tex->UnlockRect(0);
 			draw_fullscreen_tex(g_vram_tex);
 		}
-	} else {                                      /* present the DISPLAYED band (front buffer) */
-		int dband = (src_y >= 128) ? 1 : 0;
-		if (g_dbuf[dband]) draw_fullscreen_tex(g_dbuf[dband]);
+	} else {                                      /* present the last COMPLETED band (front), held between swaps */
+		if (g_dbuf[g_present_band]) draw_fullscreen_tex(g_dbuf[g_present_band]);
 	}
 
 	/* FPS over ~500ms windows */
