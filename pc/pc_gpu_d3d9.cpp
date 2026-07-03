@@ -545,7 +545,7 @@ extern "C" int xbox_dx8_pc_create_device(void *hwnd, int w, int h)
 	pp.BackBufferHeight    = h;
 	pp.BackBufferCount     = 1;
 	pp.hDeviceWindow       = (HWND)hwnd;
-	pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;   /* unpaced debug build */
+	pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;   /* vsync present (60fps cap); PS1_NOLIMIT frees the emulation to run between flips */
 	if (FAILED(g_d3d->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, (HWND)hwnd,
 	                               D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) || !dev) {
 		/* some drivers refuse HW vertex processing -> retry with software T&L */
@@ -893,10 +893,11 @@ extern "C" void xbox_dx8_set_diag(int prims, int tex, int hit, int miss, int upl
 static int g_overlay_on = 1;
 extern "C" void xbox_dx8_overlay(int on) { g_overlay_on = on; }
 
-static unsigned int g_fps_frames, g_fps_t0, g_fps_value;
+static unsigned int g_fps_frames, g_fps_t0, g_fps_value, g_fps_cyc0, g_vps_value;
+extern "C" unsigned psx_dbg_cycle(void);   /* emulated cycle counter (r3000a.c) for VPS/speed */
 
 /* 3x5 dot font. bit0=left column, bit1=mid, bit2=right; 5 rows top->bottom. */
-static const char DFONT_CHARS[] = "0123456789FPSRMTEXHIDWULNCAO:/%";
+static const char DFONT_CHARS[] = "0123456789FPSRMTEXHIDWULNCAOV:/%";
 static const unsigned char DFONT[][5] = {
 	{7,5,5,5,7},{2,3,2,2,7},{7,4,7,1,7},{7,4,7,4,7},{5,5,7,4,4}, /* 0-4 */
 	{7,1,7,4,7},{7,1,7,5,7},{7,4,4,4,4},{7,5,7,5,7},{7,5,7,4,7}, /* 5-9 */
@@ -906,6 +907,7 @@ static const unsigned char DFONT[][5] = {
 	{7,2,2,2,7}, /* I */ {3,5,5,5,3}, /* D */ {5,5,5,7,5}, /* W */
 	{5,5,5,5,7}, /* U */ {1,1,1,1,7}, /* L */ {5,7,7,7,5}, /* N */
 	{7,1,1,1,7}, /* C */ {7,5,7,5,5}, /* A */ {7,5,5,5,7}, /* O */
+	{5,5,5,5,2}, /* V */
 	{0,2,0,2,0}, /* : */ {4,4,2,1,1}, /* / */ {5,4,2,1,5}  /* % */
 };
 
@@ -972,11 +974,12 @@ static void draw_corner(void)
 	GlobalMemoryStatus(&ms);
 	usedmb = (unsigned)((ms.dwTotalPhys - ms.dwAvailPhys) >> 20);
 	g_ov_n = 0;
-	ov_rect((float)(x - 6), 3.0f, 92.0f, 51.0f, 0xff101018);
+	ov_rect((float)(x - 6), 3.0f, 92.0f, 63.0f, 0xff101018);
 	ov_row(x, 6,  "FPS", g_fps_value, g_fps_value >= 55 ? 0xff00ff00 : 0xffffc000);
-	ov_row(x, 18, "RAM", usedmb,      0xff00ffff);
-	ov_row(x, 30, "RES", (unsigned)g_fb_w, 0xffffd040);
-	ov_row(x, 42, "VM",  (unsigned)g_req_vmode, 0xffff80ff);
+	ov_row(x, 18, "VPS", g_vps_value, (g_vps_value >= 55 && g_vps_value <= 70) ? 0xff00ff00 : 0xffffc000);
+	ov_row(x, 30, "RAM", usedmb,      0xff00ffff);
+	ov_row(x, 42, "RES", (unsigned)g_fb_w, 0xffffd040);
+	ov_row(x, 54, "VM",  (unsigned)g_req_vmode, 0xffff80ff);
 	ov_flush();
 }
 static void draw_overlay(int flush_count)
@@ -1238,13 +1241,18 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 		if (g_dbuf[g_present_band]) draw_fullscreen_tex(g_dbuf[g_present_band]);
 	}
 
-	/* FPS over ~500ms windows */
+	/* FPS over ~500ms windows + VPS (emulated vblanks/sec) + speed (emu time / real time) */
 	g_fps_frames++;
 	{ unsigned int tnow = GetTickCount();
-	  if (g_fps_t0 == 0) g_fps_t0 = tnow;
+	  if (g_fps_t0 == 0) { g_fps_t0 = tnow; g_fps_cyc0 = psx_dbg_cycle(); }
 	  else if (tnow - g_fps_t0 >= 500) {
-	      g_fps_value = (g_fps_frames * 1000u) / (tnow - g_fps_t0);
-	      g_fps_frames = 0; g_fps_t0 = tnow; } }
+	      unsigned int dms = tnow - g_fps_t0;
+	      unsigned cyc = psx_dbg_cycle();
+	      double speed = ((double)(unsigned)(cyc - g_fps_cyc0) / (dms / 1000.0)) / 33868800.0;
+	      g_fps_value = (g_fps_frames * 1000u) / dms;
+	      g_vps_value = (unsigned)(speed * 60.0 + 0.5);   /* emulated vblanks/sec; 60=1x, 120=2x */
+	      printf("[rate] FPS=%u VPS=%u speed=%.2fx\n", g_fps_value, g_vps_value, speed); fflush(stdout);
+	      g_fps_frames = 0; g_fps_t0 = tnow; g_fps_cyc0 = cyc; } }
 
 	if (g_overlay_on) draw_overlay(flush);
 	draw_corner();

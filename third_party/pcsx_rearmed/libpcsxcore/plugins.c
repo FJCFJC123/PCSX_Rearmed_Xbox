@@ -246,7 +246,6 @@ void CALLBACK SIO1__registerCallback(void (CALLBACK *callback)(void)) {};
 
 void CALLBACK SIO1irq(void) {
 	psxHu32ref(0x1070) |= SWAPu32(0x100);
-	{ extern unsigned int xbox_irq_seen; xbox_irq_seen |= 0x100; }
 }
 
 #define LoadSio1Sym1(dest, name) \

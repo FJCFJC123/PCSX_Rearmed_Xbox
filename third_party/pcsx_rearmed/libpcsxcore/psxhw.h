@@ -67,7 +67,6 @@ extern "C" {
 		icr |= 1u << (24 + n); \
 		if (icr & HW_DMA_ICR_GLOBAL_ENABLE && !(icr & HW_DMA_ICR_IRQ_SENT)) { \
 			psxHu32ref(0x1070) |= SWAP32(8); \
-			{ extern unsigned int xbox_irq_seen; xbox_irq_seen |= 8; } \
 			icr |= HW_DMA_ICR_IRQ_SENT; \
 		} \
 		HW_DMA_ICR = SWAP32(icr); \

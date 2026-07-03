@@ -82,12 +82,8 @@ unsigned char McdFlag[2];
 // TODO: add SioModePrescaler and BaudReg
 #define SIO_CYCLES		535
 
-extern int g_cdlog;   /* reuse the CD log gate for SIO too */
 void sioWrite8(unsigned char value) {
 	int port = (CtrlReg >> 13) & 1, more_data = 0;
-	if (g_cdlog && (value == 0x81 || value == 0x01 || mcdst || padst))
-		SysPrintf("[sio] cyc=%u w=%02x padst=%d mcdst=%d rdwr=%d ctrl=%04x\n",
-			psxRegs.cycle, value, padst, mcdst, rdwr, CtrlReg);
 #if 0
 	s32 framec = psxRegs.cycle - rcnts[3].cycleStart;
 	printf("%d:%03d sio write8    %04x %02x\n", frame_counter,
@@ -325,10 +321,6 @@ void sioInterrupt() {
 	if (!(StatReg & IRQ)) {
 		StatReg |= IRQ;
 		psxHu32ref(0x1070) |= SWAPu32(0x80);
-		{ extern unsigned int xbox_irq_seen; xbox_irq_seen |= 0x80; }
-		if (g_cdlog && mcdst)
-			SysPrintf("[sio] IRQ7 raised (mcdst=%d parp=%d bufcount=%d)\n",
-				mcdst, parp, bufcount);
 	}
 }
 

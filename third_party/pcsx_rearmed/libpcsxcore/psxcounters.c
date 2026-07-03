@@ -117,11 +117,9 @@ u32 lineCycles(void)
         return PSXCLK / 60 / HSyncTotal[0];
 }
 
-unsigned int xbox_irq_seen;   /* DEBUG: OR of all counter IRQs (vblank=1, tmr0-2=10/20/40) ever raised */
 static inline
 void setIrq( u32 irq )
 {
-    xbox_irq_seen |= irq;
     psxHu32ref(0x1070) |= SWAPu32(irq);
 }
 

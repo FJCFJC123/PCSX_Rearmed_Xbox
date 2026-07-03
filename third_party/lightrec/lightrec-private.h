@@ -67,8 +67,6 @@
 	((type *)((char *)(ptr) - offsetof(type, member)))
 
 #ifdef _MSC_BUILD
-/* Pentium III has no POPCNT/LZCNT/TZCNT instructions; route to the 0-safe
- * software helpers from xbox_lightning_compat.h (force-included). */
 #	define popcount32(x)	xbox_pop32(x)
 #	define clz32(x)		xbox_clz32(x)
 #	define ctz32(x)		xbox_ctz32(x)
@@ -149,7 +147,6 @@ enum c_wrappers {
 	C_WRAPPER_MFC,
 	C_WRAPPER_MTC,
 	C_WRAPPER_CP,
-	C_WRAPPER_PGXP,      /* PGXP load/store value tracking (Memory/Full mode) */
 	C_WRAPPERS_COUNT,
 };
 
@@ -194,8 +191,6 @@ struct lightrec_state {
 	void (*memset_func)(void);
 	void (*get_next_block)(void);
 	struct lightrec_ops ops;
-	u8 pgxp_level;        /* PGXP hook emission: 0 none, 2 COP2 mem (SWC2/LWC2),
-	                       * 3 +general SW/LW (Full). Matches the GUI mode index. */
 	unsigned int nb_precompile;
 	unsigned int nb_compile;
 	unsigned int nb_maps;

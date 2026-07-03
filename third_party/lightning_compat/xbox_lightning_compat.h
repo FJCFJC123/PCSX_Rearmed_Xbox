@@ -108,4 +108,22 @@ static __inline int xbox_ffs64(unsigned __int64 x)
 #define __builtin_ffsl(x)       xbox_ffs32((unsigned int)(x))
 #define __builtin_ffsll(x)      xbox_ffs64((unsigned __int64)(x))
 
+/* GCC overflow builtins -> MSVC. The upstream GTE (gte.c mac123add/mac123sub_s12)
+ * calls __builtin_(add|sub)_overflow directly on s64; MSVC has no such builtin,
+ * so detect signed 64-bit overflow by sign comparison. */
+static __inline int xbox_add_overflow_s64(long long a, long long b, long long *r)
+{
+    long long s = (long long)((unsigned long long)a + (unsigned long long)b);
+    *r = s;
+    return (int)(((a ^ s) & (b ^ s)) < 0);
+}
+static __inline int xbox_sub_overflow_s64(long long a, long long b, long long *r)
+{
+    long long s = (long long)((unsigned long long)a - (unsigned long long)b);
+    *r = s;
+    return (int)(((a ^ b) & (a ^ s)) < 0);
+}
+#define __builtin_add_overflow(a, b, r) xbox_add_overflow_s64((long long)(a), (long long)(b), (r))
+#define __builtin_sub_overflow(a, b, r) xbox_sub_overflow_s64((long long)(a), (long long)(b), (r))
+
 #endif /* XBOX_LIGHTNING_COMPAT_H */

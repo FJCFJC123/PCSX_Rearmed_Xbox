@@ -682,22 +682,6 @@ static void lightrec_cp_cb(struct lightrec_state *state, u32 arg)
 	lightrec_cp(state, mkcode(arg));
 }
 
-/* PGXP: after a load/store, hand the opcode to the platform PGXP tracker, which
- * reads the (already-synced) operands from the register file. */
-static void lightrec_pgxp_cb(struct lightrec_state *state, u32 arg)
-{
-	if (state->ops.pgxp)
-		state->ops.pgxp(state, arg);
-}
-
-void lightrec_set_pgxp(struct lightrec_state *state, int level)
-{
-	if (state->pgxp_level == (u8)level)
-		return;
-	state->pgxp_level = (u8)level;
-	lightrec_invalidate_all(state);   /* hooks are baked in at compile time */
-}
-
 static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
 {
 	struct block *block = lightrec_find_block(state->block_cache, pc);
@@ -2008,7 +1992,6 @@ struct lightrec_state * lightrec_init(char *argv0,
 	state->c_wrappers[C_WRAPPER_MFC] = lightrec_mfc_cb;
 	state->c_wrappers[C_WRAPPER_MTC] = lightrec_mtc_cb;
 	state->c_wrappers[C_WRAPPER_CP] = lightrec_cp_cb;
-	state->c_wrappers[C_WRAPPER_PGXP] = lightrec_pgxp_cb;
 
 	map = &maps[PSX_MAP_BIOS];
 	state->offset_bios = (uintptr_t)map->address - map->pc;

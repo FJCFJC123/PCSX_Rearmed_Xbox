@@ -114,9 +114,6 @@ struct lightrec_ops {
 	void (*enable_ram)(struct lightrec_state *state, _Bool enable);
 	_Bool (*hw_direct)(u32 kaddr, _Bool is_write, u8 size);
 	void (*code_inv)(void *addr, u32 len);
-	/* PGXP value tracking: called after a load/store (op = the MIPS opcode) when
-	 * PGXP is enabled. Reads operands from the synced register file. */
-	void (*pgxp)(struct lightrec_state *state, u32 op);
 };
 
 struct lightrec_registers {
@@ -145,11 +142,6 @@ __api void lightrec_set_exit_flags(struct lightrec_state *state, u32 flags);
 __api u32 lightrec_exit_flags(struct lightrec_state *state);
 
 __api void lightrec_set_unsafe_opt_flags(struct lightrec_state *state, u32 flags);
-
-/* Set the PGXP hook-emission level (0 none, 2 COP2 mem SWC2/LWC2, 3 +general
- * SW/LW). Recompiles all blocks (hooks are baked in at compile time), so call
- * only on a real mode change. */
-__api void lightrec_set_pgxp(struct lightrec_state *state, int level);
 
 __api __cnst struct lightrec_registers *
 lightrec_get_registers(struct lightrec_state *state);

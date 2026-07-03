@@ -61,8 +61,14 @@ void xbox_gpu_wire(void)
   xbox_gpu_call_init();
 
   memset(&s_cbs, 0, sizeof(s_cbs));
-  s_cbs.gpu_frame_count = &s_frame_count;
-  s_cbs.gpu_hcnt        = &s_hcnt;
+  /* gpulib needs the REAL per-vblank counters (frameskip cadence, field state,
+   * VRAM-read staleness). Wire to the core's frame_counter/hSyncCount (bumped
+   * every vblank in psxcounters.c) -- exactly like libretro's
+   * .gpu_frame_count=&frame_counter. The old &s_frame_count/&s_hcnt were never
+   * incremented anywhere -> frozen at 0, breaking all frame-based gpulib logic. */
+  { extern unsigned int frame_counter, hSyncCount;
+    s_cbs.gpu_frame_count = &frame_counter;
+    s_cbs.gpu_hcnt        = &hSyncCount; }
   s_cbs.thread_rendering = 0;
   s_cbs.only_16bpp      = 1;
   s_cbs.gpu_neon.allow_interlace = 0;

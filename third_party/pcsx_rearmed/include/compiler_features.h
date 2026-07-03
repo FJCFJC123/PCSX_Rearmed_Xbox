@@ -10,15 +10,24 @@
 # else
 #  define noinline       __attribute__((noinline,noclone))
 # endif
+# define force_inline    __attribute__((always_inline))
 # define attr_unused     __attribute__((unused))
 # define nosanitize(x)   __attribute__((no_sanitize(x)))
+# define attr_aligned(x) __attribute__((aligned(x)))
 #else
 # define likely(x)       (x)
 # define unlikely(x)     (x)
 # define preload(x)
 # define noinline
+# define force_inline
 # define attr_unused
 # define nosanitize(x)
+# define attr_aligned(x)
+#endif
+#if   defined(__GNUC__) && __GNUC__ >= 11 || (defined(__clang__) && __clang__ >= 7)
+# define no_stackprotector __attribute__((no_stack_protector))
+#else
+# define no_stackprotector
 #endif
 
 // doesn't work on Android, mingw...
@@ -32,17 +41,20 @@
 #define __has_builtin(x) 0
 #endif
 
-#if __has_builtin(__builtin_add_overflow) || (defined(__GNUC__) && __GNUC__ >= 5)
-#define add_overflow(a, b, r) __builtin_add_overflow(a, b, &(r))
-#define sub_overflow(a, b, r) __builtin_sub_overflow(a, b, &(r))
-#elif defined(_MSC_VER)
-/* MSVC has no statement-expressions; use signed-overflow detection helpers. */
+#if defined(_MSC_VER)
+/* MSVC has no statement-expressions and does NOT provide a linkable
+ * __builtin_add_overflow even though its __has_builtin may report it; route to
+ * signed-overflow detection helpers. Must be checked BEFORE the __has_builtin
+ * branch below. */
 static __inline int pcsx_add_overflow_(int a, int b, int *r)
 { *r = (int)((unsigned)a + (unsigned)b); return (int)(((unsigned)(a ^ ~b) & (unsigned)(a ^ *r)) >> 31); }
 static __inline int pcsx_sub_overflow_(int a, int b, int *r)
 { *r = (int)((unsigned)a - (unsigned)b); return (int)(((unsigned)(a ^  b) & (unsigned)(a ^ *r)) >> 31); }
 #define add_overflow(a, b, r) pcsx_add_overflow_((int)(a), (int)(b), (int *)&(r))
 #define sub_overflow(a, b, r) pcsx_sub_overflow_((int)(a), (int)(b), (int *)&(r))
+#elif __has_builtin(__builtin_add_overflow) || (defined(__GNUC__) && __GNUC__ >= 5)
+#define add_overflow(a, b, r) __builtin_add_overflow(a, b, &(r))
+#define sub_overflow(a, b, r) __builtin_sub_overflow(a, b, &(r))
 #else
 #define add_overflow(a, b, r) ({r = (u32)a + (u32)b; (a ^ ~b) & (a ^ r) & (1u<<31);})
 #define sub_overflow(a, b, r) ({r = (u32)a - (u32)b; (a ^  b) & (a ^ r) & (1u<<31);})

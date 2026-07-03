@@ -30,8 +30,6 @@ static void rec_cp2_do_mtc2(struct lightrec_cstate *state,
 static void rec_cp2_do_mfc2(struct lightrec_cstate *state,
 			    const struct block *block, u16 offset,
 			    u8 reg, u8 out_reg);
-static void emit_pgxp_hook(struct lightrec_cstate *state,
-			   const struct block *block, u16 offset);   /* PGXP Full mode */
 
 static void
 lightrec_jump_to_fn(jit_state_t *_jit, void (*fn)(void))
@@ -475,8 +473,6 @@ static void rec_alu_imm(struct lightrec_cstate *state, const struct block *block
 
 	lightrec_free_reg(reg_cache, rs);
 	lightrec_free_reg(reg_cache, rt);
-
-	emit_pgxp_hook(state, block, offset);   /* ADDIU etc. (no-op unless taint-flagged) */
 }
 
 static void rec_alu_special(struct lightrec_cstate *state, const struct block *block,
@@ -499,8 +495,6 @@ static void rec_alu_special(struct lightrec_cstate *state, const struct block *b
 	lightrec_free_reg(reg_cache, rs);
 	lightrec_free_reg(reg_cache, rt);
 	lightrec_free_reg(reg_cache, rd);
-
-	emit_pgxp_hook(state, block, offset);   /* ADD/ADDU etc. (no-op unless taint-flagged) */
 }
 
 static void rec_alu_shiftv(struct lightrec_cstate *state, const struct block *block,
@@ -1528,7 +1522,7 @@ static void rec_store_direct(struct lightrec_cstate *cstate, const struct block 
 	jit_state_t *_jit = block->_jit;
 	jit_node_t *to_not_ram, *to_end;
 	bool swc2 = c.i.op == OP_SWC2;
-	u8 src_reg, addr_reg, tmp, tmp2, tmp3, rs, rt, reg_imm, reg_ram_size;
+	u8 src_reg, addr_reg, tmp, tmp2, tmp3, rs, rt, reg_imm;
 	u8 in_reg = swc2 ? REG_TEMP : c.i.rt;
 	u32 mask;
 	bool different_offsets = state->offset_ram != state->offset_scratch;
@@ -1553,22 +1547,15 @@ static void rec_store_direct(struct lightrec_cstate *cstate, const struct block 
 	tmp = lightrec_alloc_reg_temp(reg_cache, _jit);
 
 	mask = c.i.op == OP_SW ? RAM_SIZE - 1 : (RAM_SIZE - 1) & ~3;
+	reg_imm = lightrec_alloc_reg_temp_with_value(reg_cache, _jit, mask);
 
 	if (different_offsets) {
-		reg_imm = lightrec_alloc_reg_temp_with_value(reg_cache, _jit, mask);
-
 		to_not_ram = jit_bgti(tmp2, ram_size);
 		addr_reg = tmp2;
 	} else {
-		reg_ram_size = lightrec_alloc_reg_temp_with_value(reg_cache, _jit, ram_size);
-
-		jit_ltr_u(tmp, tmp2, reg_ram_size);
+		jit_lti_u(tmp, tmp2, ram_size);
 		jit_movnr(tmp, tmp2, tmp);
 		addr_reg = tmp;
-
-		lightrec_free_reg(reg_cache, reg_ram_size);
-
-		reg_imm = lightrec_alloc_reg_temp_with_value(reg_cache, _jit, mask);
 	}
 
 	/* Compute the offset to the code LUT */
@@ -1636,32 +1623,6 @@ static void rec_store_direct(struct lightrec_cstate *cstate, const struct block 
 	lightrec_free_reg(reg_cache, tmp2);
 }
 
-/* PGXP (Memory/Full mode): after a load/store, hand the opcode to the C tracker.
- * Operands are read from the register file, so clean the base (rs) and -- for GPR
- * loads/stores -- the data reg (rt) first; CP2 regs already live in state->regs. */
-static void emit_pgxp_hook(struct lightrec_cstate *state,
-			   const struct block *block, u16 offset)
-{
-	const struct opcode *o = &block->opcode_list[offset];
-	union code c = o->c;
-	u8 lvl = state->state->pgxp_level;
-	_Bool cop2 = (c.i.op == OP_SWC2 || c.i.op == OP_LWC2);   /* GTE<->RAM (Memory) */
-	_Bool tainted = (o->flags & LIGHTREC_PGXP_TAINT) != 0;   /* taint pass (Full)  */
-
-	/* MEMORY (level 2) hooks only the rare COP2 mem ops. FULL (level 3) additionally
-	 * hooks whatever the taint pass flagged -- the SW/ALU/MFC2/MOV that actually
-	 * carry a vertex value -- so the flood of untainted ops stay free. */
-	if (!((lvl >= 2 && cop2) || (lvl >= 3 && tainted)))
-		return;
-
-	/* the wrapper reads operands from the register file -> clean the source GPRs
-	 * (rs always; rt for non-COP2 ops). COP2 source regs already live in state->regs. */
-	lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rs, false);
-	if (!cop2)
-		lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rt, false);
-	call_to_c_wrapper(state, block, c.opcode, C_WRAPPER_PGXP);
-}
-
 static void rec_store(struct lightrec_cstate *state,
 		      const struct block *block, u16 offset,
 		      jit_code_t code, jit_code_t swap_code)
@@ -1712,8 +1673,6 @@ static void rec_store(struct lightrec_cstate *state,
 
 	if (is_swc2)
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
-
-	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_SB(struct lightrec_cstate *state,
@@ -1906,7 +1865,14 @@ static void rec_load_direct(struct lightrec_cstate *cstate,
 		addr_reg = rt;
 		imm = 0;
 
-		if (c.i.rs != c.i.rt)
+		/* Compare against out_reg, NOT c.i.rt: for LWC2 (and load-delay
+		 * slots) the output is REG_TEMP and c.i.rt is a COP2 register
+		 * number, so "c.i.rs != c.i.rt" wrongly skipped this free when
+		 * the GPR and COP2 numbers happened to match (e.g. LWC2 gte5,
+		 * 4($a1)), leaking rs as 'used' for the rest of the block. On
+		 * x86-32's 4-register pool the leak leads to allocator
+		 * exhaustion -> corrupt code (Ape Escape in-game 8fps). */
+		if (c.i.rs != out_reg)
 			lightrec_free_reg(reg_cache, rs);
 	}
 
@@ -2036,8 +2002,6 @@ static void rec_load(struct lightrec_cstate *state, const struct block *block,
 		rec_cp2_do_mtc2(state, block, offset, op->i.rt, REG_TEMP);
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
 	}
-
-	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_LB(struct lightrec_cstate *state, const struct block *block, u16 offset)
@@ -2289,6 +2253,12 @@ rec_mtc0(struct lightrec_cstate *state, const struct block *block, u16 offset)
 
 
 		jit_patch(to_end);
+
+		/* tmp/tmp2 were never freed here upstream, leaking both as
+		 * 'used' for the rest of the block (fatal on x86-32's
+		 * 4-register pool -> allocator exhaustion -> corrupt code). */
+		lightrec_free_reg(reg_cache, tmp);
+		lightrec_free_reg(reg_cache, tmp2);
 	}
 
 	if (!op_flag_no_ds(block->opcode_list[offset].flags) &&
@@ -2431,8 +2401,6 @@ static void rec_cp2_basic_MFC2(struct lightrec_cstate *state,
 	const union code c = block->opcode_list[offset].c;
 
 	rec_cp2_do_mfc2(state, block, offset, c.r.rd, c.r.rt);
-
-	emit_pgxp_hook(state, block, offset);   /* MFC2 seeds GPR taint (Full) */
 }
 
 static void rec_cp2_basic_CFC2(struct lightrec_cstate *state,
@@ -2722,8 +2690,6 @@ static void rec_meta_MOV(struct lightrec_cstate *state,
 
 		lightrec_free_reg(reg_cache, rd);
 	}
-
-	emit_pgxp_hook(state, block, offset);   /* MOV propagates GPR taint (Full) */
 }
 
 static void rec_meta_EXTC_EXTS(struct lightrec_cstate *state,

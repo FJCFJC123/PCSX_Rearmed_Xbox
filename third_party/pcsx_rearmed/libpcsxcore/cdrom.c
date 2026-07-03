@@ -294,56 +294,14 @@ static unsigned int msf2sec(const u8 *msf) {
 	SetResultSize_(size); \
 }
 
-/* DEBUG: in-memory CD command/IRQ trace ring (no printf flood). Dumped once by
- * the PC watchdog on stall (cdr_trace_dump). On Xbox it just fills harmlessly. */
-struct cdr_trace_ent { unsigned int cycle; unsigned char kind, a, b, c; };
-struct cdr_trace_ent cdr_trace[128];
-unsigned int cdr_trace_pos;
-static void cdr_trace_add(unsigned char kind, unsigned char a, unsigned char b, unsigned char c)
-{
-	unsigned int i = cdr_trace_pos++ & 127;
-	cdr_trace[i].cycle = psxRegs.cycle;
-	cdr_trace[i].kind = kind; cdr_trace[i].a = a; cdr_trace[i].b = b; cdr_trace[i].c = c;
-}
-void cdr_trace_dump(void)
-{
-	unsigned int i, total = cdr_trace_pos, n = total < 128 ? total : 128;
-	unsigned int start = total < 128 ? 0 : (total & 127);
-	SysPrintf("=== CD trace (last %u of %u) [WR_CMD a=cmd b=inprog | DISPATCH a=inprog b=irqstat c=drvstate | SETIRQ a=irq b=mask | ACK a=wr b=irqstat] ===\n", n, total);
-	for (i = 0; i < n; i++) {
-		unsigned int j = (start + i) & 127;
-		const char *k;
-		switch (cdr_trace[j].kind) {
-		case 1: k = "WR_CMD  "; break; case 2: k = "DISPATCH"; break;
-		case 3: k = "SETIRQ  "; break; case 4: k = "ACK     "; break;
-		case 5: k = "GETTD_R "; break; default: k = "?"; break;
-		}
-		SysPrintf("%10u %s a=%02x b=%02x c=%02x\n", cdr_trace[j].cycle, k,
-			cdr_trace[j].a, cdr_trace[j].b, cdr_trace[j].c);
-	}
-}
-
-int g_cdlog;   /* set from env PS1_CDLOG in the frontend */
-
 static void setIrq(u8 irq, int log_cmd)
 {
 	u8 old = cdr.IrqStat & cdr.IrqMask ? 1 : 0;
 	u8 new_ = irq & cdr.IrqMask ? 1 : 0;
-	int raised = ((old ^ new_) & new_) ? 1 : 0;
 
-	cdr_trace_add(3, irq, cdr.IrqMask, 0);
 	cdr.IrqStat = irq;
-	if (raised)
+	if ((old ^ new_) & new_)
 		psxHu32ref(0x1070) |= SWAP32((u32)0x4);
-
-	if (g_cdlog && irq) {
-		int i;
-		SysPrintf("[cdirq] cyc=%u cmd=%02x irq=%d mask=%x raise=%d resC=%d res:",
-			psxRegs.cycle, log_cmd, irq, cdr.IrqMask, raised, cdr.ResultC);
-		for (i = 0; i < cdr.ResultC && i < 8; i++)
-			SysPrintf(" %02x", cdr.Result[i]);
-		SysPrintf("\n");
-	}
 
 #ifdef CDR_LOG_CMD
 	if (cdr.IrqStat)
@@ -818,7 +776,6 @@ void cdrInterrupt(void) {
 	u16 Cmd;
 	int i;
 
-	cdr_trace_add(2, cdr.CmdInProgress, cdr.IrqStat, cdr.DriveState);
 	if (cdr.IrqStat) {
 		CDR_LOG_I("cmd %02x with irqstat %x\n",
 			cdr.CmdInProgress, cdr.IrqStat);
@@ -1167,7 +1124,6 @@ void cdrInterrupt(void) {
 			SetResultSize_(3);
 			cdr.Result[1] = itob(cdr.ResultTD[0]);
 			cdr.Result[2] = itob(cdr.ResultTD[1]);
-			cdr_trace_add(5, (unsigned char)cdr.Track, cdr.Result[1], cdr.Result[2]);
 			// no sector number
 			//cdr.Result[3] = itob(cdr.ResultTD[2]);
 			break;
@@ -1400,8 +1356,6 @@ static void cdrPrepCdda(s16 *buf, int samples)
 #endif
 }
 
-unsigned int xbox_cdack_cnt;
-
 static void cdrReadInterruptSetResult(unsigned char result)
 {
 	if (cdr.IrqStat) {
@@ -1566,10 +1520,6 @@ unsigned char cdrRead1(void) {
 		psxHu8(0x1801) = cdr.Result[cdr.ResultP & 0xf];
 	else
 		psxHu8(0x1801) = 0;
-	if (g_cdlog && cdr.ResultC >= 8)
-		SysPrintf("[cdrsp] cyc=%u read rsp[%u/%u]=%02x irqstat=%x\n",
-			psxRegs.cycle, cdr.ResultP & 0xf, cdr.ResultC,
-			psxHu8(0x1801), cdr.IrqStat);
 	cdr.ResultP++;
 	if (cdr.ResultP == cdr.ResultC)
 		cdr.ResultReady = 0;
@@ -1620,7 +1570,6 @@ void cdrWrite1(unsigned char rt) {
 			cdr.CmdInProgress = rt;
 	}
 
-	cdr_trace_add(1, rt, (unsigned char)cdr.CmdInProgress, cdr.ParamC > 0 ? cdr.Param[0] : 0xFF);
 	cdr.Cmd = rt;
 }
 
@@ -1646,21 +1595,16 @@ void cdrWrite2(unsigned char rt) {
 			cdr.Param[cdr.ParamC++] = rt;
 		return;
 	case 1: {
-		/* Interrupt-enable register write. The CD IRQ line is level-sensitive
-		 * (real HW / DuckStation: line = flag & enable), and the PSX irq
-		 * controller latches its rising edge into I_STAT.2. So if a response
-		 * is already latched in IrqStat and the game unmasks it here, we must
-		 * raise the CPU IRQ now. The old setIrq() re-eval was a no-op because
-		 * it computed the "old" visibility against the just-updated mask. */
+		/* Interrupt-enable register write (re-applied after core swap). The CD IRQ
+		 * line is level-sensitive (line = flag & enable) and the PSX irq controller
+		 * latches its rising edge into I_STAT.2. If a response is already latched in
+		 * IrqStat and the game unmasks it here, raise the CPU IRQ now. Upstream's
+		 * setIrq() re-eval is a no-op: it compares 'old' visibility against the
+		 * just-updated mask, so it never sees the rising edge -> BIOS CD-boot hang. */
 		u8 old_vis = cdr.IrqStat & cdr.IrqMask;
 		cdr.IrqMask = rt;
-		cdr_trace_add(3, cdr.IrqStat, cdr.IrqMask, 0);
 		if (!old_vis && (cdr.IrqStat & cdr.IrqMask))
 			psxHu32ref(0x1070) |= SWAP32((u32)0x4);
-		if (g_cdlog)
-			SysPrintf("[cdien] cyc=%u mask<-%02x irqstat=%02x vis %d->%d\n",
-				psxRegs.cycle, rt, cdr.IrqStat, !!old_vis,
-				!!(cdr.IrqStat & cdr.IrqMask));
 		return;
 	}
 	case 2:
@@ -1692,19 +1636,6 @@ void cdrWrite3(unsigned char rt) {
 	case 0:
 		break; // transfer
 	case 1:
-		cdr_trace_add(4, rt, cdr.IrqStat, 0);
-		{
-			extern unsigned int xbox_cdack_cnt;
-			if (psxRegs.ptrs.psxM) {
-				unsigned int *mm = (unsigned int *)psxRegs.ptrs.psxM;
-				if (mm[0xb1798 >> 2] != 0 && xbox_cdack_cnt < 120) {
-					xbox_cdack_cnt++;
-					SysPrintf("[cdack] pc=%08x rt=%02x irqstat=%02x cmd=%03x [1798]=%08x [179c]=%08x\n",
-						psxRegs.pc, rt, cdr.IrqStat, cdr.CmdInProgress,
-						mm[0xb1798 >> 2], mm[0xb179c >> 2]);
-				}
-			}
-		}
 		if (cdr.IrqStat & rt) {
 			u32 nextCycle = psxRegs.intCycle[PSXINT_CDR].sCycle
 				+ psxRegs.intCycle[PSXINT_CDR].cycle;

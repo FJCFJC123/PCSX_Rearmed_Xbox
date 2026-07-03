@@ -23,6 +23,7 @@ static LPDIRECTSOUND8       g_ds;
 static LPDIRECTSOUNDBUFFER  g_buf;
 static DWORD                g_write;       /* our running write offset */
 static int                  g_started;
+int                         g_sound_limit = 0;  /* 2x-state: throttle OFF (audio no longer paces; vsync gives 2x) */
 
 static int dsound_init(void)
 {
@@ -91,7 +92,7 @@ static void dsound_feed(void *data, int bytes)
 	 * won't lap the play cursor. This makes audio the master clock -> the
 	 * emulator runs at real-time (correct pitch, no overrun crunch). Bounded
 	 * spin so we never deadlock if playback stalls. */
-	for (spin = 0; g_started && spin < 1000; spin++) {
+	for (spin = 0; g_sound_limit && g_started && spin < 1000; spin++) {
 		DWORD buffered;
 		if (FAILED(IDirectSoundBuffer_GetCurrentPosition(g_buf, &play, NULL)))
 			break;

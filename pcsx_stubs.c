@@ -38,9 +38,13 @@ extern void *pcsx_alloc_code_buffer(unsigned int size);
 
 int lightrec_init_mmap(void)
 {
-	void *ram = xbox_fastmem_ram();
+#ifdef _XBOX
+	void *ram = xbox_fastmem_ram();            /* PTE-aliased window (true mirrors) */
 	if (!ram) { xbox_fastmem_init(); ram = xbox_fastmem_ram(); }
-	if (!ram) ram = malloc(0x800000);          /* fallback: non-aliased 8MB */
+#else
+	void *ram = NULL;   /* PC build: skip fast-mem mirror -> plain malloc RAM (Windows-safe); keeps the executable code buffer below */
+#endif
+	if (!ram) ram = malloc(0x800000);          /* non-aliased 8MB */
 	if (!ram) return -1;
 
 	psxRegs.ptrs.psxM = (u8 *)ram;             /* RAM + 4x mirror window */
@@ -152,6 +156,43 @@ unsigned int xbox_loop_code[7];
 unsigned int xbox_t1_mode, xbox_t1_rate, xbox_t1_targ;
 unsigned int xbox_t2_mode, xbox_t2_rate, xbox_t2_targ;
 extern void xbox_frame_limit(void);  /* xbox_frametime.c: wall-clock master clock */
-void EmuUpdate(void)                  { xbox_frame_limit(); } /* per-vsync: pace to realtime */
+unsigned g_dbg_gpusr_rd, g_dbg_last_rdpc;   /* spin probe: GPUSTAT reads/interval + last read PC */
+#ifdef _XBOX
+void EmuUpdate(void) { xbox_frame_limit(); }  /* per-vsync: wall-clock pace; Execute() runs forever */
+#else
+void EmuUpdate(void) {   /* libretro model: yield Execute() each emulated vblank; frontend re-enters + paces */
+	{ static unsigned n;
+	  if ((++n & 15) == 0) {
+		SysPrintf("[spin] gpusr=%u lastpc=%08x (per 16 vbl)\n", g_dbg_gpusr_rd, g_dbg_last_rdpc);
+		g_dbg_gpusr_rd = 0;
+	  } }
+	psxRegs.stop = 1;
+}
+#endif
 void spuUpdate(void)                  { }
 void spuDelayedIrq(void)              { }
+
+/* ---- Core-Update swap: debug/instrumentation symbols formerly defined in our
+ * locally-patched libpcsxcore (cdrom.c/psxcounters.c/psxdma.c). The pure
+ * upstream core does not provide them, so the PC/Xbox frontend + GPU glue that
+ * reference them would fail to link. Stubbed INACTIVE here; re-add the real
+ * instrumentation into the new core later if these debug paths are wanted.
+ *   - cdr_trace_dump : CD command ring-buffer dump (was cdrom.c)
+ *   - g_cdlog        : env PS1_CDLOG debug-log flag (was cdrom.c)
+ *   - xbox_irq_seen  : OR of counter IRQs raised (was psxcounters.c)
+ *   - gpu_chain_busy : GPU DMA-chain in-flight flag (was psxdma.c); 0 = idle, so
+ *                      the xbox glue's chain-defer path stays disabled. */
+void cdr_trace_dump(void) { }
+int g_cdlog;
+unsigned int xbox_irq_seen;
+int gpu_chain_busy;
+/*   - gteSetWidescreen : 16:9 GTE horizontal-FOV scale (was our gte.c patch);
+ *                        inactive until the widescreen work is re-ported. The
+ *                        display-side Stretch aspect still works (xbox_dx8_set_aspect). */
+void gteSetWidescreen(int on) { (void)on; }
+
+/* TEMP: Ape Escape VPS/cadence probe. Our fork added this accessor in r3000a.c;
+ * the pure upstream r3000a.c lacks it, so define it here (psxRegs visible via r3000a.h). */
+unsigned psx_dbg_cycle(void) { return psxRegs.cycle; }
+unsigned psx_dbg_timer1(void) { return psxRcntRcount1(); }   /* Ape Escape probe: Timer1 (HSync) count */
+unsigned psx_dbg_gvar(unsigned a) { return psxRegs.ptrs.psxM ? *(unsigned *)(psxRegs.ptrs.psxM + (a & 0x1fffff)) : 0; }

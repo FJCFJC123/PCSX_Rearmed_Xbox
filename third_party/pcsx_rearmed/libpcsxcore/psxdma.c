@@ -24,11 +24,6 @@
 #include "psxdma.h"
 #include "gpu.h"
 
-/* set while a SLOW-walked GPU DMA chain is still mid-frame; the DX8 vout defers its
- * present until this clears so it never flips a half-drawn single backbuffer (flicker).
- * Fast-path games never set it (do_walking==0) -> zero effect on them. */
-int gpu_chain_busy;
-
 #ifndef min
 #define min(a, b) ((b) < (a) ? (b) : (a))
 #endif
@@ -209,7 +204,6 @@ void psxDma2(u32 madr, u32 bcr, u32 chcr) { // GPU
 					madr_next_p, &cycles_last_cmd);
 
 			HW_DMA2_MADR = SWAPu32(madr_next);
-			gpu_chain_busy = (do_walking && !(madr_next & 0x800000)) ? 1 : 0;
 
 			// timing hack with some lame heuristics
 			if (Config.gpu_timing_override && (do_walking || cycles_sum > 64)
@@ -245,14 +239,12 @@ void gpuInterrupt() {
 		}
 		while (cycles_sum <= 0 && !(madr_next & 0x800000));
 		HW_DMA2_MADR = SWAPu32(madr_next);
-		gpu_chain_busy = (madr_next & 0x800000) ? 0 : 1;   /* 0 = chain reached terminator (frame complete) */
 		psxRegs.gpuIdleAfter = psxRegs.cycle + cycles_sum + cycles_last_cmd;
 		set_event(PSXINT_GPUDMA, cycles_sum);
 		//printf("%u dma2cn: %6d,%4d %08x\n", psxRegs.cycle, cycles_sum,
 		//  cycles_last_cmd, HW_DMA2_MADR);
 		return;
 	}
-	gpu_chain_busy = 0;
 	if (HW_DMA2_CHCR & SWAP32(0x01000000))
 	{
 		HW_DMA2_CHCR &= SWAP32(~0x01000000);

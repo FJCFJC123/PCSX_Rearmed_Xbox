@@ -431,6 +431,8 @@ int main(int argc, char **argv)
 	g_biostrace = getenv("PS1_BIOSTRACE") ? 1 : 0;
 	Config.Cpu = getenv("PS1_INTERP") ? CPU_INTERPRETER : CPU_DYNAREC;
 	{ const char *cm = getenv("PS1_CYCMULT"); Config.cycle_multiplier = cm ? atoi(cm) : 100; }
+	Config.icache_emulation = getenv("PS1_NOICACHE") ? 0 : 1;   /* R3000 I-cache: RetroArch runs it ON; we defaulted OFF (fetch cycles undercounted) */
+	Config.DisableStalls    = 0;                                 /* stalls ON (RetroArch nostalls=disabled) */
 	{ const char *pg = getenv("PS1_PGXP"); pgxp_set_mode(pg ? atoi(pg) : 0); }  /* anti-wobble */
 	printf("cycle_multiplier=%d\n", Config.cycle_multiplier);
 	printf("CPU mode: %s\n", Config.Cpu == CPU_INTERPRETER ? "INTERPRETER" : "DYNAREC");
@@ -499,8 +501,35 @@ int main(int argc, char **argv)
 		       Config.Mcd1, McdDisable[0], McdDisable[1]);
 	}
 
-	psxRegs.stop = 0;
-	psxCpu->Execute(&psxRegs);
+	/* libretro-style drive: EmuUpdate() sets psxRegs.stop each emulated vblank so
+	 * Execute() returns per vblank; we pace to real-time here (absolute-time, no
+	 * drift), decoupled from the game's flip rate -- mirrors retro_run + the
+	 * frontend limiter. Replaces the single continuous Execute() (unpaced burst). */
+	{
+		LARGE_INTEGER qfreq, qt0, qnow;
+		unsigned long long vbl = 0;
+		int nolimit = getenv("PS1_NOLIMIT") ? 1 : 0;   /* free-spin: no real-time pace */
+		QueryPerformanceFrequency(&qfreq);
+		QueryPerformanceCounter(&qt0);
+		while (!g_quit) {
+			psxRegs.stop = 0;
+			psxCpu->Execute(&psxRegs);        /* runs ~one emulated vblank */
+			vbl++;
+			xbox_frame_limit();               /* pump Win32 messages (PC) */
+			if (!nolimit) {
+				double tgt = (double)vbl / 60.0;   /* NTSC 60 vblanks/sec */
+				double el;
+				QueryPerformanceCounter(&qnow);
+				el = (double)(qnow.QuadPart - qt0.QuadPart) / (double)qfreq.QuadPart;
+				if (el > tgt + 0.25) { qt0 = qnow; vbl = 0; }   /* fell far behind -> resync */
+				else while (el < tgt) {
+					if (tgt - el > 0.002) Sleep(1);
+					QueryPerformanceCounter(&qnow);
+					el = (double)(qnow.QuadPart - qt0.QuadPart) / (double)qfreq.QuadPart;
+				}
+			}
+		}
+	}
 
 	printf("Execute returned (quit).\n");
 	return 0;

@@ -28,7 +28,6 @@
 #include "gpu.h"
 #include "../include/compiler_features.h"
 
-
 void psxHwReset() {
 	memset(psxRegs.ptrs.psxH, 0, 0x10000);
 
@@ -54,8 +53,11 @@ void psxHwWriteImask(u32 value)
 	u32 stat = psxHu16(0x1070);
 	psxHu16ref(0x1074) = SWAPu16(value);
 	if (stat & value) {
-		//if ((psxRegs.CP0.n.SR & 0x401) == 0x401)
-		//	log_unhandled("irq on unmask @%08x\n", psxRegs.pc);
+#if 0
+		if ((psxRegs.CP0.n.SR & 0x401) == 0x401)
+			log_unhandled("%u irq on unmask @%08x ra=%08x\n",
+				      psxRegs.cycle, psxRegs.pc, psxRegs.GPR.n.ra);
+#endif
 		set_event(PSXINT_NEWDRC_CHECK, 1);
 	}
 	psxRegs.CP0.n.Cause &= ~0x400;
@@ -156,11 +158,10 @@ u32 psxHwReadGpuSR(void)
 
 u32 sio1ReadStat16(void)
 {
-	// Match DuckStation's SIO1 reset status: TXRDY(0) | TXDONE(2) | DSR(7) | CTS(8).
-	// The old 0xa0 set bit5 (0x20, RXBADSTOPBIT) which falls in the game's `& 0x38`
-	// poll test (Test Drive Off-Road) and routed it into the serial RX-read/pending
-	// path that never completes (no SIO1 device) -> boot hang. 0x185 has no 0x38
-	// bits, so the game takes the no-device path and proceeds (matches DuckStation).
+	// Re-applied after core swap (reverted to upstream 0xa0): 0xa0 sets bit5
+	// (0x20, RXBADSTOPBIT) which falls in games' SIO1 `& 0x38` poll and routes
+	// the never-completing serial RX path (no SIO1 device) -> boot hang. 0x185
+	// has no 0x38 bits, so the no-device path is taken (matches DuckStation).
 	return 0x185;
 }
 
@@ -285,7 +286,7 @@ u32 psxHwRead32(u32 add) {
 	case 0x1124: hard = psxRcntRmode(2); break;
 	case 0x1128: hard = psxRcntRtarget(2); break;
 	case 0x1810: hard = GPU_readData(); break;
-	case 0x1814: hard = psxHwReadGpuSR(); break;
+	case 0x1814: { extern unsigned g_dbg_gpusr_rd, g_dbg_last_rdpc; g_dbg_gpusr_rd++; g_dbg_last_rdpc = psxRegs.pc; } hard = psxHwReadGpuSR(); break;
 	case 0x1820: hard = mdecRead0(); break;
 	case 0x1824: hard = mdecRead1(); break;
 
@@ -337,9 +338,6 @@ void psxHwWrite8(u32 add, u32 value) {
 }
 
 void psxHwWrite16(u32 add, u32 value) {
-	{ extern int g_cdlog; unsigned a = add & 0xfffe;
-	  if (g_cdlog && a >= 0x1050 && a <= 0x105e)
-	    SysPrintf("[sio1] w16 %04x <- %04x @pc=%08x\n", add & 0xffff, value & 0xffff, psxRegs.pc); }
 	switch (add & 0xffff) {
 	case 0x1040: sioWrite8(value); return;
 	case 0x1044: sioWriteStat16(value); return;
