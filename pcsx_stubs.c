@@ -156,18 +156,11 @@ unsigned int xbox_loop_code[7];
 unsigned int xbox_t1_mode, xbox_t1_rate, xbox_t1_targ;
 unsigned int xbox_t2_mode, xbox_t2_rate, xbox_t2_targ;
 extern void xbox_frame_limit(void);  /* xbox_frametime.c: wall-clock master clock */
-unsigned g_dbg_gpusr_rd, g_dbg_last_rdpc;   /* spin probe: GPUSTAT reads/interval + last read PC */
 #ifdef _XBOX
 void EmuUpdate(void) { xbox_frame_limit(); }  /* per-vsync: wall-clock pace; Execute() runs forever */
 #else
-void EmuUpdate(void) {   /* libretro model: yield Execute() each emulated vblank; frontend re-enters + paces */
-	{ static unsigned n;
-	  if ((++n & 15) == 0) {
-		SysPrintf("[spin] gpusr=%u lastpc=%08x (per 16 vbl)\n", g_dbg_gpusr_rd, g_dbg_last_rdpc);
-		g_dbg_gpusr_rd = 0;
-	  } }
-	psxRegs.stop = 1;
-}
+/* libretro model: yield Execute() each emulated vblank; frontend re-enters + paces */
+void EmuUpdate(void) { psxRegs.stop = 1; }
 #endif
 void spuUpdate(void)                  { }
 void spuDelayedIrq(void)              { }
@@ -191,8 +184,7 @@ int gpu_chain_busy;
  *                        display-side Stretch aspect still works (xbox_dx8_set_aspect). */
 void gteSetWidescreen(int on) { (void)on; }
 
-/* TEMP: Ape Escape VPS/cadence probe. Our fork added this accessor in r3000a.c;
- * the pure upstream r3000a.c lacks it, so define it here (psxRegs visible via r3000a.h). */
+/* Emulated-cycle accessor for the FPS/VPS/speed readout (pc_gpu_d3d9.cpp). Our
+ * fork added this in r3000a.c; the pure upstream r3000a.c lacks it, so it lives
+ * here (psxRegs visible via r3000a.h). */
 unsigned psx_dbg_cycle(void) { return psxRegs.cycle; }
-unsigned psx_dbg_timer1(void) { return psxRcntRcount1(); }   /* Ape Escape probe: Timer1 (HSync) count */
-unsigned psx_dbg_gvar(unsigned a) { return psxRegs.ptrs.psxM ? *(unsigned *)(psxRegs.ptrs.psxM + (a & 0x1fffff)) : 0; }

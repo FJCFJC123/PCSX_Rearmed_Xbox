@@ -1265,15 +1265,6 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	}
 #ifdef PC_DX8
 	{
-		/* [N] Ape Escape catch-up probe: emulated cycles + Timer1 + step-count N per render */
-		{
-			extern unsigned psx_dbg_cycle(void), psx_dbg_timer1(void), psx_dbg_gvar(unsigned);
-			static unsigned lc, lt;
-			unsigned c = psx_dbg_cycle(), t = psx_dbg_timer1();
-			printf("[N] dcyc=%u dt1=%u N=%u stat=%08x\n", c - lc, t - lt, psx_dbg_gvar(0x800a8a20u), gpu->status);
-			fflush(stdout);
-			lc = c; lt = t;
-		}
 		/* log every DISPLAY-MODE change always (catches the transient disc screen
 		 * without a keypress); the F11 toggle adds the per-frame firehose. status
 		 * carries the interlace bit -> tells us if the disc screen is 480i. */

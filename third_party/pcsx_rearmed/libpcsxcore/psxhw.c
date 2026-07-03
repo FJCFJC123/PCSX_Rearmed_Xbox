@@ -286,7 +286,7 @@ u32 psxHwRead32(u32 add) {
 	case 0x1124: hard = psxRcntRmode(2); break;
 	case 0x1128: hard = psxRcntRtarget(2); break;
 	case 0x1810: hard = GPU_readData(); break;
-	case 0x1814: { extern unsigned g_dbg_gpusr_rd, g_dbg_last_rdpc; g_dbg_gpusr_rd++; g_dbg_last_rdpc = psxRegs.pc; } hard = psxHwReadGpuSR(); break;
+	case 0x1814: hard = psxHwReadGpuSR(); break;
 	case 0x1820: hard = mdecRead0(); break;
 	case 0x1824: hard = mdecRead1(); break;
 

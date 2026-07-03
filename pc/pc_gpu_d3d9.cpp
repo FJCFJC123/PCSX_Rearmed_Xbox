@@ -1251,7 +1251,6 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	      double speed = ((double)(unsigned)(cyc - g_fps_cyc0) / (dms / 1000.0)) / 33868800.0;
 	      g_fps_value = (g_fps_frames * 1000u) / dms;
 	      g_vps_value = (unsigned)(speed * 60.0 + 0.5);   /* emulated vblanks/sec; 60=1x, 120=2x */
-	      printf("[rate] FPS=%u VPS=%u speed=%.2fx\n", g_fps_value, g_vps_value, speed); fflush(stdout);
 	      g_fps_frames = 0; g_fps_t0 = tnow; g_fps_cyc0 = cyc; } }
 
 	if (g_overlay_on) draw_overlay(flush);
