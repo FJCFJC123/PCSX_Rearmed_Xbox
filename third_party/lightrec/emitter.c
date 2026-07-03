@@ -30,6 +30,8 @@ static void rec_cp2_do_mtc2(struct lightrec_cstate *state,
 static void rec_cp2_do_mfc2(struct lightrec_cstate *state,
 			    const struct block *block, u16 offset,
 			    u8 reg, u8 out_reg);
+static void emit_pgxp_hook(struct lightrec_cstate *state,
+			   const struct block *block, u16 offset);   /* PGXP Full mode */
 
 static void
 lightrec_jump_to_fn(jit_state_t *_jit, void (*fn)(void))
@@ -473,6 +475,8 @@ static void rec_alu_imm(struct lightrec_cstate *state, const struct block *block
 
 	lightrec_free_reg(reg_cache, rs);
 	lightrec_free_reg(reg_cache, rt);
+
+	emit_pgxp_hook(state, block, offset);   /* ADDIU etc. (no-op unless taint-flagged) */
 }
 
 static void rec_alu_special(struct lightrec_cstate *state, const struct block *block,
@@ -495,6 +499,8 @@ static void rec_alu_special(struct lightrec_cstate *state, const struct block *b
 	lightrec_free_reg(reg_cache, rs);
 	lightrec_free_reg(reg_cache, rt);
 	lightrec_free_reg(reg_cache, rd);
+
+	emit_pgxp_hook(state, block, offset);   /* ADD/ADDU etc. (no-op unless taint-flagged) */
 }
 
 static void rec_alu_shiftv(struct lightrec_cstate *state, const struct block *block,
@@ -1623,6 +1629,32 @@ static void rec_store_direct(struct lightrec_cstate *cstate, const struct block 
 	lightrec_free_reg(reg_cache, tmp2);
 }
 
+/* PGXP (Memory/Full mode): after a hooked op, hand the opcode to the C tracker.
+ * Operands are read from the register file, so clean the source GPRs first;
+ * CP2 regs already live in state->regs. */
+static void emit_pgxp_hook(struct lightrec_cstate *state,
+			   const struct block *block, u16 offset)
+{
+	const struct opcode *o = &block->opcode_list[offset];
+	union code c = o->c;
+	u8 lvl = state->state->pgxp_level;
+	_Bool cop2 = (c.i.op == OP_SWC2 || c.i.op == OP_LWC2);   /* GTE<->RAM (Memory) */
+	_Bool tainted = (o->flags & LIGHTREC_PGXP_TAINT) != 0;   /* taint pass (Full)  */
+
+	/* MEMORY (level 2) hooks only the rare COP2 mem ops. FULL (level 3) additionally
+	 * hooks whatever the taint pass flagged -- the SW/ALU/MFC2/MOV that actually
+	 * carry a vertex value -- so the flood of untainted ops stay free. */
+	if (!((lvl >= 2 && cop2) || (lvl >= 3 && tainted)))
+		return;
+
+	/* the wrapper reads operands from the register file -> clean the source GPRs
+	 * (rs always; rt for non-COP2 ops). COP2 source regs already live in state->regs. */
+	lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rs, false);
+	if (!cop2)
+		lightrec_clean_reg_if_loaded(state->reg_cache, block->_jit, c.i.rt, false);
+	call_to_c_wrapper(state, block, c.opcode, C_WRAPPER_PGXP);
+}
+
 static void rec_store(struct lightrec_cstate *state,
 		      const struct block *block, u16 offset,
 		      jit_code_t code, jit_code_t swap_code)
@@ -1673,6 +1705,8 @@ static void rec_store(struct lightrec_cstate *state,
 
 	if (is_swc2)
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
+
+	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_SB(struct lightrec_cstate *state,
@@ -2002,6 +2036,8 @@ static void rec_load(struct lightrec_cstate *state, const struct block *block,
 		rec_cp2_do_mtc2(state, block, offset, op->i.rt, REG_TEMP);
 		lightrec_discard_reg_if_loaded(state->reg_cache, REG_TEMP);
 	}
+
+	emit_pgxp_hook(state, block, offset);
 }
 
 static void rec_LB(struct lightrec_cstate *state, const struct block *block, u16 offset)
@@ -2401,6 +2437,8 @@ static void rec_cp2_basic_MFC2(struct lightrec_cstate *state,
 	const union code c = block->opcode_list[offset].c;
 
 	rec_cp2_do_mfc2(state, block, offset, c.r.rd, c.r.rt);
+
+	emit_pgxp_hook(state, block, offset);   /* MFC2 seeds GPR taint (Full) */
 }
 
 static void rec_cp2_basic_CFC2(struct lightrec_cstate *state,
@@ -2690,6 +2728,8 @@ static void rec_meta_MOV(struct lightrec_cstate *state,
 
 		lightrec_free_reg(reg_cache, rd);
 	}
+
+	emit_pgxp_hook(state, block, offset);   /* MOV propagates GPR taint (Full) */
 }
 
 static void rec_meta_EXTC_EXTS(struct lightrec_cstate *state,

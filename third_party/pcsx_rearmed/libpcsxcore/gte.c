@@ -29,6 +29,12 @@
 #include "../include/compiler_features.h"
 #include "../include/arm_features.h"
 
+/* Widescreen horizontal FOV scale (see gte.h). Numerator over a fixed
+ * denominator of 4; default 4 == 1.0 (identity, applied as *4>>2 which is exact
+ * for the multiple-of-4 product). 3 == 3/4 -> 16:9 FOV. */
+int gte_x_num = 4;
+void gteSetWidescreen(int on) { gte_x_num = on ? 3 : 4; }
+
 #ifndef GTE_LOG
 #define GTE_LOG(...)
 #endif
@@ -593,7 +599,11 @@ static inline force_inline void gteRTPS(psxCP2Regs *regs, int shift, int lm)
 	gteSXY0 = gteSXY1;
 	gteSXY1 = gteSXY2;
 
-	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + (s64)gteIR1 * quotient) >> 16);
+	/* X offset-from-center scaled by gte_x_num/4 for widescreen FOV (16:9 = 3/4,
+	 * off = 4/4 identity). >>2 instead of /4: the product is a multiple of 4 only
+	 * for the identity case, but a 1-LSB truncation on the widescreen path is well
+	 * below sub-pixel and matched by the PGXP producer's float scale. */
+	gteSX2 = limG1(&flags, mac0flags(&flags, gteOFX + ((s64)gteIR1 * quotient * gte_x_num >> 2)) >> 16);
 	gteSY2 = limG2(&flags, mac0flags(&flags, gteOFY + (s64)gteIR2 * quotient) >> 16);
 
 	gteMAC0 = mac0 = mac0flags(&flags, gteDQB + (s64)gteDQA * quotient);
@@ -629,7 +639,7 @@ static inline force_inline void gteRTPT(psxCP2Regs *regs, int shift, int lm)
 		sz3 = limD(&flags, sz3);
 		quotient = divide(&flags, h, sz3);
 		fSZ(v) = sz3;
-		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + (s64)ir1 * quotient) >> 16);
+		fSX(v) = limG1(&flags, mac0flags(&flags, gteOFX + ((s64)ir1 * quotient * gte_x_num >> 2)) >> 16);   /* widescreen X scale */
 		fSY(v) = limG2(&flags, mac0flags(&flags, gteOFY + (s64)ir2 * quotient) >> 16);
 	}
 

@@ -179,10 +179,6 @@ void cdr_trace_dump(void) { }
 int g_cdlog;
 unsigned int xbox_irq_seen;
 int gpu_chain_busy;
-/*   - gteSetWidescreen : 16:9 GTE horizontal-FOV scale (was our gte.c patch);
- *                        inactive until the widescreen work is re-ported. The
- *                        display-side Stretch aspect still works (xbox_dx8_set_aspect). */
-void gteSetWidescreen(int on) { (void)on; }
 
 /* Emulated-cycle accessor for the FPS/VPS/speed readout (pc_gpu_d3d9.cpp). Our
  * fork added this in r3000a.c; the pure upstream r3000a.c lacks it, so it lives
