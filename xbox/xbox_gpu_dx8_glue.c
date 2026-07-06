@@ -834,6 +834,7 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 	 * as texture-cache source. This is a GEOMETRIC routing (does the write touch the
 	 * scanout rect?), not a 2D-vs-3D guess -> no feed switch, no stale-VRAM bleed. */
 	if (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
+	    !(gpu.status & PSX_GPU_STATUS_RGB24) &&   /* 24-bit FMV: handled wholesale in vout_update, not per-write (this path reads BGR555 -> garbage) */
 	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
 	    y < g_disp_y + g_disp_h && y2 > g_disp_y) {
 		static unsigned short bg2[1024 * 512];
@@ -1237,6 +1238,27 @@ void vout_set_config(const struct rearmed_cbs *cbs) { (void)cbs; }
  * eats the loader's own caption text). */
 #define VRAM_STALE_CLEAR_DIV 10   /* clear bottom h/10 (~24 of 240) of the front buffer */
 
+/* 24-bit (RGB24) display -> A1R5G5B5 staging. PS1 FMV playback (MDEC video) switches the display
+ * into 24-bit true colour: the framebuffer is packed 3 bytes/pixel (R,G,B), so it can't be read as
+ * 16-bit BGR555 words (the whole renderer is 16bpp) -- that was why RGB24 frames were skipped (black
+ * FMVs). Here we unpack the displayed region byte-wise into A1R5G5B5 so the existing 2D blit can show
+ * it. src_x is a VRAM word coord -> byte start = src_x*2; each VRAM row is 1024 words = 2048 bytes. */
+static unsigned short g_fmv24[1024 * 512];   /* one FMV frame, A1R5G5B5 */
+static void fmv24_unpack(const struct psx_gpu *g, int src_x, int src_y, int w, int h)
+{
+	const unsigned char *vram8 = (const unsigned char *)g->vram;
+	int px, py;
+	if (!vram8) return;
+	for (py = 0; py < h; py++) {
+		const unsigned char *s = vram8 + ((src_y + py) & 511) * 2048 + src_x * 2;
+		unsigned short *d = g_fmv24 + py * w;
+		for (px = 0; px < w; px++) {
+			unsigned R = s[px * 3 + 0], G = s[px * 3 + 1], B = s[px * 3 + 2];   /* PS1 24-bit: R,G,B bytes */
+			d[px] = (unsigned short)(0x8000 | ((R >> 3) << 10) | ((G >> 3) << 5) | (B >> 3));   /* -> A1R5G5B5 */
+		}
+	}
+}
+
 int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 {
 	int w = gpu->screen.w, h = gpu->screen.h;
@@ -1298,7 +1320,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 #endif
 	/* (RT alias removed: gpu.vram is plain cached heap now; geometry draws straight to
 	 * the backbuffer and uploaded 2D images are blitted onto it -- no NV2A alias.) */
-	if (gpu->status & PSX_GPU_STATUS_RGB24) return 0;
+	int is_fmv = (gpu->status & PSX_GPU_STATUS_RGB24) != 0;   /* 24-bit true-colour = MDEC FMV */
 	if (w <= 0 || h <= 0) return 0;
 	/* Defer the flip while a SLOW-walked GPU DMA chain is still mid-frame: our single
 	 * persistent backbuffer would otherwise present a just-cleared / half-drawn frame
@@ -1414,6 +1436,21 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 #endif
 	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = g_pal_binds = 0;
 	g_frame_lru0 = g_lru_clock;   /* next frame's palettes get lru > this -> in-frame eviction guard */
+	/* 24-bit FMV: unpack the displayed RGB24 region and hand it to the backend to present as a
+	 * fullscreen image, BYPASSING the band double-buffer (FMVs are pure framebuffer; the band
+	 * present would show the wrong/empty band -> black). Registered before present; present draws
+	 * it straight to the backbuffer. w is the pixel width; 24-bit data is w*3 bytes/line. */
+	if (is_fmv) {
+		/* 24-bit displays 2/3 as many pixels as gpulib's 15-bit width (each pixel is 1.5 VRAM
+		 * words), so the true pixel width = w*2/3. Reading the full w over-reads into the live
+		 * MDEC-decode region -> flickering garbage strip on the right. */
+		int fw = w * 2 / 3, fh = h;
+		if (fw > 1024) fw = 1024;
+		if (fh > 512)  fh = 512;
+		fmv24_unpack(gpu, src_x, src_y, fw, fh);
+		{ extern void xbox_dx8_set_fmv(const unsigned short *, int, int);
+		  xbox_dx8_set_fmv(g_fmv24, fw, fh); }
+	}
 	xbox_dx8_present(src_x, src_y, w, h);   /* present this frame, open the next */
 	return 1;
 }
