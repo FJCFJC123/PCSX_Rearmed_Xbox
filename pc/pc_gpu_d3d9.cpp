@@ -1257,6 +1257,11 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
 	if (g_bb_dump_pending) { g_bb_dump_pending = 0; do_dump_backbuffer(); }   /* capture the flushed frame */
 	if (g_bb_roll > 0) { g_bb_roll--; do_dump_backbuffer(); }   /* F6 roll-capture: dump every frame */
+	/* DIAG: PS1_AUTOCAP=N -> dump the backbuffer every N presents, unattended (no F-keys).
+	 * Maps a whole boot sequence visually (loading-screen investigations). */
+	{ static int autocap = -1, acfr;
+	  if (autocap < 0) { const char *e = getenv("PS1_AUTOCAP"); autocap = e ? atoi(e) : 0; }
+	  if (autocap > 0 && ++acfr >= autocap) { acfr = 0; do_dump_backbuffer(); } }
 	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
 	begin_frame();
 }

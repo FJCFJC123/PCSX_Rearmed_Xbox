@@ -90,6 +90,9 @@ static int   g_py_off = 0;               /* letterbox Y offset (16:9 on a 4:3 ba
 static int   g_img_w_px = 640, g_img_h_px = 480; /* output image area (pixels) */
 static int   g_ox = 0,    g_oy = 0;      /* visible-region origin in VRAM (display) */
 static int   g_crop = 0;                 /* overscan crop (screen-relative rows hidden top & bottom) */
+/* overscan crop divisor -- defined here (not just above vout_update) so the display-blit in
+ * renderer_update_caches, earlier in the file, can derive the same per-frame crop. */
+#define OVERSCAN_CROP_DIV 18   /* crop h/18 lines top & bottom (~13 of 240) */
 static int   g_draw_x = 0, g_draw_y = 0; /* GP0(E3) drawing-area top-left = the buffer
                                           * being DRAWN. Geometry is positioned relative
                                           * to this, not the display origin -- else
@@ -813,14 +816,40 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 		int iy1 = y2 < g_disp_y + g_disp_h ? y2 : g_disp_y + g_disp_h;
 		int sw = ix1 - ix0, sh = iy1 - iy0, row, col;
 		if (sw > 0 && sh > 0) {
-			int dx  = (ix0 - g_ox) * g_img_w_px / g_scr_w + g_px_off; /* VRAM -> screen (geometry's map) */
-			int dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
-			int dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
-			int dy2 = (iy1 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+			/* SCALE from THIS FRAME's live display mode (gpu.screen), not the g_ox/g_scr_*
+			 * cache -- vout_update refreshes that cache only AFTER the command list, so a game
+			 * that switches mode and uploads its loader image in the SAME frame would blit at
+			 * the PREVIOUS mode's scale (Test Drive legal screen: 320x240 mapped 1x -> top-left
+			 * quadrant). ORIGIN from the write's own buffer base (disp_base_of), like the fill
+			 * and E5 handlers, so it stays band-correct under double-buffering. Local vars only:
+			 * the flip path's globals are untouched. PS1_STALEBLIT=1 reverts for A/B. */
+			int lsw = gpu.screen.w, lsh = gpu.screen.h;
+			int lcrop = lsh / OVERSCAN_CROP_DIV; if (lcrop * 2 >= lsh) lcrop = 0;
+			int lscr_w = lsw, lscr_h = lsh - 2 * lcrop;
+			int bx = disp_base_of(g_base_x, g_nbase_x, ix0);
+			int by = disp_base_of(g_base_y, g_nbase_y, iy0);
+			int dx, dy, dx2, dy2;
 #ifdef PC_DX8
-				printf("[feed]   BLIT src=(%d,%d %dx%d) -> dst=(%d,%d %dx%d)  ox=%d oy=%d scr=%dx%d img=%dx%d off=(%d,%d)\n",
+			static int stale = -1;
+			if (stale < 0) { const char *e = getenv("PS1_STALEBLIT"); stale = (e && *e == '1') ? 1 : 0; }
+#else
+			int stale = 0;
+#endif
+			if (stale || lscr_w <= 0 || lscr_h <= 0) {   /* old cached mapping (A/B / safety) */
+				dx  = (ix0 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
+				dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+				dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
+				dy2 = (iy1 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+			} else {                                     /* live per-frame mapping (the fix) */
+				dx  = (ix0 - bx)          * g_img_w_px / lscr_w + g_px_off;
+				dy  = (iy0 - by - lcrop)  * g_img_h_px / lscr_h + g_py_off;
+				dx2 = (ix1 - bx)          * g_img_w_px / lscr_w + g_px_off;
+				dy2 = (iy1 - by - lcrop)  * g_img_h_px / lscr_h + g_py_off;
+			}
+#ifdef PC_DX8
+				printf("[feed]   BLIT src=(%d,%d %dx%d) -> dst=(%d,%d %dx%d)  base=(%d,%d) livescr=%dx%d stale=%d cachescr=%dx%d img=%dx%d off=(%d,%d)\n",
 				       ix0, iy0, sw, sh, dx, dy, dx2 - dx, dy2 - dy,
-				       g_ox, g_oy, g_scr_w, g_scr_h, g_img_w_px, g_img_h_px, g_px_off, g_py_off);
+				       bx, by, lscr_w, lscr_h, stale, g_scr_w, g_scr_h, g_img_w_px, g_img_h_px, g_px_off, g_py_off);
 				fflush(stdout);
 #endif
 			if (sw > 1024) sw = 1024;
@@ -1123,8 +1152,8 @@ void vout_set_config(const struct rearmed_cbs *cbs) { (void)cbs; }
 /* Spyro (like most PS1 games) culls whole sky/ground polys in the CRT overscan
  * margin -- rows a TV hid. Showing the full framebuffer razor-sharp exposes that
  * culling seam as polys popping at the top/bottom edge. Crop the overscan margin
- * (zoom the picture slightly) to push the seam off-screen, like a CRT did. */
-#define OVERSCAN_CROP_DIV 18   /* crop h/18 lines top & bottom (~13 of 240) */
+ * (zoom the picture slightly) to push the seam off-screen, like a CRT did.
+ * (OVERSCAN_CROP_DIV is defined up top now -- shared with the display-blit.) */
 /* 2D loaders leave the old Insomniac credits in the bottom of the reused front
  * buffer; clear that bottom band (h/N) directly so it can't bleed through. Tune:
  * smaller divisor = clear MORE (if www still peeks), larger = clear LESS (if it
