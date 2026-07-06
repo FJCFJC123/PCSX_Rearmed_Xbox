@@ -930,6 +930,33 @@ static void quad_rect(int x, int y, int w, int h, unsigned long argb)
 	xbox_dx8_draw_tris(q, 2, g_cur_blend);
 }
 
+/* Recompute the PS1->screen SCALE from a display mode (w,h). Called at the START of the
+ * command list from the LIVE gpu.screen, so geometry (tx/ty), fills (GP0 0x02), and the 2D
+ * blit all render at THIS frame's mode. vout_update set these only at flip -- one step too
+ * late -- so a game that switches display mode and draws in the SAME frame (Test Drive legal
+ * screen: 640->320) rendered at the previous mode's half-scale (top-left quadrant). The flip
+ * calls this too, sharing one stable_h jitter-hold so both agree. Updates ONLY the scale
+ * globals; the display ORIGIN (g_ox/g_oy/g_disp_*) stays owned by the flip. Returns held h. */
+static int refresh_scale(int w, int h)
+{
+	static int stable_h;   /* shared by the cmd-list refresh and the flip */
+	int crop;
+	if (w <= 0 || h <= 0) return h;
+	/* hold h steady across small 480i/loader jitter (<=32px) so alternate frames fuse; a real
+	 * resolution change (>32px) re-baselines. (Same rule the flip used inline before.) */
+	{ int dh = h - stable_h; if (dh < 0) dh = -dh;
+	  if (stable_h == 0 || dh > 32) stable_h = h;
+	  h = stable_h; }
+	crop = h / OVERSCAN_CROP_DIV; if (crop * 2 >= h) crop = 0;
+	if (h - 2 * crop <= 0) return h;   /* degenerate mode: leave scale as-is */
+	g_crop = crop;
+	g_img_w_px = xbox_dx8_img_w(); g_img_h_px = xbox_dx8_img_h();
+	g_px_off = xbox_dx8_img_x();   g_py_off = xbox_dx8_img_y();
+	g_sx = (float)g_img_w_px / w; g_sy = (float)g_img_h_px / (float)(h - 2 * crop);
+	g_scr_w = w; g_scr_h = h - 2 * crop;
+	return h;
+}
+
 int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
                          int *cycles_sum, int *cycles_last, int *last_cmd)
 {
@@ -938,6 +965,18 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 	LARGE_INTEGER _t0, _t1;
 	(void)cycles_sum; (void)cycles_last;
 	QueryPerformanceCounter(&_t0);
+
+	/* Refresh the scale from THIS frame's live mode BEFORE any draw, so geometry/fills/blit on
+	 * a mode-change frame don't use the previous mode's scale. PS1_STALEBLIT=1 reverts (PC A/B). */
+	{
+#ifdef PC_DX8
+		static int on = -1;
+		if (on < 0) { const char *e = getenv("PS1_STALEBLIT"); on = (e && *e == '1') ? 0 : 1; }
+#else
+		static const int on = 1;
+#endif
+		if (on) refresh_scale(gpu.screen.w, gpu.screen.h);
+	}
 
 	for (; p < end; p += 1 + len) {
 		c = p[0];
@@ -1173,13 +1212,8 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	 *     screen 354 (h=256) vs 379 (h=240).
 	 * Hold h steady across small jitter (<=32px) so alternate frames map to the same
 	 * screen position and fuse into one image. A real resolution change (>32px) re-
-	 * baselines. Applies to ALL modes (a genuinely stable h is a no-op). Shared PC+Xbox. */
-	{
-		static int stable_h;
-		int dh = h - stable_h; if (dh < 0) dh = -dh;
-		if (stable_h == 0 || dh > 32) stable_h = h;
-		h = stable_h;
-	}
+	 * baselines. Applies to ALL modes (a genuinely stable h is a no-op). Shared PC+Xbox.
+	 * (The hold now lives in refresh_scale, called below + at cmd-list start, one shared state.) */
 #ifdef PC_DX8
 	/* DIAG: confirm the F-key poll runs (vout_update reached) and whether GetAsyncKeyState sees
 	 * the keys. Prints ~every 64 presents; nonzero F## = key currently down at poll time. */
@@ -1240,16 +1274,11 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	/* present every call: the persistent framebuffer (CopyRects save/restore in the
 	 * backend) keeps stale double-buffer flips from showing black. */
 	prims = g_prim_count; g_prim_count = 0;   /* poly load for the frame being presented */
-	crop = h / OVERSCAN_CROP_DIV;
-	if (crop * 2 >= h) crop = 0;
-	g_crop = crop;                                            /* vy() shifts geometry up by this */
-	/* output image geometry (640x480 in SD, pillarboxed 4:3 in HD) -> scale PS1 coords
-	 * into it; g_px_off is the horizontal pillarbox shift baked into every vertex. */
-	g_img_w_px = xbox_dx8_img_w(); g_img_h_px = xbox_dx8_img_h();
-	g_px_off = xbox_dx8_img_x();   g_py_off = xbox_dx8_img_y();   /* letterbox offset (16:9 on 4:3) */
-	g_sx = (float)g_img_w_px / w; g_sy = (float)g_img_h_px / (float)(h - 2 * crop); /* zoom past the seam */
+	/* scale globals + stable_h hold (shared with the cmd-list refresh so both agree). */
+	h = refresh_scale(w, h);
+	crop = g_crop;
+	/* display ORIGIN stays owned here (refresh_scale deliberately doesn't touch it). */
 	g_ox = src_x; g_oy = src_y + crop;
-	g_scr_w = w; g_scr_h = h - 2 * crop;
 	/* publish the display area (renderer_update_caches uses it to detect 2D writes) */
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
