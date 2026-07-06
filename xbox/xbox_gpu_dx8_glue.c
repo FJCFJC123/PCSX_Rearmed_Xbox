@@ -717,8 +717,7 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	 * 640,256 copied into both display buffers 0,0 and 0,256 every frame). gpulib performs this in
 	 * gpu.vram but our geometry-only g_dbuf misses it -> mirror the source region into the band.
 	 * Maps the dst relative to ITS OWN buffer base (like the fill in case 0x02), not the display.
-	 * PC-only: the two-RT display bands exist only in the D3D9 backend (NV2A composites g_comp). */
-#ifdef PC_DX8
+	 * Shared PC + NV2A (both backends implement xbox_dx8_vram_blit_band). */
 	if (vram && w > 0 && h > 0 && g_disp_w > 0 && g_disp_h > 0 && g_scr_w > 0 && g_scr_h > 0 &&
 	    w >= g_disp_w / 2 && h >= g_disp_h / 2 && sx >= 0 && sy >= 0 && sx + w <= 1024 && sy + h <= 512) {
 		int ddbx = disp_base_of(g_base_x, g_nbase_x, dx);
@@ -731,7 +730,6 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 		extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
 		xbox_dx8_vram_blit_band(vram, sx, sy, w, h, dband, scx, scy, scw, sch);
 	}
-#endif
 	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || g_scr_w <= 0 || g_scr_h <= 0) return;
 	bb = xbox_dx8_bb_snapshot(&bw, &bh, &pitch);
 	if (!bb || bw <= 0 || bh <= 0 || pitch <= 0) { xbox_dx8_bb_snapshot_end(); return; }
@@ -932,11 +930,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #endif
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
 			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
-#ifdef PC_DX8
 			/* Route the clear to the band the FILL itself targets (from fy), not a stale
 			 * draw-band -- the fill often precedes the E5 offset, and clearing the wrong band
 			 * wipes the persistent background of the displayed front. Map relative to that
-			 * band's own base so it lands aligned with the geometry. */
+			 * band's own base so it lands aligned with the geometry. (Shared PC + NV2A.) */
 			{ int fdbx = disp_base_of(g_base_x, g_nbase_x, fx);
 			  int fdby = disp_base_of(g_base_y, g_nbase_y, fy);
 			  extern void xbox_dx8_set_draw_band(int);
@@ -944,11 +941,6 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			  xbox_dx8_clear_rect((fx - fdbx) * g_img_w_px / g_scr_w + g_px_off,
 			                      (fy - fdby - g_crop) * g_img_h_px / g_scr_h + g_py_off,
 			                      fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c)); }
-#else
-			xbox_dx8_clear_rect((fx - g_ox) * g_img_w_px / g_scr_w + g_px_off, /* integer math: */
-			                    (fy - g_oy) * g_img_h_px / g_scr_h + g_py_off, /* no float->int  */
-			                    fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c));
-#endif
 		} break;
 
 		/* flat poly (3pt). textured (0x24-0x27) drawn flat for now. */
@@ -1063,13 +1055,11 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			g_off_x = sext11(c);
 			g_off_y = sext11(c >> 11);
 			ex_regs[5] = c;
-#ifdef PC_DX8
 			/* route subsequent draws to the RT for the VRAM buffer they target (the draw
 			 * band = the buffer base vy() uses) so the back buffer builds independently of
-			 * the displayed front -> double-buffered games stop strobing. */
+			 * the displayed front -> double-buffered games stop strobing. (Shared PC + NV2A.) */
 			{ extern void xbox_dx8_set_draw_band(int);
 			  xbox_dx8_set_draw_band(disp_base_of(g_base_y, g_nbase_y, g_off_y) >= 128 ? 1 : 0); }
-#endif
 			break;
 		case 0xe1:  /* texpage (used by textured sprites) */
 			g_texpage = c & 0xffff;

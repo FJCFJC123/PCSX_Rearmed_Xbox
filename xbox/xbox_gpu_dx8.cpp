@@ -79,6 +79,27 @@ static int g_scene;
 static IDirect3DTexture8 *g_comp_tex;
 static IDirect3DSurface8 *g_comp;
 
+/* ---- display double-buffer (NV2A port of the PC two-RT band fix) ------------
+ * The two PS1 VRAM display buffers a double-buffered game ping-pongs between
+ * (band 0 = VRAM y<128, band 1 = y>=128). g_comp IS band 0; band 1 is a second
+ * comp-sized RT created LAZILY on the first switch to band 1, so single-buffer
+ * games (Spyro/Crash/Driver 2) allocate nothing and behave exactly as before.
+ * Geometry renders into the band being DRAWN (glue signals it from the E5 draw
+ * offset / the fill's own fy); present shows the last COMPLETED band, held
+ * between swaps -- the in-progress back buffer is never shown, so
+ * double-buffered games (Test Drive menu) stop strobing. */
+static IDirect3DTexture8 *g_dbuf1_tex;
+static IDirect3DSurface8 *g_dbuf1;
+static int g_draw_band;      /* band the game is currently drawing into (the back) */
+static int g_present_band;   /* last completed band (the front) -- what present shows */
+static int g_band_switches;  /* held-front presenting only engages once the game has
+                              * PROVEN it ping-pongs (>=2 switches). A single-buffer game
+                              * parked at VRAM y>=256 switches exactly once at boot and
+                              * never completes a "front" -- keep presenting its draw band. */
+static IDirect3DSurface8 *band_surf(int b) { return (b && g_dbuf1) ? g_dbuf1 : g_comp; }
+static IDirect3DTexture8 *band_tex(int b)  { return (b && g_dbuf1_tex) ? g_dbuf1_tex : g_comp_tex; }
+static int front_band(void) { return (g_band_switches >= 2) ? g_present_band : g_draw_band; }
+
 /* ===================== hybrid VRAM-RT (NV2A port of the PC path) ============
  * A PRIVATE 1024x512 X1R5G5B5 render target that mirrors PS1 VRAM (rendered
  * geometry + fills + uploads + copies) in native VRAM coords, so framebuffer-
@@ -376,6 +397,8 @@ extern "C" void xbox_dx8_shutdown(void)
 	}
 	if (g_comp) { g_comp->Release(); g_comp = 0; }
 	if (g_comp_tex) { g_comp_tex->Release(); g_comp_tex = 0; }
+	if (g_dbuf1) { g_dbuf1->Release(); g_dbuf1 = 0; }
+	if (g_dbuf1_tex) { g_dbuf1_tex->Release(); g_dbuf1_tex = 0; }
 	if (g_frt_surf) { g_frt_surf->Release(); g_frt_surf = 0; }
 	if (g_frt) { g_frt->Release(); g_frt = 0; }
 	if (g_frt_copy_surf) { g_frt_copy_surf->Release(); g_frt_copy_surf = 0; }
@@ -547,14 +570,57 @@ static void flush_batch(void)
 
 extern "C" void xbox_dx8_set_clear_next(int v) { (void)v; }   /* (reverted; kept for link compat) */
 
+/* lazily create the band-1 display RT (comp-sized, comp-format). Leaves it bound +
+ * cleared on success -- callers flush_batch() BEFORE calling and bind their own
+ * target after. On failure both handles stay null -> band_surf falls back to g_comp
+ * (single-buffer behavior: the old strobe, but alive). */
+static void ensure_band1(void)
+{
+	if (!g_dev || g_dbuf1_tex || g_fb_w <= 0 || g_fb_h <= 0) return;
+	if (SUCCEEDED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET,
+	                                   D3DFMT_LIN_X8R8G8B8, D3DPOOL_DEFAULT, &g_dbuf1_tex)) && g_dbuf1_tex
+	    && SUCCEEDED(g_dbuf1_tex->GetSurfaceLevel(0, &g_dbuf1)) && g_dbuf1) {
+		g_dev->SetRenderTarget(g_dbuf1, NULL);
+		g_dev->Clear(0, 0, D3DCLEAR_TARGET, 0, 1.0f, 0);   /* persistent; black once */
+	} else {
+		if (g_dbuf1) { g_dbuf1->Release(); g_dbuf1 = 0; }
+		if (g_dbuf1_tex) { g_dbuf1_tex->Release(); g_dbuf1_tex = 0; }
+	}
+}
+
+/* Glue tells us which VRAM display buffer the game is now drawing into. Flush the
+ * old band's pending geometry, mark it as the completed front, and route subsequent
+ * draws to the new band's RT. */
+extern "C" void xbox_dx8_set_draw_band(int band)
+{
+	band = band ? 1 : 0;
+	if (band == g_draw_band || !g_dev) return;
+	flush_batch();                    /* pending geometry belongs to the old band */
+	if (band == 1) {
+		ensure_band1();
+		if (!g_dbuf1) return;         /* alloc failed: stay single-buffer on g_comp */
+	}
+	g_present_band = g_draw_band;     /* the band we were drawing is now the front */
+	g_draw_band = band;
+	if (g_band_switches < 2) g_band_switches++;
+	if (g_scene) {
+		IDirect3DSurface8 *rt = band_surf(band);
+		if (rt) g_dev->SetRenderTarget(rt, NULL);
+		set_ortho();
+		g_bmode = -1; g_bslot = -1; g_bpal = -1; g_bblend = 0;
+		invalidate_state_cache();
+	}
+}
+
 static void begin_frame(void)
 {
 	/* Composite into the persistent off-screen RT (g_comp), not the back buffer: the FLIP
 	 * chain rotates back buffers and does NOT preserve contents, so the persistence we
 	 * rely on (a PS1 double-buffer flip re-showing an already-presented page, and mid-frame
 	 * 2D uploads) lives in g_comp. We DON'T clear it -- the game's own fill-rects clear
-	 * where it intends a fresh frame. present() copies g_comp to the back buffer and flips. */
-	if (g_comp) g_dev->SetRenderTarget(g_comp, NULL);
+	 * where it intends a fresh frame. present() copies g_comp to the back buffer and flips.
+	 * (Double-buffered games: bind the current DRAW band; band 0 = g_comp.) */
+	{ IDirect3DSurface8 *rt = band_surf(g_draw_band); if (rt) g_dev->SetRenderTarget(rt, NULL); }
 	g_dev->BeginScene();
 	g_scene = 1;
 	set_states();
@@ -820,6 +886,55 @@ extern "C" void xbox_dx8_blit_vram_rect(const unsigned short *src, int sw, int s
 	g_dev->SetVertexShader(FVF_TEX);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
 	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next geom batch to re-apply states */
+	invalidate_state_cache();
+}
+
+/* Mirror a VRAM->VRAM copy that targets a DISPLAY BUFFER into the matching display band
+ * (NV2A twin of the PC D3D9 version). The game parks a background off-screen in VRAM and
+ * copies it into the back/front buffer each frame (Test Drive menu: src 640,256 -> dst 0,0
+ * and 0,256). gpulib does that copy in gpu.vram, but the geometry-only bands never see it,
+ * so the band shows black. Stage the raw gpu.vram source region through g_vram_tex
+ * (BGR555 -> A1R5G5B5 swap) and draw it into the band at the dst screen rect -- BENEATH
+ * the overlay geometry, which is batched and flushed afterwards. */
+extern "C" void xbox_dx8_vram_blit_band(const unsigned short *vram, int sx, int sy, int srcw, int srch,
+                                        int band, int dx, int dy, int dw, int dh)
+{
+	D3DLOCKED_RECT lr; RECT st; DXVT q[6]; int row, cx, i;
+	IDirect3DSurface8 *dst;
+	if (!g_dev || !g_scene || !g_vram_tex || !vram || band < 0 || band > 1) return;
+	if (srcw <= 0 || srch <= 0 || sx < 0 || sy < 0 || sx + srcw > 1024 || sy + srch > 512) return;
+	flush_batch();                    /* land pending band geometry before any RT switch */
+	if (band == 1) ensure_band1();    /* the copy often precedes the first E5 band switch */
+	dst = band ? g_dbuf1 : g_comp;
+	if (!dst) return;
+	st.left = sx; st.top = sy; st.right = sx + srcw; st.bottom = sy + srch;
+	if (FAILED(g_vram_tex->LockRect(0, &lr, &st, 0))) return;
+	for (row = 0; row < srch; row++) {
+		const unsigned short *s = vram + (size_t)(sy + row) * 1024 + sx;
+		unsigned short *d = (unsigned short *)((char *)lr.pBits + row * lr.Pitch);
+		for (cx = 0; cx < srcw; cx++) {   /* PS1 BGR555 -> A1R5G5B5 (swap R<->B), opaque */
+			unsigned short t = s[cx];
+			d[cx] = (unsigned short)(0x8000 | ((t & 0x1f) << 10) | (t & 0x3e0) | ((t >> 10) & 0x1f));
+		}
+	}
+	g_vram_tex->UnlockRect(0);
+	g_dev->SetRenderTarget(dst, NULL);
+	/* sub-rect lock wrote at absolute (sx,sy) -> sample with absolute texel UVs (LIN) */
+	q[0].x = (float)dx;        q[0].y = (float)dy;        q[0].u = (float)sx;          q[0].v = (float)sy;
+	q[1].x = (float)(dx + dw); q[1].y = (float)dy;        q[1].u = (float)(sx + srcw); q[1].v = (float)sy;
+	q[2].x = (float)(dx + dw); q[2].y = (float)(dy + dh); q[2].u = (float)(sx + srcw); q[2].v = (float)(sy + srch);
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = (float)dx;        q[5].y = (float)(dy + dh); q[5].u = (float)sx;          q[5].v = (float)(sy + srch);
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	{ IDirect3DSurface8 *cur = band_surf(g_draw_band); if (cur) g_dev->SetRenderTarget(cur, NULL); }
+	g_bmode = -1; g_bslot = -1; g_bpal = -1; g_bblend = 0;   /* force next geom batch to re-apply states */
 	invalidate_state_cache();
 }
 
@@ -1534,7 +1649,7 @@ static void present_comp_quad(void)
 	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
 	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-	g_dev->SetTexture(0, g_comp_tex);
+	g_dev->SetTexture(0, band_tex(front_band()));   /* the completed FRONT band (band 0 = g_comp) */
 	g_dev->SetVertexShader(FVF_TEX);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
 	g_dev->SetTexture(0, NULL);
@@ -1695,7 +1810,7 @@ static void rt_flush(int replay_geom)
 		}
 	}
 	g_dev->EndScene();
-	g_dev->SetRenderTarget(g_comp, NULL);   /* restore display RT */
+	g_dev->SetRenderTarget(band_surf(g_draw_band), NULL);   /* restore display RT (current draw band) */
 	set_ortho();                            /* restore screen projection (XYZ geometry next frame) */
 	invalidate_state_cache();
 	g_rtcmdn = 0; g_rt_upn = 0;
@@ -1713,13 +1828,14 @@ static int g_snap_locked, g_snap_reopen;
 static void snap_reopen_scene(void)
 {
 	if (!g_snap_reopen) return;
-	if (g_comp) g_dev->SetRenderTarget(g_comp, NULL);
+	{ IDirect3DSurface8 *rt = band_surf(g_draw_band); if (rt) g_dev->SetRenderTarget(rt, NULL); }
 	g_dev->BeginScene();
 	g_scene = 1;
 	set_states();
 	invalidate_state_cache();
 	g_snap_reopen = 0;
 }
+static IDirect3DTexture8 *g_snap_tex;   /* the band texture bb_snapshot locked */
 extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
 {
 	D3DLOCKED_RECT lr;
@@ -1727,10 +1843,13 @@ extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
 	if (h) *h = 0;
 	if (pitch) *pitch = 0;
 	if (!g_dev || !g_comp_tex || !g_comp) return 0;
-	flush_batch();                 /* commit any queued geometry into g_comp */
+	flush_batch();                 /* commit any queued geometry into the draw band */
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; g_snap_reopen = 1; }
 	g_dev->BlockUntilIdle();
-	if (FAILED(g_comp_tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) {
+	/* sample the FRONT band (the displayed content the game's save reads); band 0 = g_comp */
+	g_snap_tex = band_tex(front_band());
+	if (FAILED(g_snap_tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY))) {
+		g_snap_tex = 0;
 		snap_reopen_scene();
 		return 0;
 	}
@@ -1742,7 +1861,7 @@ extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
 }
 extern "C" void xbox_dx8_bb_snapshot_end(void)
 {
-	if (g_snap_locked) { g_comp_tex->UnlockRect(0); g_snap_locked = 0; }
+	if (g_snap_locked) { if (g_snap_tex) g_snap_tex->UnlockRect(0); g_snap_tex = 0; g_snap_locked = 0; }
 	snap_reopen_scene();
 }
 
@@ -1776,6 +1895,12 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	      g_fps_value = (g_fps_frames * 1000u) / (tnow - g_fps_t0);
 	      g_fps_frames = 0; g_fps_t0 = tnow; } }
 
+	/* overlays draw on the FRONT band (the one being presented) so they stay visible
+	 * while a double-buffered game rebuilds the back band (band 0 = g_comp: no-op). */
+	if (front_band() != g_draw_band) {
+		IDirect3DSurface8 *fr = band_surf(front_band());
+		if (fr) { g_dev->SetRenderTarget(fr, NULL); invalidate_state_cache(); }
+	}
 	if (g_p8_spike) p8_spike_draw();          /* SPIKE: validate P8+palette+swizzle */
 	if (g_overlay_mode == 1)      draw_overlay(flush, spin_d);   /* perf counters */
 	else if (g_overlay_mode == 2) draw_mem_overlay();            /* memory page */
