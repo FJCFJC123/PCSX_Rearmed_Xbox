@@ -1238,8 +1238,17 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			g_vram_tex->UnlockRect(0);
 			draw_fullscreen_tex(g_vram_tex);
 		}
-	} else {                                      /* present the last COMPLETED band (front), held between swaps */
-		if (g_dbuf[g_present_band]) draw_fullscreen_tex(g_dbuf[g_present_band]);
+	} else {
+		/* Which band to present: a DOUBLE-buffered game (src_y ping-pongs) must show the last
+		 * COMPLETED front band (held between swaps) or it strobes; but a SINGLE-buffered game
+		 * (stable src_y: Driver 1's menus) draws into the band it displays, so show the DRAW band
+		 * -- else we present the stale held front band (which an earlier double-buffered screen /
+		 * FMV left pointing at the wrong, empty band) and the menu is black. */
+		static int last_sy = -0x7fffffff, srun;
+		if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+		last_sy = src_y;
+		int pb = (srun >= 2) ? g_draw_band : g_present_band;   /* stable src -> single buffer -> draw band */
+		if (g_dbuf[pb]) draw_fullscreen_tex(g_dbuf[pb]);
 	}
 
 	/* FPS over ~500ms windows */

@@ -211,8 +211,20 @@ static int sext11(unsigned int v) { int x = (int)(v & 0x7ff); return (x & 0x400)
  * draw-area X (the buffer's left edge). Screen X = vertex + off_x - draw_x. For screen-relative
  * games off_x == draw_x so this is a no-op (== old "raw" path); for centered-vertex / horizontal
  * double-buffered games (Crash: off_x = draw_x + 256) it re-centers content that was off-left. */
+/* The band base geometry maps relative to. Normally it's derived from the E5 draw offset
+ * (disp_base_of(g_off_x/y)) -- correct for double-buffered games that draw into the BACK buffer
+ * (their off_y indicates which buffer). But some single-buffered games (Driver 1 menu) draw at an
+ * absolute VRAM position (y=256) with off_y=0 while displaying from that same position (src_y=256);
+ * disp_base_of(off_y=0) then gives 0 and the geometry maps ~545px down, off-screen (black menu).
+ * When the display src is STABLE (not ping-ponging = single-buffered), use the display source as
+ * the base instead, so absolute-positioned content lands on-screen. Set per-flip in vout_update. */
+static int g_geo_singlebuf;               /* display src stable -> draw buffer == display buffer */
+static int g_disp_base_x, g_disp_base_y;  /* the displayed buffer's VRAM origin (src_x/src_y) */
+static int geo_base_x(void) { return g_geo_singlebuf ? g_disp_base_x : disp_base_of(g_base_x, g_nbase_x, g_off_x); }
+static int geo_base_y(void) { return g_geo_singlebuf ? g_disp_base_y : disp_base_of(g_base_y, g_nbase_y, g_off_y); }
+
 static float vx(uint32_t w) {
-	int rx = sext11(w) + g_off_x - disp_base_of(g_base_x, g_nbase_x, g_off_x);
+	int rx = sext11(w) + g_off_x - geo_base_x();
 	if (rx < g_geo_minx) g_geo_minx = rx;   /* DIAG: corrected-X span */
 	if (rx > g_geo_maxx) g_geo_maxx = rx;
 	return (float)rx * g_sx + (float)g_px_off;
@@ -239,15 +251,15 @@ static float vy(uint32_t w)
 {
 	/* screen-relative coord, shifted up by the overscan crop then zoomed:
 	 * the visible band [crop, h-crop] maps to [0,480] (hides top+bottom overscan) */
-	float r = (float)(sext11(w >> 16) + g_off_y - disp_base_of(g_base_y, g_nbase_y, g_off_y) - g_crop) * g_sy + (float)g_py_off;
+	float r = (float)(sext11(w >> 16) + g_off_y - geo_base_y() - g_crop) * g_sy + (float)g_py_off;
 	if (r < g_geo_miny) g_geo_miny = r;
 	if (r > g_geo_maxy) g_geo_maxy = r;
 	return r;
 }
 /* sprite x/y: same accurate origin as polygons (vx/vy) -- PS1 sprite coords are relative to the
  * E5 offset too. screen = coord + off - buffer base (== coord for screen-relative games). */
-static float tx(int fx) { return (float)(fx + g_off_x - disp_base_of(g_base_x, g_nbase_x, g_off_x)) * g_sx + (float)g_px_off; }
-static float ty(int fy) { return (float)(fy + g_off_y - disp_base_of(g_base_y, g_nbase_y, g_off_y) - g_crop) * g_sy + (float)g_py_off; }
+static float tx(int fx) { return (float)(fx + g_off_x - geo_base_x()) * g_sx + (float)g_px_off; }
+static float ty(int fy) { return (float)(fy + g_off_y - geo_base_y() - g_crop) * g_sy + (float)g_py_off; }
 static unsigned long col(uint32_t c) /* PS1 0x00BBGGRR -> 0xAARRGGBB */
 { return 0xff000000ul | ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff); }
 
@@ -1314,6 +1326,24 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
 	disp_base_add(g_base_y, &g_nbase_y, src_y);
+	/* Single-buffer detection: if the display source Y holds steady for a few frames the game
+	 * is NOT ping-ponging buffers, so it draws into the buffer it displays -> base the geometry
+	 * on the display source (fixes Driver 1's absolute-positioned menu at src_y=256 that off_y=0
+	 * mis-maps off-screen). A ping-ponging src (double buffer: Test Drive/Crash/Ape) keeps
+	 * singlebuf=0 and the draw-offset base. PS1_DISPBASE=0 reverts for A/B. */
+	{
+		static int last_sy = -0x7fffffff, srun;
+		if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+		last_sy = src_y;
+#ifdef PC_DX8
+		static int en = -1;
+		if (en < 0) { const char *e = getenv("PS1_DISPBASE"); en = (e && *e == '0') ? 0 : 1; }
+#else
+		static const int en = 1;
+#endif
+		g_geo_singlebuf = en && (srun >= 2);   /* stable for >=2 consecutive flips */
+		g_disp_base_x = src_x; g_disp_base_y = src_y;
+	}
 	/* UNIFIED FEED SPIKE: no display heuristic, no per-frame VRAM-bg blit. Uploaded 2D
 	 * images were already drawn onto the backbuffer at upload time (renderer_update_caches),
 	 * geometry draws on the same backbuffer, and it persists -> just present it. */
@@ -1368,6 +1398,8 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		if (g_feedlog && g_geo_maxx > -1e8f)
 			printf("[geo] rawX=[%d..%d] off=(%d,%d) draw=(%d,%d) disp src_x=%d w=%d\n",
 			       (int)g_geo_minx, (int)g_geo_maxx, g_off_x, g_off_y, g_draw_x, g_draw_y, src_x, w);
+		g_geo_miny = 1e9f; g_geo_maxy = -1e9f;   /* reset the DIAG geometry-span per frame */
+		g_geo_minx = 1e9f; g_geo_maxx = -1e9f;
 		if (g_feedlog) xbox_dx8_clear_rect(312, 6, 16, 16, 0xffff0000);   /* REC dot */
 		if (g_primlog) xbox_dx8_clear_rect(286, 6, 16, 16, 0xff00ff00);   /* green dot: prim log on */
 	}
