@@ -716,7 +716,9 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	 * compositing a parked background into a back/front buffer (Test Drive menu: bg at off-screen
 	 * 640,256 copied into both display buffers 0,0 and 0,256 every frame). gpulib performs this in
 	 * gpu.vram but our geometry-only g_dbuf misses it -> mirror the source region into the band.
-	 * Maps the dst relative to ITS OWN buffer base (like the fill in case 0x02), not the display. */
+	 * Maps the dst relative to ITS OWN buffer base (like the fill in case 0x02), not the display.
+	 * PC-only: the two-RT display bands exist only in the D3D9 backend (NV2A composites g_comp). */
+#ifdef PC_DX8
 	if (vram && w > 0 && h > 0 && g_disp_w > 0 && g_disp_h > 0 && g_scr_w > 0 && g_scr_h > 0 &&
 	    w >= g_disp_w / 2 && h >= g_disp_h / 2 && sx >= 0 && sy >= 0 && sx + w <= 1024 && sy + h <= 512) {
 		int ddbx = disp_base_of(g_base_x, g_nbase_x, dx);
@@ -729,6 +731,7 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 		extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
 		xbox_dx8_vram_blit_band(vram, sx, sy, w, h, dband, scx, scy, scw, sch);
 	}
+#endif
 	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || g_scr_w <= 0 || g_scr_h <= 0) return;
 	bb = xbox_dx8_bb_snapshot(&bw, &bh, &pitch);
 	if (!bb || bw <= 0 || bh <= 0 || pitch <= 0) { xbox_dx8_bb_snapshot_end(); return; }
