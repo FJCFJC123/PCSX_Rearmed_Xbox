@@ -92,13 +92,20 @@ static IDirect3DTexture8 *g_dbuf1_tex;
 static IDirect3DSurface8 *g_dbuf1;
 static int g_draw_band;      /* band the game is currently drawing into (the back) */
 static int g_present_band;   /* last completed band (the front) -- what present shows */
-static int g_band_switches;  /* held-front presenting only engages once the game has
-                              * PROVEN it ping-pongs (>=2 switches). A single-buffer game
-                              * parked at VRAM y>=256 switches exactly once at boot and
-                              * never completes a "front" -- keep presenting its draw band. */
+static int g_band_switches;  /* (legacy) counts set_draw_band switches; kept for reference */
+static int g_single_buf = 1; /* set per-present from display src_y stability: a SINGLE-buffered
+                              * game (stable src_y) draws into the band it displays -> present the
+                              * DRAW band; a DOUBLE-buffered game (ping-ponging src_y) -> the held
+                              * front band. Replaces the old latched g_band_switches>=2 test, which
+                              * never reset -> single-buffer menus after any double-buffered screen
+                              * (Driver 1 after its FMV) presented the wrong, empty band = black. */
 static IDirect3DSurface8 *band_surf(int b) { return (b && g_dbuf1) ? g_dbuf1 : g_comp; }
 static IDirect3DTexture8 *band_tex(int b)  { return (b && g_dbuf1_tex) ? g_dbuf1_tex : g_comp_tex; }
-static int front_band(void) { return (g_band_switches >= 2) ? g_present_band : g_draw_band; }
+static int front_band(void) { return g_single_buf ? g_draw_band : g_present_band; }
+/* 24-bit FMV frame (unpacked to A1R5G5B5 by the glue): present draws it fullscreen to the flip
+ * back buffer, bypassing the band double-buffer (FMVs are single fullscreen images). */
+static const unsigned short *g_fmv_img; static int g_fmv_w, g_fmv_h;
+extern "C" void xbox_dx8_set_fmv(const unsigned short *img, int w, int h) { g_fmv_img = img; g_fmv_w = w; g_fmv_h = h; }
 
 /* ===================== hybrid VRAM-RT (NV2A port of the PC path) ============
  * A PRIVATE 1024x512 X1R5G5B5 render target that mirrors PS1 VRAM (rendered
@@ -1626,6 +1633,42 @@ static void p8_spike_draw(void)
 	invalidate_state_cache();
 }
 
+/* Draw the 24-bit FMV frame (g_fmv_img, already A1R5G5B5) onto the CURRENT render target (the
+ * flip back buffer), scaled from its w x h sub-region to the image area. Bypasses g_comp / the
+ * band double-buffer -- FMVs are single fullscreen images. LIN g_vram_tex -> texel UVs. */
+static void present_fmv_quad(void)
+{
+	D3DLOCKED_RECT lr; DXVT q[6]; int row, i, w = g_fmv_w, h = g_fmv_h;
+	if (!g_dev || !g_vram_tex || !g_fmv_img || w <= 0 || h <= 0) return;
+	if (w > 1024) w = 1024;
+	if (h > 512)  h = 512;
+	if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+		for (row = 0; row < h; row++)
+			memcpy((char *)lr.pBits + row * lr.Pitch, g_fmv_img + row * g_fmv_w, w * 2);
+		g_vram_tex->UnlockRect(0);
+	}
+	{
+	float x0 = (float)g_img_x, x1 = (float)(g_img_x + g_img_w);
+	float y0 = (float)g_img_y, y1 = (float)(g_img_y + g_img_h);
+	q[0].x = x0; q[0].y = y0; q[0].u = 0;        q[0].v = 0;
+	q[1].x = x1; q[1].y = y0; q[1].u = (float)w; q[1].v = 0;
+	q[2].x = x1; q[2].y = y1; q[2].u = (float)w; q[2].v = (float)h;
+	q[3] = q[0]; q[4] = q[2];
+	q[5].x = x0; q[5].y = y1; q[5].u = 0;        q[5].v = (float)h;
+	}
+	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
+	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+	g_dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+	g_dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetVertexShader(FVF_TEX);
+	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+	g_dev->SetTexture(0, NULL);
+	invalidate_state_cache();
+}
+
 /* Draw the composited frame (g_comp_tex) onto the CURRENT render target as a 1:1 fullscreen
  * quad. Same size as the back buffer, so point-sampled clamp = an exact copy. This is the
  * present path (vs CopyRects, which can't involve the active render target on Xbox) and it
@@ -1872,8 +1915,15 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	static unsigned last_spin;
 	static LONGLONG s_qpf, s_pend;       /* QPF + QPC at the END of the previous present */
 	LARGE_INTEGER tnow_qpc;
-	(void)src_x; (void)src_y; (void)w; (void)h;
+	(void)src_x; (void)w; (void)h;
 	if (!g_dev) return;
+	/* Single-buffer detection (mirrors the glue/PC): if display src_y holds steady for a few
+	 * frames the game draws into the buffer it displays -> front_band() presents the DRAW band;
+	 * a ping-ponging src_y (double buffer) -> the held front band. Fixes Driver 1 black menus. */
+	{ static int last_sy = -0x7fffffff, srun;
+	  if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+	  last_sy = src_y;
+	  g_single_buf = (srun >= 2); }
 	if (!s_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = f.QuadPart ? f.QuadPart : 1; }
 	/* CPU work since the last present ended = emulation + GP0 rendering (resolution-INDEPENDENT
 	 * in instructions). If this grows at 1080i it's UMA bandwidth contention (the larger scanout
@@ -1929,8 +1979,9 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 			if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
 				g_dev->SetRenderTarget(bb, NULL);
 				g_dev->BeginScene();
-				if (g_show_rt) present_rt_quad();   /* NV-B2 validation: show the VRAM-RT */
-				else           present_comp_quad();
+				if (g_fmv_img)      { present_fmv_quad(); g_fmv_img = 0; }  /* 24-bit FMV: fullscreen, no bands */
+				else if (g_show_rt) present_rt_quad();   /* NV-B2 validation: show the VRAM-RT */
+				else                present_comp_quad();
 				g_dev->EndScene();
 				bb->Release();
 			}
