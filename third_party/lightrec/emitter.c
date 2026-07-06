@@ -1906,7 +1906,14 @@ static void rec_load_direct(struct lightrec_cstate *cstate,
 		addr_reg = rt;
 		imm = 0;
 
-		if (c.i.rs != c.i.rt)
+		/* Compare against out_reg, NOT c.i.rt: for LWC2 (and load-delay
+		 * slots) the output is REG_TEMP and c.i.rt is a COP2 register
+		 * number, so "c.i.rs != c.i.rt" wrongly skipped this free when
+		 * the GPR and COP2 numbers happened to match (e.g. LWC2 gte5,
+		 * 4($a1)), leaking rs as 'used' for the rest of the block. On
+		 * x86-32's 4-register pool the leak leads to allocator
+		 * exhaustion -> corrupt code (Ape Escape in-game 8fps). */
+		if (c.i.rs != out_reg)
 			lightrec_free_reg(reg_cache, rs);
 	}
 
@@ -2289,6 +2296,12 @@ rec_mtc0(struct lightrec_cstate *state, const struct block *block, u16 offset)
 
 
 		jit_patch(to_end);
+
+		/* tmp/tmp2 were never freed here upstream, leaking both as
+		 * 'used' for the rest of the block (fatal on x86-32's
+		 * 4-register pool -> allocator exhaustion -> corrupt code). */
+		lightrec_free_reg(reg_cache, tmp);
+		lightrec_free_reg(reg_cache, tmp2);
 	}
 
 	if (!op_flag_no_ds(block->opcode_list[offset].flags) &&
