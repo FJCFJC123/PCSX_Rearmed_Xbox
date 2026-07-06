@@ -166,6 +166,10 @@ static int g_show_vram_rt;   /* F8 debug: present the VRAM-RT instead of the fra
 extern "C" void xbox_dx8_show_vram_rt(int on) { g_show_vram_rt = on; }
 static int g_show_gpu_vram;   /* F12 debug: present raw gpu.vram (PS1 VRAM) instead of the frame */
 extern "C" void xbox_dx8_show_gpu_vram(int on) { g_show_gpu_vram = on; }
+/* 24-bit FMV frame (already unpacked to A1R5G5B5 by the glue): present() draws it fullscreen to the
+ * backbuffer, bypassing the band double-buffer (FMVs are single fullscreen images). Set per-frame. */
+static const unsigned short *g_fmv_img; static int g_fmv_w, g_fmv_h;
+extern "C" void xbox_dx8_set_fmv(const unsigned short *img, int w, int h) { g_fmv_img = img; g_fmv_w = w; g_fmv_h = h; }
 extern "C" const unsigned short *xbox_glue_gpu_vram(void);   /* raw PS1 VRAM (glue accessor) */
 
 /* GP0(80) VRAM-to-VRAM copy on the RENDERED content (the RT), not gpu.vram (which
@@ -1220,7 +1224,31 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 		}
 	}
 	set_ortho();
-	if (g_show_vram_rt && g_vram_rt) {            /* F8: view the feedback VRAM-RT */
+	if (g_fmv_img && g_vram_tex && g_fmv_w > 0 && g_fmv_h > 0) {   /* 24-bit FMV: fullscreen, no bands */
+		D3DLOCKED_RECT lr; int row, w = g_fmv_w, h = g_fmv_h;
+		if (w > 1024) w = 1024; if (h > 512) h = 512;
+		if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
+			for (row = 0; row < h; row++)
+				memcpy((char *)lr.pBits + row * lr.Pitch, g_fmv_img + row * g_fmv_w, w * 2);
+			g_vram_tex->UnlockRect(0);
+		}
+		{ DXVT q[6]; int i;
+		  float x0 = (float)g_img_x, y0 = (float)g_img_y, x1 = (float)(g_img_x + g_img_w), y1 = (float)(g_img_y + g_img_h);
+		  float u1 = (float)w / 1024.f, v1 = (float)h / 512.f;
+		  q[0].x=x0; q[0].y=y0; q[0].u=0;  q[0].v=0;
+		  q[1].x=x1; q[1].y=y0; q[1].u=u1; q[1].v=0;
+		  q[2].x=x1; q[2].y=y1; q[2].u=u1; q[2].v=v1;
+		  q[3]=q[0]; q[4]=q[2];
+		  q[5].x=x0; q[5].y=y1; q[5].u=0;  q[5].v=v1;
+		  for (i=0;i<6;i++){ q[i].z=0; q[i].rhw=1; q[i].color=0xffffffff; }
+		  g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+		  g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		  g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		  g_dev->SetTexture(0, g_vram_tex); g_dev->SetFVF(FVF_TEX);
+		  g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
+		  invalidate_state_cache(); }
+		g_fmv_img = 0;   /* consumed */
+	} else if (g_show_vram_rt && g_vram_rt) {            /* F8: view the feedback VRAM-RT */
 		draw_fullscreen_tex(g_vram_rt);
 	} else if (g_show_gpu_vram && g_vram_tex) {   /* F12: view raw gpu.vram (PS1 VRAM) */
 		const unsigned short *src = xbox_glue_gpu_vram();
