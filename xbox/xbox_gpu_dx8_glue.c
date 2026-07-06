@@ -98,7 +98,22 @@ static int   g_draw_x = 0, g_draw_y = 0; /* GP0(E3) drawing-area top-left = the 
                                           * to this, not the display origin -- else
                                           * double-buffered games shift geometry off-screen
                                           * on alternate frames -> black-frame flicker. */
-static int   g_scr_w = 320, g_scr_h = 240; /* visible-region size (integer fill) */
+static int   g_scr_w = 320, g_scr_h = 240; /* visible-region size (integer fill) -- LIVE (cmd-list) */
+/* Flip-owned snapshot of the scale the backbuffer was actually PRESENTED with. g_scr_* is now
+ * refreshed live at cmd-list start (so geometry/fills track a mid-frame mode change), but
+ * renderer_vram_copy reads the LAST-PRESENTED backbuffer, so it must pair g_ox/g_oy (flip-owned)
+ * with the FLIP's scale, not the live one -- else the crop delta shifts the read a few px per
+ * menu save/restore round-trip and the text creeps/doubles (Driver 2 menu). Set only in vout_update. */
+static int   g_flip_scr_w = 320, g_flip_scr_h = 240, g_flip_crop = 0;
+/* the raw PS1 display mode (gpu.screen.w/h) the last flip committed -- the cmd-list scale
+ * refresh only fires when THIS frame's mode differs from it (a real mode change, like Test
+ * Drive's loader), so a stable mode leaves the scale entirely to the flip (Driver 2 menu). */
+static int   g_flip_mode_w = -1, g_flip_mode_h = -1;
+/* set for THIS frame when the cmd-list detected a display-mode change and refreshed the live
+ * scale (Test Drive loader). The 2D blit then uses the self-consistent disp_base_of origin +
+ * live scale; on a STABLE frame (0) it uses the flip's g_ox/g_oy origin -- which is the SAME
+ * mapping renderer_vram_copy's save/restore uses, so Driver 2's menu save/restore stays clean. */
+static int   g_scale_refreshed;
 
 static int g_tc_hit, g_tc_miss, g_tex_draws;
 static int g_pal_miss;     /* palette-refill misses this frame (separate from index misses) */
@@ -742,10 +757,11 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 #endif
 	for (py = 0; py < h; py++) {
 		for (px = 0; px < w; px++) {
-			/* map the VRAM source pixel to backbuffer (screen) coords -- same transform the
-			 * display blit uses (renderer_update_caches BLIT path). */
-			int scx = (sx + px - g_ox) * g_img_w_px / g_scr_w + g_px_off;
-			int scy = (sy + py - g_oy) * g_img_h_px / g_scr_h + g_py_off;
+			/* map the VRAM source pixel to backbuffer (screen) coords -- the mapping the
+			 * backbuffer was PRESENTED with (flip snapshot, paired with g_ox/g_oy), NOT the
+			 * live cmd-list scale; else the crop delta creeps the read per round-trip. */
+			int scx = (sx + px - g_ox) * g_img_w_px / g_flip_scr_w + g_px_off;
+			int scy = (sy + py - g_oy) * g_img_h_px / g_flip_scr_h + g_py_off;
 			unsigned int p; unsigned R, G, B;
 			if (scx < 0 || scy < 0 || scx >= bw || scy >= bh) continue;
 			p = *(const unsigned int *)((const char *)bb + (size_t)scy * pitch + (size_t)scx * 4);  /* X8R8G8B8 */
@@ -829,13 +845,17 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 			int bx = disp_base_of(g_base_x, g_nbase_x, ix0);
 			int by = disp_base_of(g_base_y, g_nbase_y, iy0);
 			int dx, dy, dx2, dy2;
+			/* Origin convention: on a mode-change frame use the self-consistent disp_base_of +
+			 * live scale (fixes Test Drive's loader quadrant); on a STABLE frame fall back to the
+			 * flip's g_ox/g_oy -- the SAME mapping renderer_vram_copy's save/restore uses, so
+			 * Driver 2's menu save/restore stays aligned (no accumulating text). */
+			int stale = !g_scale_refreshed;
 #ifdef PC_DX8
-			static int stale = -1;
-			if (stale < 0) { const char *e = getenv("PS1_STALEBLIT"); stale = (e && *e == '1') ? 1 : 0; }
-#else
-			int stale = 0;
+			{ static int force = -1;
+			  if (force < 0) { const char *e = getenv("PS1_STALEBLIT"); force = (e && *e == '1') ? 1 : 0; }
+			  if (force) stale = 1; }   /* PS1_STALEBLIT=1: always the old path (full A/B revert) */
 #endif
-			if (stale || lscr_w <= 0 || lscr_h <= 0) {   /* old cached mapping (A/B / safety) */
+			if (stale || lscr_w <= 0 || lscr_h <= 0) {   /* flip-origin cached mapping (stable frames) */
 				dx  = (ix0 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
 				dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 				dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
@@ -967,7 +987,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 	QueryPerformanceCounter(&_t0);
 
 	/* Refresh the scale from THIS frame's live mode BEFORE any draw, so geometry/fills/blit on
-	 * a mode-change frame don't use the previous mode's scale. PS1_STALEBLIT=1 reverts (PC A/B). */
+	 * a mode-change frame don't use the previous mode's scale (Test Drive loader 640->320).
+	 * GATED to a genuine display-MODE change since the last flip: a stable mode leaves the scale
+	 * to the flip untouched, so steady menus (Driver 2 save/restore) are byte-identical to the
+	 * pre-change behavior -- the two fixes then coexist. PS1_STALEBLIT=1 reverts (PC A/B). */
 	{
 #ifdef PC_DX8
 		static int on = -1;
@@ -975,7 +998,10 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #else
 		static const int on = 1;
 #endif
-		if (on) refresh_scale(gpu.screen.w, gpu.screen.h);
+		int dh = (int)gpu.screen.h - g_flip_mode_h; if (dh < 0) dh = -dh;
+		int mode_changed = (g_flip_mode_w < 0) || (gpu.screen.w != g_flip_mode_w) || (dh > 32);
+		g_scale_refreshed = (on && mode_changed) ? 1 : 0;   /* also selects the blit's origin below */
+		if (g_scale_refreshed) refresh_scale(gpu.screen.w, gpu.screen.h);
 	}
 
 	for (; p < end; p += 1 + len) {
@@ -1279,6 +1305,11 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	crop = g_crop;
 	/* display ORIGIN stays owned here (refresh_scale deliberately doesn't touch it). */
 	g_ox = src_x; g_oy = src_y + crop;
+	/* snapshot the scale the backbuffer is presented with, paired with g_ox/g_oy, for
+	 * renderer_vram_copy's backbuffer read (see g_flip_* decl). */
+	g_flip_scr_w = g_scr_w; g_flip_scr_h = g_scr_h; g_flip_crop = crop;
+	/* record the raw mode this flip committed -> the cmd-list refresh compares against it. */
+	g_flip_mode_w = w; g_flip_mode_h = gpu->screen.h;
 	/* publish the display area (renderer_update_caches uses it to detect 2D writes) */
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
