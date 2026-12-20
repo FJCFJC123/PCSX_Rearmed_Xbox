@@ -446,7 +446,7 @@ Credits To
 - Duckstation Team
 - RXDK Team
 - Project Stellar Team
-- OG Xbox Modders& Devs that laid the foundation for these consoles
+- OG Xbox Modders & Devs that laid the foundation for these consoles
 - Grimdoomer for their clever 128mb trick
 - Many More that i probably am forgetting without yalls real efforts my AI bot couldnt have done this
 
