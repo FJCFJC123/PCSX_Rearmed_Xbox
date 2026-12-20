@@ -440,6 +440,18 @@ Vendored under `third_party/`:
 
 ---
 
+Credits To
+- PCSX Team
+- PCSX Rearmed Team
+- Duckstation Team
+- RXDK Team
+- Project Stellar Team
+- OG Xbox Modders& Devs that laid the foundation for these consoles
+- Grimdoomer for their clever 128mb trick
+- Many More that i probably am forgetting without yalls real efforts my AI bot couldnt have done this
+
+---
+
 ## Legal
 
 This project does **not** include or distribute any copyrighted material. It does
