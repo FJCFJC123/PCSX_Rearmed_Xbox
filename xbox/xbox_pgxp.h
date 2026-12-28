@@ -36,6 +36,9 @@ const pgxp_screen *pgxp_lookup_screen(unsigned int sxy);
 void pgxp_lookup_triangle(unsigned int a, unsigned int b, unsigned int c,
                           const pgxp_screen *hit[3]);
 
+/* Correct a collapsed or reversed NCLIP winding on recent GTE projections. */
+int pgxp_nclip(unsigned int a, unsigned int b, unsigned int c, int mac0);
+
 extern int g_pgxp_mode;          /* current mode (set at boot from the GUI) */
 
 /* (Re)initialise for the active mode: (re)allocates the vertex cache (and the

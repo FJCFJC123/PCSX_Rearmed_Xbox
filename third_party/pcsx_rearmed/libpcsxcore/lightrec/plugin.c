@@ -272,6 +272,11 @@ void cop2_execute(struct lightrec_registers *regs, u32 func, unsigned index)
 		/* This works because regs->cp2c comes right after regs->cp2d,
 		 * so it can be cast to a pcsxCP2Regs pointer. */
 		cp2_ops[index]((psxCP2Regs *) regs->cp2d);
+		/* Keep the GTE's flags and integer fallback. Only PGXP draws
+		 * the fractional positions that can change face orientation. */
+		if (index == OP_CP2_NCLIP && g_pgxp_mode >= PGXP_GEOMETRY)
+			regs->cp2d[24] = pgxp_nclip(regs->cp2d[12], regs->cp2d[13],
+			                           regs->cp2d[14], (s32)regs->cp2d[24]);
 	}
 #ifdef XP_GTE_PROBE
 	xp_gte_leave();

@@ -28,17 +28,26 @@ typedef struct {
 int g_pgxp_mode = PGXP_OFF;
 
 /* The screen cache returns X/Y with affine W. Only the separate
- * register and address shadows consume depth. Keep full floats and the
- * original hash/capacity. Bit 31 distinguishes written tags (including
- * the origin) from zeroed slots. Both 11-bit coordinates fit exactly. */
+ * register and address shadows consume depth. */
 typedef char pgxp_screen_size[sizeof(pgxp_screen) == 12 ? 1 : -1];
 #define PGXP_VC_BITS_SMALL 17u    /* 1.5 MiB for Geometry */
 #define PGXP_VC_BITS_BIG   18u    /* 3 MiB for Memory/Full */
 static pgxp_screen *s_vcache;
 
+/* NCLIP can also operate on arbitrary CPU-written coordinates. Only
+ * trust recent projections for culling, even though the renderer needs
+ * the cache to survive until the command list arrives. The high byte
+ * of each tag indexes a ring of full SXY words. Reusing a slot retires
+ * the old projection without growing the 12-byte screen entries. */
+#define NCLIP_HISTORY 128u
+static unsigned int s_recent[NCLIP_HISTORY];
+static unsigned int s_next;
+
+/* Low 22 bits = two 11-bit coordinates. Bit 22 validates the origin. */
+#define SCREEN_TAG_MASK 0x007fffffu
 static unsigned int screen_tag(unsigned int sxy)
 {
-	return (sxy & 0x07ff07ffu) | 0x80000000u;
+	return (sxy & 0x7ffu) | ((sxy & 0x07ff0000u) >> 5) | 0x00400000u;
 }
 static unsigned int s_vc_bits = PGXP_VC_BITS_SMALL;
 
@@ -166,6 +175,7 @@ void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 		return;
 	if (s_vcache) {
 		unsigned int key = norm_sxy(sxy);
+		unsigned int slot = s_next++ & (NCLIP_HISTORY - 1u);
 		pgxp_screen *entry = &s_vcache[vc_index(key)];
 		/* Every alias of this tag compares to the same integer X/Y.
 		 * Validate once per projection, before adjacent triangles reuse it.
@@ -177,8 +187,9 @@ void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 		if (dy < 0) dy = -dy;
 		entry->x = px;
 		entry->y = py;
+		s_recent[slot] = sxy;
 		entry->tag = (s_tolerance >= 0.0f && (dx > s_tolerance || dy > s_tolerance))
-		           ? 0u : screen_tag(sxy);
+		           ? 0u : screen_tag(sxy) | (slot << 24);
 	}
 	/* MEMORY/FULL: seed the COP2 result register so SWC2/MFC2 can follow the
 	 * precise value into RAM. Tag with the FULL register value (not normalized) so
@@ -489,7 +500,7 @@ const pgxp_screen *pgxp_lookup_screen(unsigned int sxy)
 	if (g_pgxp_mode == PGXP_OFF || !s_vcache)
 		return NULL;
 	e = &s_vcache[vc_index(norm_sxy(sxy))];
-	return e->tag == screen_tag(sxy) ? e : NULL;
+	return (e->tag & SCREEN_TAG_MASK) == screen_tag(sxy) ? e : NULL;
 }
 
 void pgxp_lookup_triangle(unsigned int a, unsigned int b, unsigned int c,
@@ -506,9 +517,32 @@ void pgxp_lookup_triangle(unsigned int a, unsigned int b, unsigned int c,
 	p = &cache[vc_index(norm_sxy(a))];
 	q = &cache[vc_index(norm_sxy(b))];
 	r = &cache[vc_index(norm_sxy(c))];
-	hit[0] = p->tag == screen_tag(a) ? p : NULL;
-	hit[1] = q->tag == screen_tag(b) ? q : NULL;
-	hit[2] = r->tag == screen_tag(c) ? r : NULL;
+	hit[0] = (p->tag & SCREEN_TAG_MASK) == screen_tag(a) ? p : NULL;
+	hit[1] = (q->tag & SCREEN_TAG_MASK) == screen_tag(b) ? q : NULL;
+	hit[2] = (r->tag & SCREEN_TAG_MASK) == screen_tag(c) ? r : NULL;
+}
+
+/* Rounding a thin face to integer SXY can collapse it or reverse its
+ * winding. If the game culls it, the surrounding subpixel edges expose
+ * a hole (e.g. the road in Crash Team Racing). Preserve native MAC0
+ * whenever its sign agrees, including its exact magnitude. */
+int pgxp_nclip(unsigned int a, unsigned int b, unsigned int c, int mac0)
+{
+	const pgxp_screen *v[3];
+	float area;
+	pgxp_lookup_triangle(a, b, c, v);
+	if (!v[0] || !v[1] || !v[2] ||
+	    s_recent[v[0]->tag >> 24] != a ||
+	    s_recent[v[1]->tag >> 24] != b ||
+	    s_recent[v[2]->tag >> 24] != c)
+		return mac0;
+
+	area = (v[0]->x - v[2]->x) * (v[1]->y - v[2]->y)
+	     - (v[0]->y - v[2]->y) * (v[1]->x - v[2]->x);
+	/* Preserve the winding of areas smaller than one integer unit. */
+	if (area > 0.0f && mac0 <= 0) return area < 1.0f ? 1 : (int)area;
+	if (area < 0.0f && mac0 >= 0) return area > -1.0f ? -1 : (int)area;
+	return mac0;
 }
 
 int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow)
