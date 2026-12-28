@@ -198,6 +198,7 @@ static void load_config(void)
 			else if (!strcmp(k, "vmode"))    g_gui_settings.video_mode   = atoi(v);
 			else if (!strcmp(k, "aspect"))   g_gui_settings.aspect       = atoi(v);
 			else if (!strcmp(k, "ftp"))      g_gui_settings.ftp_enabled  = !strcmp(v, "1");
+			else if (!strcmp(k, "multitap")) { int n = atoi(v); g_gui_settings.multitap = n < 0 || n > 2 ? 0 : n; }
 			else if (!strcmp(k, "scan"))     g_gui_settings.scanlines    = !strcmp(v, "1");
 			else if (!strcmp(k, "fps"))      g_gui_settings.show_fps     = !strcmp(v, "1");
 			else if (!strcmp(k, "prefetch")) { int n = atoi(v); xbox_prefetch_lines = n < 0 ? 0 : n > 6 ? 6 : n; }
@@ -238,7 +239,7 @@ void xbox_config_save(void)
 		"roms=%s\ncovers=%s\nbios=%s\n"
 		"cpu=%d\nhle=%d\nregion=%d\nfastboot=%d\n"
 		"volume=%d\nreverb=%d\ninterp=%d\nxapitch=%d\nhwspu=%d\n"
-		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\nftp=%d\nprefetch=%d\nscan=%d\nfps=%d\n",
+		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\nftp=%d\nprefetch=%d\nscan=%d\nfps=%d\nmultitap=%d\n",
 		g_path_roms, g_path_covers, g_path_bios,
 		g_gui_settings.cpu_interp, g_gui_settings.use_hle,
 		g_gui_settings.region, g_gui_settings.fast_boot,
@@ -250,7 +251,8 @@ void xbox_config_save(void)
 		g_gui_settings.chd_live, g_gui_settings.gui_sfx, g_gui_settings.pgxp,
 		g_gui_settings.video_mode, g_gui_settings.aspect,
 		g_gui_settings.ftp_enabled, xbox_prefetch_lines,
-		g_gui_settings.scanlines, g_gui_settings.show_fps);
+		g_gui_settings.scanlines, g_gui_settings.show_fps,
+		g_gui_settings.multitap);
 
 	f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (f == INVALID_HANDLE_VALUE) return;   /* read-only partition (e.g. DVD test) -> skip */

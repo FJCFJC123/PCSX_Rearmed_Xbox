@@ -2333,16 +2333,45 @@ static void draw_fps_counter(void)
 	ov_flush();
 }
 
+/* Short message near the bottom of the picture for about two seconds, e.g. the
+ * controller's analog mode changing. text must stay valid (a string literal)
+ * and use only glyphs in DFONT_CHARS. */
+static const char *g_notice;
+static DWORD g_notice_start;
+extern "C" void xbox_dx8_notice(const char *text)
+{
+	g_notice = text;
+	g_notice_start = GetTickCount();
+}
+static void draw_notice(void)
+{
+	int s = ov_scale(), cell = 2 * s, n = 0, w, h = 5 * cell, x, y;
+	while (g_notice[n]) ++n;
+	w = n * 4 * cell - cell;
+	x = g_img_x + (g_img_w - w) / 2;
+	y = g_img_y + g_img_h - g_img_h / 8 - h;
+	g_ov_n = 0;
+	ov_rect((float)(x - 3*s), (float)(y - 3*s), (float)(w + 6*s), (float)(h + 6*s), 0xff101824);
+	ov_text(x, y, g_notice, 0xfff3f7ff);
+	ov_flush();
+}
+
 /* scanlines = 0 where the target is not a fresh copy of the picture. */
 static void draw_user_overlays(int scanlines)
 {
 	int scan = scanlines && g_gui_settings.scanlines;
 	int fps  = g_gui_settings.show_fps && !xbox_debug_overlay_enabled();
-	if (!scan && !fps) return;
+	int note = 0;
+	if (g_notice) {
+		if (GetTickCount() - g_notice_start < 2000u) note = 1;
+		else g_notice = 0;
+	}
+	if (!scan && !fps && !note) return;
 	set_states();
 	g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 	if (scan) draw_scanlines();
 	if (fps)  draw_fps_counter();
+	if (note) draw_notice();
 }
 
 /* Draw only on the outgoing frame, never into persistent PS1 pages.

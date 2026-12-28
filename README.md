@@ -103,12 +103,25 @@ usual cause is a missing or incomplete BIOS file.
 | Select / Start | Back / Start |
 | D-pad, both analog sticks | D-pad, both sticks |
 
-The pad is presented to games as an analog DualShock in port 1.
+Each controller is a DualShock that starts in digital mode, as a real one does.
+Games that support analog switch it on themselves; older games see the plain
+digital pad they expect.
+
+**Players:** Xbox controller ports 1 and 2 are PS1 ports 1 and 2. For three or
+four players, set **System > Multitap** to the PS1 port the game expects the
+multitap in (usually Port 1). Leave it Off for games that do not support one.
+
+| Multitap | Xbox port 1 | Xbox port 2 | Xbox port 3 | Xbox port 4 |
+|----------|-------------|-------------|-------------|-------------|
+| Off | PS1 port 1 | PS1 port 2 | - | - |
+| Port 1 | 1A | 1B | 1C | 1D |
+| Port 2 | PS1 port 1 | 2A | 2B | 2C |
 
 | Combination | Action |
 |-------------|--------|
-| Hold both triggers + White + Black for 1 second | Save settings and return to the menu |
-| Back + White + Black | Open the fan override panel |
+| Hold both triggers + White + Black for 1 second (player 1) | Save settings and return to the menu |
+| Back + White + Black (player 1) | Open the fan override panel |
+| Hold both stick clicks for about a second | The DualShock's Analog button: toggles analog mode for that controller |
 
 ### In the menu
 
@@ -132,6 +145,7 @@ emulator when you leave the Video menu.
 | Region | **NTSC-U**, NTSC-J, PAL | Set manually to match the game |
 | Fast Boot | **Off**, On | Shortens the BIOS start-up |
 | PS1 CPU | **Normal**, 1.25x, 1.5x, 1.67x | Overclocks the emulated CPU. Dynarec only; resets to Normal every time the menu starts |
+| Multitap | **Off**, Port 1, Port 2 | For 3-4 players. See [Controls](#controls) |
 
 ### Video
 
@@ -243,7 +257,7 @@ The emulator may also write small diagnostic logs beside `default.xbe`
 
 ## Known limitations
 
-- One controller (port 1). No second player, multitap or rumble.
+- No rumble.
 - No save states and no disc-swap option.
 - The two memory cards are shared by all games.
 - Physical PS1 discs in the DVD drive are not supported.

@@ -245,8 +245,11 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 	}
 	psxCpu->ApplyConfig();
 	psxCpu->Reset();
+	/* Pads start in digital mode, like a real DualShock at power-on. Games
+	 * that know the DualShock switch it to analog themselves; older games
+	 * only recognise the digital pad ID and saw no controller when analog
+	 * was forced here. */
 	padReset();
-	padToggleAnalog(0);                    /* force pad 1 into analog mode */
 	psxHwReset();
 	psxBiosInit();
 

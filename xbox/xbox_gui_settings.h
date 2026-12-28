@@ -44,6 +44,7 @@ typedef struct {
 	int ftp_enabled;  /* menu only, off by default */
 	int scanlines;    /* Video > Scanlines: 0/1, drawn on the outgoing frame */
 	int show_fps;     /* Video > Show FPS: 0/1 small top-right counter */
+	int multitap;     /* System > Multitap: 0 off, 1 in PS1 port 1, 2 in PS1 port 2 */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;

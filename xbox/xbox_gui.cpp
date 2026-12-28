@@ -122,6 +122,7 @@ static const char *mem_v[]    = { "64 MB", "128 MB" };
 static const char *sort_v[]   = { "Name", "Recent" };
 static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
 static const char *res_v[]    = { "480 (SD)", "720p", "1080i" };  /* output resolution */
+static const char *tap_v[]    = { "Off", "Port 1", "Port 2" };    /* PS1 port holding the multitap */
 
 /* Row indices: keep in step with the vid_rows / xbox_rows tables below. */
 enum { VID_ASPECT_ROW, VID_RES_ROW, VID_PGXP_ROW, VID_SCAN_ROW, VID_FPS_ROW, VID_DEBUG_ROW };
@@ -134,6 +135,7 @@ static setrow sys_rows[] = {
 	{ "Region",     ROW_CHOICE, region_v, 3, 0, 0 },
 	{ "Fast Boot",  ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "PS1 CPU",    ROW_CHOICE, speed_v,  4, 0, 0 },
+	{ "Multitap",   ROW_CHOICE, tap_v,    3, 0, 0 },
 };
 static setrow vid_rows[] = {
 	{ "Aspect Ratio", ROW_CHOICE, aspect_v, 3, 0, 0 },   /* VID_ASPECT_ROW */
@@ -170,7 +172,7 @@ static setrow dir_rows[] = {
 };
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
-	{ "System Settings", sys_rows,  5 },
+	{ "System Settings", sys_rows,  sizeof(sys_rows)/sizeof(sys_rows[0]) },
 	{ "Video Settings",  vid_rows,  sizeof(vid_rows)/sizeof(vid_rows[0]) },
 	{ "Audio Settings",  aud_rows,  7 },
 	{ "Xbox Settings",   xbox_rows, sizeof(xbox_rows)/sizeof(xbox_rows[0]) },
@@ -262,6 +264,7 @@ static void gui_load_settings(void)
 	sys_rows[2].val = clampi(g_gui_settings.region,     0, 2);
 	sys_rows[3].val = clampi(g_gui_settings.fast_boot,  0, 1);
 	sys_rows[4].val = 0;   /* timing changes never carry over to a new launch */
+	sys_rows[5].val = clampi(g_gui_settings.multitap,   0, 2);
 	aud_rows[0].val = clampi(g_gui_settings.volume,     0, 100);
 	aud_rows[1].val = clampi(g_gui_settings.reverb,     0, 1);
 	aud_rows[2].val = clampi(g_gui_settings.interp,     0, 3);
@@ -300,6 +303,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.region     = sys_rows[2].val;   /* Region */
 	g_gui_settings.fast_boot  = sys_rows[3].val;   /* Fast Boot */
 	g_gui_settings.cpu_speed  = sys_rows[0].val ? 0 : sys_rows[4].val;
+	g_gui_settings.multitap   = sys_rows[5].val;   /* Multitap: off / port 1 / port 2 */
 	g_gui_settings.volume     = aud_rows[0].val;   /* Volume 0..100 */
 	g_gui_settings.reverb     = aud_rows[1].val;   /* Reverb */
 	g_gui_settings.interp     = aud_rows[2].val;   /* Interpolation */
