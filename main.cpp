@@ -22,7 +22,6 @@ extern "C" void xbox_dx8_set_vf(int bits);
 extern "C" void xbox_dx8_prealloc(void);
 extern "C" void *xbox_codepage_alloc(unsigned int size);   /* xbox_codepage.c */
 extern "C" int  xbox_fastmem_init(void);   /* PTE-aliased mirrored RAM self-test */
-extern "C" int  run_gpu_smoke_test(void);
 extern "C" int  run_pcsx_bios_render(void);
 extern "C" int  run_pcsx_cd_boot(const char *iso_path);
 extern "C" const char *xbox_gui_run(void *device);
@@ -138,8 +137,8 @@ void __cdecl main()
     IDirect3DDevice8* dev = NULL;
     /* Enlarge the GPU push-buffer (default 512KB / 32KB kickoff) BEFORE CreateDevice.
      * The 512KB default is what actually capped distinct palette/texture binds per frame
-     * (the "~256 freeze" was push-buffer exhaustion, NOT a palette-HW wall - see
-     * palette-research.md). More headroom lets us raise PAL_MAX_BINDS so the paletted path
+     * (the "~256 freeze" was push-buffer exhaustion, NOT a palette-HW wall).
+     * More headroom lets us raise PAL_MAX_BINDS so the paletted path
      * stops overflowing into the 16bpp fallback. 2MB/64KB: 2MB is a multiple of 64KB and
      * 2MB/64KB=32 (>=4), per the SetPushBufferSize constraints. */
     if (d3d) d3d->SetPushBufferSize(2 * 1024 * 1024, 64 * 1024);

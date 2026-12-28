@@ -4,7 +4,9 @@ REM Same core as the Xbox build; only the present + glue differ. 32-bit because
 REM the lightrec/lightning JIT backend targets x86-32.
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" >nul
 
-set ROOT=H:\OG XBOX Port\SSB\PS1 Emu
+REM ROOT derives from this script's own folder so the build works in any checkout.
+set ROOT=%~dp0
+if "%ROOT:~-1%"=="\" set ROOT=%ROOT:~0,-1%
 set PR=%ROOT%\third_party\pcsx_rearmed
 set OUT=%TEMP%\pcobj
 if not exist "%OUT%" mkdir "%OUT%"

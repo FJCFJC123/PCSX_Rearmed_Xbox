@@ -18,8 +18,6 @@
  *
  * No floating point: the RXDK runtime has no __ftol2_sse, so double->long casts
  * (e.g. from log10) don't link. Volume uses an integer dB table below.
- *
- * See research/hardware-spu-implementation.md.
  */
 #include <xtl.h>
 

@@ -90,11 +90,6 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
-    <ClCompile Include="lr_xbox_test.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
-      <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
     <ClCompile Include="lightrec_stubs.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
@@ -147,11 +142,6 @@
     </ClCompile>
     <ClCompile Include="pcsx_glue_xbox.c">
       <CompileAs>CompileAsC</CompileAs>
-      <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-    <ClCompile Include="pcsx_xbox_test.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="pcsx_stubs.c">
@@ -359,11 +349,6 @@
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile Include="xbox\xbox_gpu_glue.c">
-      <CompileAs>CompileAsC</CompileAs>
-      <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
-      <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;GPU_UNAI;REARMED;USE_GPULIB=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-    <ClCompile Include="gpu_smoke_test.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;GPU_UNAI;REARMED;USE_GPULIB=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>

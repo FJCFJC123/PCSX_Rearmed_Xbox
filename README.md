@@ -1,6 +1,6 @@
 # PCSX-ReARMed for the Original Xbox
 
-**Video Settings > Debug Overlay** controls the [Xbox performance recorder](docs/PROFILING.md). Leave it off to use L3 and R3 in games. Turn it on for performance and memory panels, automatic boot capture and manual recording.
+**Video Settings > Debug Overlay** controls the Xbox performance recorder. Leave it off to use L3 and R3 in games. Turn it on for performance and memory panels, automatic boot capture and manual recording.
 
 A PlayStation 1 emulator for the **Original Xbox (2001 hardware)**, built on the
 PCSX-ReARMed core with the Lightrec dynamic recompiler and a from-scratch
@@ -423,7 +423,6 @@ xbox/                   Xbox platform layer (the xbox_* files below):
 Media/gui/              Committed GUI textures (.dds) and SFX (.wav)
 third_party/            Vendored dependencies (see below); lightrec is locally
                         modified for the PGXP taint pass + value-tracking hooks
-docs/                   Supplementary notes
 ```
 
 ---

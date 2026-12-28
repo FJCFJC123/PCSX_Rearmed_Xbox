@@ -83,3 +83,19 @@ layer_compare.png
 *.opensdf
 Thumbs.db
 desktop.ini
+
+# ---- Development-only material kept out of the repository ----
+/docs/
+/research/
+/tests/
+/host_test/
+/ecm tools/
+/COVERS/
+/palette-research.md
+/gpu_smoke_test.c
+/lr_xbox_test.c
+/pcsx_xbox_test.c
+/pc_flip_log.txt
+/*_log.txt
+*.mcd
+__pycache__/

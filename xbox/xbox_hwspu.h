@@ -6,8 +6,6 @@
  * envelope), running alongside dfsound. When active it "solos" -- the software
  * mix is muted -- so the single hardware-driven voice is unambiguous proof the
  * voice-processor path works before we move all 24 voices over (Phase 3).
- *
- * See research/hardware-spu-implementation.md for the full plan.
  */
 #ifndef XBOX_HWSPU_H
 #define XBOX_HWSPU_H

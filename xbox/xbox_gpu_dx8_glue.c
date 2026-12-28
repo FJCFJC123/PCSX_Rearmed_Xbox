@@ -566,7 +566,7 @@ static unsigned short conv15(unsigned short t)
                             * are tiny (size-aware: P32=128B), so 1024 slots is only ~128KB-1MB. */
 #define PAL_MAX_BINDS 1024 /* per-frame distinct-palette BIND ceiling = cache size, backed by the 2MB
                             * push-buffer (main.cpp). The old "~256 freeze" was push-buffer exhaustion,
-                            * not a palette-HW wall (palette-research.md); cheap P32 loads make it free. */
+                            * not a palette-HW wall; cheap P32 loads make it free. */
 #define TEX_PALETTED 0x40000000
 #define TEX_FROMRT   0x20000000   /* PC hybrid VRAM-RT: framebuffer-feedback read -> sample the RT.
                                    * low 5 bits carry the texpage base (tpage & 0x1f) for UV remap. */
