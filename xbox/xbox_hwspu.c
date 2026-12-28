@@ -30,6 +30,9 @@
 #include "../third_party/pcsx_rearmed/plugins/dfsound/externals.h"
 
 #include "xbox_hwspu.h"
+#include "xbox_profile.h"
+#include "../third_party/pcsx_rearmed/plugins/dfsound/registers.h"
+#include "../third_party/pcsx_rearmed/plugins/dfsound/spu_config.h"
 
 /* device is owned by xbox_sound.c (only one DirectSound object on Xbox). */
 extern LPDIRECTSOUND xbox_sound_device(void);
@@ -107,7 +110,12 @@ static LONG lin_db_q15(int x)
 {
  if (x <= 0)     return -10000;        /* DSBVOLUME_MIN */
  if (x > 32767)  x = 32767;
- return s_lin_db[x >> 10];
+ /* Preserve the quiet end of releases below the original -30 dB floor. */
+ {
+  LONG db=0;
+  while (x < 16384) { x <<= 1; db -= 602; }
+  return db + s_lin_db[x >> 10];
+ }
 }
 
 static unsigned int pitch_to_freq(int raw_pitch)
@@ -193,7 +201,18 @@ static void release_voice(int ch)
 }
 
 /* Apply ADSR envelope * voice L/R volume to the hardware voice's L/R mixbins. */
-static void voice_update_volume(int ch)
+/* Match dfsound's master and GUI gain before converting to dB.
+ * Hardware mixbins can reproduce magnitude but not signed phase. */
+static int master_gain(int sample, unsigned reg)
+{
+ int gain = (short)regAreaGet(reg);
+ if (!(spu.spuCtrl & CTRL_MUTE) || !spu_config.iVolume) return 0;
+ gain = (gain >> 1) * spu_config.iVolume >> 10;
+ if (gain < 0) gain = -gain;
+ if (gain > 65535) gain = 65535;
+ return (sample * gain) >> 14;
+}
+static int voice_update_volume(int ch)
 {
  SPUCHAN            *c = &spu.s_chan[ch];
  DSMIXBINVOLUMEPAIR  pr[3];
@@ -208,6 +227,8 @@ static void voice_update_volume(int ch)
  vl = c->iLeftVolume;  if (vl < 0) vl = -vl; vl <<= 1; if (vl > 32767) vl = 32767;
  vr = c->iRightVolume; if (vr < 0) vr = -vr; vr <<= 1; if (vr > 32767) vr = 32767;
 
+ vl=master_gain(vl,H_SPUcmvolL);
+ vr=master_gain(vr,H_SPUcmvolR);
  ldb = edb + lin_db_q15(vl); if (ldb < -10000) ldb = -10000; if (ldb > 0) ldb = 0;
  rdb = edb + lin_db_q15(vr); if (rdb < -10000) rdb = -10000; if (rdb > 0) rdb = 0;
 
@@ -222,7 +243,7 @@ static void voice_update_volume(int ch)
  }
  mb.dwMixBinCount = (DWORD)n;
  mb.lpMixBinVolumePairs = pr;
- IDirectSoundBuffer_SetMixBinVolumes(g_vbuf[ch], &mb);
+ return SUCCEEDED(IDirectSoundBuffer_SetMixBinVolumes(g_vbuf[ch], &mb));
 }
 
 static void build_voice(int ch)
@@ -235,7 +256,7 @@ static void build_voice(int ch)
  int           repeats, loop_start, src_bytes, n;
  unsigned int  freq;
 
- if (!ds)
+ if (!ds || !c->iRawPitch)
   return;
 
  n = decode_voice(c->pCurr, &repeats, &loop_start, &src_bytes);
@@ -272,15 +293,18 @@ static void build_voice(int ch)
    IDirectSoundBuffer_Unlock(g_vbuf[ch], p1, b1, p2, b2);
   }
 
+ else { release_voice(ch); return; }
  freq = pitch_to_freq(c->iRawPitch);
- IDirectSoundBuffer_SetFrequency(g_vbuf[ch], freq);
- IDirectSoundBuffer_SetVolume(g_vbuf[ch], 0);   /* mixbins carry the attenuation */
- voice_update_volume(ch);
- IDirectSoundBuffer_SetCurrentPosition(g_vbuf[ch], 0);
- if (repeats && loop_start > 0 && loop_start < n)   /* loop the post-attack region */
-  IDirectSoundBuffer_SetLoopRegion(g_vbuf[ch], (DWORD)loop_start * 2,
-                                   (DWORD)(n - loop_start) * 2);
- IDirectSoundBuffer_Play(g_vbuf[ch], 0, 0, repeats ? DSBPLAY_LOOPING : 0);
+ if (FAILED(IDirectSoundBuffer_SetFrequency(g_vbuf[ch], freq)) ||
+     FAILED(IDirectSoundBuffer_SetVolume(g_vbuf[ch], 0)) ||
+     !voice_update_volume(ch) ||
+     FAILED(IDirectSoundBuffer_SetCurrentPosition(g_vbuf[ch], 0)) ||
+     (repeats && loop_start>0 && loop_start<n &&
+      FAILED(IDirectSoundBuffer_SetLoopRegion(g_vbuf[ch],(DWORD)loop_start*2,(DWORD)(n-loop_start)*2))) ||
+     FAILED(IDirectSoundBuffer_Play(g_vbuf[ch],0,0,repeats ? DSBPLAY_LOOPING : 0))) {
+  release_voice(ch);
+  return;
+ }
 
  xbox_hwspu_diag_ch      = ch;
  xbox_hwspu_diag_samples = n;
@@ -294,6 +318,7 @@ void xbox_hwspu_keyon(int ch)
 
  if (!xbox_hwspu_enabled)
   return;
+ release_voice(ch);  /* never leave the old note active across key-on */
  if (xbox_hwspu_sw_mask & (1u << ch))  /* known streaming channel: stay in software */
   return;
  c = &spu.s_chan[ch];
@@ -301,6 +326,13 @@ void xbox_hwspu_keyon(int ch)
   return;
 
  build_voice(ch);
+ if (!g_vbuf[ch]) {
+  /* do_channels visits the new channel immediately after key-on. */
+  xbox_hwspu_sw_mask |= 1u << ch;
+#ifdef XP_GENERAL
+  XP_INC(hw_fallbacks);
+#endif
+ }
 }
 
 /* dfsound wrote [addr, addr+len) of SPU RAM (DMA). Any playing hardware voice
@@ -315,7 +347,8 @@ void xbox_hwspu_ram_written(unsigned int addr, unsigned int len)
   {
    if (!g_vbuf[ch])
     continue;
-   if (addr < g_end[ch] && g_start[ch] < addr + len)   /* ranges overlap */
+   if ((addr < g_end[ch] && g_start[ch] < addr + len) ||
+       (len > SPU_RAM_BYTES - addr && g_start[ch] < len - (SPU_RAM_BYTES - addr)))   /* ranges overlap */
     {
      xbox_hwspu_sw_mask |= (1u << ch);
      release_voice(ch);

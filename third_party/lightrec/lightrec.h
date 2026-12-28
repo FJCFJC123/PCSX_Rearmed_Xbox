@@ -108,6 +108,8 @@ struct lightrec_mem_map {
 	const struct lightrec_mem_map *mirror_of;
 };
 
+struct lightrec_registers;
+
 struct lightrec_ops {
 	void (*cop2_notify)(struct lightrec_state *state, u32 op, u32 data);
 	void (*cop2_op)(struct lightrec_state *state, u32 op);
@@ -117,6 +119,14 @@ struct lightrec_ops {
 	/* PGXP value tracking: called after a load/store (op = the MIPS opcode) when
 	 * PGXP is enabled. Reads operands from the synced register file. */
 	void (*pgxp)(struct lightrec_state *state, u32 op);
+	/* Set only for a synchronous, register-only arithmetic callback
+	 * which never changes the emulation clock or re-enters the CPU. */
+	_Bool cop2_register_only;
+#ifdef _M_IX86
+	/* Optional 64-entry table, indexed by the command's low six bits.
+	 * NULL entries use cop2_op. The table stays valid for the JIT lifetime. */
+	void (*const *cop2_direct)(struct lightrec_registers *, u32);
+#endif
 };
 
 struct lightrec_registers {

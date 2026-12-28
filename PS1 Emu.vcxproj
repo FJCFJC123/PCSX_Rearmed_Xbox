@@ -13,6 +13,7 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="xbox\xbox_gui.cpp" />
+    <ClCompile Include="xbox\xbox_ftp.cpp" />
     <ClCompile Include="xbox\xbox_paths.c">
       <CompileAs>CompileAsC</CompileAs>
     </ClCompile>
@@ -244,6 +245,8 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;LIGHTREC_STATIC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="xbox\xbox_fan.c" />
+    <ClInclude Include="xbox\xbox_fan.h" />
     <ClCompile Include="xbox\xbox_input.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -456,7 +459,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>xboxkrnl.lib;libcmtd.lib;xapilibd.lib;d3d8d.lib;d3dx8d.lib;dsoundd.lib;xgraphicsd.lib</AdditionalDependencies>
+      <AdditionalDependencies>xboxkrnl.lib;libcmtd.lib;xapilibd.lib;d3d8d.lib;d3dx8d.lib;dsoundd.lib;xgraphicsd.lib;xnetd.lib</AdditionalDependencies>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <BaseAddress>
       </BaseAddress>
@@ -503,7 +506,7 @@ MKDIR "$(OutDir)XISO"
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>xboxkrnl.lib;libcmt.lib;xapilib.lib;d3d8.lib;d3dx8.lib;dsound.lib;xgraphics.lib</AdditionalDependencies>
+      <AdditionalDependencies>xboxkrnl.lib;libcmt.lib;xapilib.lib;d3d8.lib;d3dx8.lib;dsound.lib;xgraphics.lib;xnet.lib</AdditionalDependencies>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <BaseAddress>
       </BaseAddress>
@@ -525,6 +528,44 @@ MKDIR "$(OutDir)XISO"
 "$(RXDK_LIBS)bin\xdvdfs.exe" pack "$(OutDir)Build\$(ProjectName)" "$(OutDir)XISO\$(ProjectName).iso"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
+  <!-- The standard Xbox release includes the general optimizations and the
+       optional recorder. Explicit profiler configurations keep their flags. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' And '$(PsxProfile)' == ''">
+    <PsxProfile>true</PsxProfile>
+    <ProfileGeneral>true</ProfileGeneral>
+    <ProfileCombined>true</ProfileCombined>
+    <ProfileJit>true</ProfileJit>
+    <ProfileBoot Condition="'$(ProfileBoot)' == ''">true</ProfileBoot>
+    <ProfileTag Condition="'$(ProfileTag)' == ''">pcsx_</ProfileTag>
+  </PropertyGroup>
+  <PropertyGroup>
+    <GeneralDefine Condition="'$(ProfileGeneral)' == 'true'">XP_GENERAL;XP_PROBE;</GeneralDefine>
+    <ProfileTag Condition="'$(ProfileTag)' == ''">local</ProfileTag>
+    <CombinedDefine Condition="'$(ProfileCombined)' == 'true'">XP_COMBINED;</CombinedDefine>
+    <JitProfileDefine Condition="'$(ProfileJit)' == 'true'">XP_JIT_TRACE;</JitProfileDefine>
+    <Driver2Define Condition="'$(Driver2Wait)' == 'true'">XP_DRIVER2_WAIT;</Driver2Define>
+    <ProfileBootDefine Condition="'$(ProfileBoot)' == 'true'">XP_BOOT;</ProfileBootDefine>
+  </PropertyGroup>
+  <ItemGroup>
+    <ClCompile Include="xbox\xbox_profile.c" Condition="'$(PsxProfile)' == 'true'" />
+    <ClInclude Include="xbox\xbox_profile.h" />
+    <ClInclude Include="xbox\xbox_combined.h" />
+    <ClInclude Include="xbox\xbox_cache_probe.h" />
+    <ClInclude Include="xbox\xbox_driver2_wait.h" />
+    <ClInclude Include="xbox\xbox_wait.h" />
+    <ClInclude Include="xbox\xbox_wait_runtime.h" />
+  </ItemGroup>
+  <ItemDefinitionGroup Condition="'$(PsxProfile)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>PSX_PROFILE;XP_BUILD=$(ProfileTag);$(ProfileBootDefine)$(Driver2Define)$(JitProfileDefine)$(CombinedDefine)$(GeneralDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <Target Name="ValidateProfileTag" BeforeTargets="PrepareForBuild" Condition="'$(PsxProfile)' == 'true'">
+    <Error Condition="'$(ProfileGeneral)' == 'true' And '$(ProfileCombined)' != 'true'" Text="ProfileGeneral requires ProfileCombined." />
+    <Error Condition="'$(ProfileCombined)' == 'true' And '$(ProfileJit)' != 'true'" Text="ProfileCombined requires ProfileJit." />
+    <Error Condition="'$(Driver2Wait)' == 'true' And '$(ProfileJit)' == 'true'" Text="ProfileJit and Driver2Wait require separate captures." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(ProfileTag)', '^[a-zA-Z][a-zA-Z0-9_]{0,11}$'))" Text="ProfileTag must be a short identifier (1 to 12 letters, digits or underscores)." />
+  </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

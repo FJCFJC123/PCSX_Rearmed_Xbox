@@ -9,6 +9,7 @@
  * future fast direct-mapped Xbox memory (XPhysicalAllocEx + PTE aliasing) plugs
  * in by setting LIGHTREC_CUSTOM_MAP=1.
  */
+#include "xbox/xbox_profile.h"
 #include <zlib.h>
 
 #include "psxcommon.h"
@@ -152,6 +153,18 @@ unsigned int xbox_loop_code[7];
 unsigned int xbox_t1_mode, xbox_t1_rate, xbox_t1_targ;
 unsigned int xbox_t2_mode, xbox_t2_rate, xbox_t2_targ;
 extern void xbox_frame_limit(void);  /* xbox_frametime.c: wall-clock master clock */
-void EmuUpdate(void)                  { xbox_frame_limit(); } /* per-vsync: pace to realtime */
+void EmuUpdate(void)
+{
+#ifdef PSX_PROFILE
+	extern void xbox_profile_poll_pad(void);
+	xbox_profile_poll_pad();
+#endif
+	XP_BEGIN(limiter);
+	xbox_frame_limit();
+	XP_END(limiter);
+#ifdef PSX_PROFILE
+	xp_boundary();
+#endif
+}
 void spuUpdate(void)                  { }
 void spuDelayedIrq(void)              { }

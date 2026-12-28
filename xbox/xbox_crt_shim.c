@@ -95,9 +95,12 @@ int __cdecl __stdio_common_vsprintf(unsigned __int64 options, char *buffer,
             break;
         }
         case 'd': case 'i': {
-            long long v = lng ? va_arg(arglist, long long) : va_arg(arglist, int);
+            /* Xbox x86 is ILP32. Consuming a single l as ll also skips
+             * the following argument, e.g. the timestamp after a file size. */
+            long long v = lng >= 2 ? va_arg(arglist, long long)
+                        : lng == 1 ? va_arg(arglist, long) : va_arg(arglist, int);
             int neg = v < 0;
-            unsigned long long uv = neg ? (unsigned long long)(-v) : (unsigned long long)v;
+            unsigned long long uv = neg ? 0ULL - (unsigned long long)v : (unsigned long long)v;
             int nd = u_to_str(uv, 10, 0, tmp);
             int total = nd + (neg ? 1 : 0);
             if (!left && !zero) sb_pad(&s, ' ', width - total);
@@ -110,9 +113,9 @@ int __cdecl __stdio_common_vsprintf(unsigned __int64 options, char *buffer,
         case 'u': case 'x': case 'X': case 'p': {
             int base = (*f == 'u') ? 10 : 16;
             int upper = (*f == 'X');
-            unsigned long long uv = (lng || *f == 'p')
-                ? va_arg(arglist, unsigned long long)
-                : va_arg(arglist, unsigned int);
+            unsigned long long uv = *f == 'p' ? (size_t)va_arg(arglist, void *)
+                : lng >= 2 ? va_arg(arglist, unsigned long long)
+                : lng == 1 ? va_arg(arglist, unsigned long) : va_arg(arglist, unsigned int);
             int nd = u_to_str(uv, base, upper, tmp);
             if (!left) sb_pad(&s, zero ? '0' : ' ', width - nd);
             while (nd) sb_putc(&s, tmp[--nd]);

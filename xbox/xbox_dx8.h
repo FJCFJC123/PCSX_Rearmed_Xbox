@@ -11,6 +11,50 @@
 extern "C" {
 #endif
 
+/* Display alpha tracks PSX bit 15 for E6 check-and-set additive
+ * passes. Encode screen state in the queued batch, never in the
+ * native feedback replay's ordinary blend number. */
+extern unsigned int xbox_gpu_mask_mode;
+enum { DX8_MASK_ACTIVE = 4, DX8_MASK_SOLID = 8 };
+enum { DX8_MASK_ADD = 5, DX8_MASK_CLEAR = 6 };
+#ifdef __cplusplus
+static inline int dx8_flat_batch(int blend)
+{
+	return (blend == 2 && (xbox_gpu_mask_mode & 3) == 3) ? DX8_MASK_ADD : blend;
+}
+static inline int dx8_texture_batch(int blend)
+{
+	return (!blend && (xbox_gpu_mask_mode & DX8_MASK_SOLID)) ? DX8_MASK_CLEAR : blend;
+}
+#endif
+
+/* When the second target cannot be allocated, draws for both pages go
+ * to page zero. Only alias a read of freshly rendered content. A stored
+ * page request (0/1) must still fail if that specific page is missing. */
+#define DX8_RENDERED_BAND1 2
+#ifdef __cplusplus
+static inline int dx8_snapshot_source(int band, int have_second)
+{
+	return band == DX8_RENDERED_BAND1 ? (have_second ? 1 : 0) : band;
+}
+#endif
+
+/* Copy one full, rendered display page without swapping the two bands. */
+int xbox_dx8_copy_band(int from, int to);
+int xbox_dx8_move_row(int band, int sx, int dx, int y, int w, int h);
+
+/* Full-color 1:1 restores. Fall back to 1555 on allocation or lock failure. */
+#define DX8_STRIP_ROWS 8
+int xbox_dx8_restore_strip(const void *pixels, int w, int h, int x, int y);
+
+/* A successful read lock must be paired with xbox_dx8_bb_snapshot_end. */
+const unsigned int *xbox_dx8_snapshot_band(int band, int *width, int *height, int *pitch);
+void xbox_dx8_bb_snapshot_end(void);
+
+/* Exclusive right and bottom. Native bounds also constrain VRAM replay. */
+typedef struct { int left, top, right, bottom; } dx8_area;
+void xbox_dx8_draw_area(const dx8_area *screen, const dx8_area *native);
+
 /* one PS1 vertex after draw-offset, ready for the NV2A. color = 0xAARRGGBB.
  * nx,ny = NATIVE VRAM position (raw GTE coord + E5 drawing offset), used by the
  * hybrid VRAM-RT mirror; the Xbox backend ignores them (Phase 3). */
@@ -36,7 +80,7 @@ void xbox_dx8_set_screen(int fb_w, int fb_h);
 void xbox_dx8_set_aspect(int aspect);
 int  xbox_dx8_img_w(void);             /* width of the image area (pixels) */
 int  xbox_dx8_img_h(void);             /* height of the image area (pixels) */
-int  xbox_dx8_img_x(void);             /* left edge of the image area (pillarbox offset) */
+int  xbox_dx8_img_x(void);             /* left edge of picture on the current game page */
 int  xbox_dx8_img_y(void);             /* top edge of the image area (letterbox offset) */
 void xbox_dx8_set_req_mode(int vm);    /* DIAG: the video_mode main() loaded from cfg (0/1/2) */
 void xbox_dx8_set_vf(int bits);        /* DIAG: XGetVideoFlags HD bits (1=480p 2=720p 4=1080i 8=wide) */
@@ -57,6 +101,9 @@ void xbox_dx8_clear_rect(int x, int y, int w, int h, unsigned long argb);
  * can't create textures mid-scene). The glue fills a slot (lock+copy) on a
  * cache miss and draws with it. */
 int  xbox_dx8_tex_slots(void);
+#ifndef PC_DX8
+int  xbox_dx8_grow_direct(void);
+#endif
 int  xbox_dx8_ram_mb(void);             /* DIAG: total physical RAM (MB) the kernel reports */
 int  xbox_dx8_phys_lo_mb(void);         /* DIAG: lowest texture-pool physaddr (MB) */
 int  xbox_dx8_phys_hi_mb(void);         /* DIAG: highest texture-pool physaddr (MB) */
@@ -84,8 +131,23 @@ void xbox_dx8_idx_update(int slot, const unsigned char *idx_256x256);          /
 void xbox_dx8_pal_update(int palslot, const unsigned int *pal_argb, int ncol); /* fill CLUT palette */
 void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslot, int palslot, int blend);
 
-/* present the visible framebuffer rect (RT coords) to the 640x480 screen */
+/* A display that cannot fit a second, disjoint buffer in VRAM is
+ * already unambiguous on its first flip. Otherwise retain the existing
+ * detection for titles that reuse one of several possible bands. */
+int xbox_single_scanout(void);
+static __inline int xbox_dx8_show_draw_band(int stable_flips)
+{
+	return stable_flips >= 2 || xbox_single_scanout();
+}
+
+/* Desktop stages an image before presenting. Xbox can read packed VRAM
+ * directly during presentation and never retains the caller's pointer. */
+#ifdef PC_DX8
 void xbox_dx8_present(int src_x, int src_y, int w, int h);
+#else
+void xbox_dx8_present_vram(int src_x, int src_y, int w, int h,
+                           const unsigned short *rgb24_vram);
+#endif
 
 /* draw the displayed VRAM region (A1R5G5B5) as a full-screen background -- used
  * for image-only frames (loading screens / logos uploaded to VRAM, no polys). */

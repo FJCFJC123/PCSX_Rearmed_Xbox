@@ -529,7 +529,7 @@ _jit_prolog(jit_state_t *_jit)
     jit_check_frame();
 #endif
     _jitc->function->self.call = jit_call_default;
-    jit_alloc((jit_pointer_t *)&_jitc->function->regoff,
+    work_alloc((jit_pointer_t *)&_jitc->function->regoff,
 	      _jitc->reglen * sizeof(jit_int32_t));
 
     /* _no_link here does not mean the jit_link() call can be removed

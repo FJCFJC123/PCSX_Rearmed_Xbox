@@ -417,71 +417,126 @@ static u32 DIVIDE_(s16 n, u16 d) {
 }
 #endif
 
-void gteRTPS(psxCP2Regs *regs) {
-	int quotient;
-	s64 tmp;
+/* A binary32 float represents every integer through 2^24. With any
+ * signed 16-bit matrix, a vertex L1 norm at most 512 suffices. With
+ * signed 14-bit coefficients, 2048 suffices. If all three coordinates
+ * share a power of two d, all products AND partial sums are multiples
+ * of d. The same bound applies to their magnitudes divided by d. */
+static inline int gte_rotation_exact(const psxCP2Regs *regs, s32 x, s32 y, s32 z)
+{
+	const u32 *m = regs->CP2C.r;
+	u32 sum = (x < 0 ? -x : x) + (y < 0 ? -y : y) + (z < 0 ? -z : z);
+	u32 bits;
+	if (sum <= 512) return 1;
+	if (sum > 2048) {
+		/* The lowest bit of the OR gives the common power of two.
+		 * Even three -32768 components need at most a factor of 64. */
+		u32 mask = (u32)(x | y | z) | 64u;
+		u32 divisor = mask & (0u - mask);
+		if (sum > 2048u * divisor) return 0;
+	}
+	bits = (m[0] ^ (m[0] << 1)) | (m[1] ^ (m[1] << 1)) |
+	       (m[2] ^ (m[2] << 1)) | (m[3] ^ (m[3] << 1)) |
+	       ((m[4] ^ (m[4] << 1)) & 0xffffu);
+	return !(bits & 0xc000c000u);
+}
 
-#ifdef GTE_LOG
-	GTE_LOG("GTE RTPS\n");
-#endif
-	gteFLAG = 0;
+/* For a signed 15-bit vertex, even three worst-case matrix products
+ * fit in a signed word (3 * 32768 * 16384). An exact rotation also
+ * fits, since its absolute sum is at most 64 * 2^24. Bound translation as
+ * well so the shifted dot product cannot overflow its MAC. Keep the
+ * original wide arithmetic and flag checks for all other inputs. */
+static inline int gte_rtp_vertex(psxCP2Regs *regs, int v, s32 vx, s32 vy, s32 vz,
+                                 struct gte_rotation *out)
+{
+	s32 mx, my, mz, ix, iy, z, q, sx, sy;
+	s64 x;
+	int exact = out && gte_rotation_exact(regs, vx, vy, vz);
+	if ((exact || ((vx + 16384u) | (vy + 16384u) | (vz + 16384u)) < 32768u) &&
+	    ((gteTRX + 0x40000000u) | (gteTRY + 0x40000000u) |
+	     (gteTRZ + 0x40000000u)) < 0x80000000u) {
+		s32 dx = gteR11 * vx + gteR12 * vy + gteR13 * vz;
+		s32 dy = gteR21 * vx + gteR22 * vy + gteR23 * vz;
+		s32 dz = gteR31 * vx + gteR32 * vy + gteR33 * vz;
+		if (out) {
+			out->x = dx;
+			out->y = dy;
+			out->z = dz;
+			out->exact = exact;
+		}
+		mx = gteTRX + (dx >> 12);
+		my = gteTRY + (dy >> 12);
+		mz = gteTRZ + (dz >> 12);
+	} else {
+		if (out) out->exact = 0;
+		mx = A1(((s64)gteTRX * 4096 + gteR11 * vx + gteR12 * vy + gteR13 * vz) >> 12);
+		my = A2(((s64)gteTRY * 4096 + gteR21 * vx + gteR22 * vy + gteR23 * vz) >> 12);
+		mz = A3(((s64)gteTRZ * 4096 + gteR31 * vx + gteR32 * vy + gteR33 * vz) >> 12);
+	}
+	/* Use full-width locals through projection. Reloading a just-written
+	 * 16-bit IR or SZ field stalls the x86 store/load pipeline. */
+	ix = limB1(mx, 0);
+	iy = limB2(my, 0);
+	gteMAC1 = mx;
+	gteMAC2 = my;
+	gteMAC3 = mz;
+	gteIR1 = ix;
+	gteIR2 = iy;
+	gteIR3 = limB3(mz, 0);
+	z = limD(mz);
+	fSZ(v) = z;
+	q = limE(DIVIDE(gteH, z));
 
-	gteMAC1 = A1((((s64)gteTRX << 12) + (gteR11 * gteVX0) + (gteR12 * gteVY0) + (gteR13 * gteVZ0)) >> 12);
-	gteMAC2 = A2((((s64)gteTRY << 12) + (gteR21 * gteVX0) + (gteR22 * gteVY0) + (gteR23 * gteVZ0)) >> 12);
-	gteMAC3 = A3((((s64)gteTRZ << 12) + (gteR31 * gteVX0) + (gteR32 * gteVY0) + (gteR33 * gteVZ0)) >> 12);
-	gteIR1 = limB1(gteMAC1, 0);
-	gteIR2 = limB2(gteMAC2, 0);
-	gteIR3 = limB3(gteMAC3, 0);
-	gteSZ0 = gteSZ1;
-	gteSZ1 = gteSZ2;
-	gteSZ2 = gteSZ3;
-	gteSZ3 = limD(gteMAC3);
-	quotient = limE(DIVIDE(gteH, gteSZ3));
-	gteSXY0 = gteSXY1;
-	gteSXY1 = gteSXY2;
-	/* X offset-from-center scaled by gte_x_num/4 for widescreen FOV (16:9 = 3/4,
-	 * off = 4/4 identity). >>2 instead of /4: the product is a multiple of 4 only
-	 * for the identity case, but a 1-LSB truncation on the widescreen path is well
-	 * below sub-pixel and matched by the PGXP producer's float scale. */
-	gteSX2 = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient * gte_x_num >> 2)) >> 16);
-	gteSY2 = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
+	x = (s64)ix * q;
+	if (gte_x_num != 4) x = x * gte_x_num >> 2;
+	sx = limG1(F((s64)gteOFX + x) >> 16);
+	sy = limG2(F((s64)gteOFY + (s64)iy * q) >> 16);
+	regs->CP2D.r[12 + v] = (u16)sx | ((u32)sy << 16);
+	return q;
+}
 
-	tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
+static inline void gte_rtp_depth(psxCP2Regs *regs, int quotient)
+{
+	s64 tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
 	gteMAC0 = F(tmp);
 	gteIR0 = limH(tmp >> 12);
 }
 
-void gteRTPT(psxCP2Regs *regs) {
+void gteRTPS_with_rotation(psxCP2Regs *regs, struct gte_rotation *out) {
 	int quotient;
-	int v;
-	s32 vx, vy, vz;
-	s64 tmp;
+#ifdef GTE_LOG
+	GTE_LOG("GTE RTPS\n");
+#endif
+	gteFLAG = 0;
+	gteSZ0 = gteSZ1;
+	gteSZ1 = gteSZ2;
+	gteSZ2 = gteSZ3;
+	gteSXY0 = gteSXY1;
+	gteSXY1 = gteSXY2;
+	quotient = gte_rtp_vertex(regs, 2, gteVX0, gteVY0, gteVZ0, out);
+	gte_rtp_depth(regs, quotient);
+}
 
+void gteRTPT_with_rotation(psxCP2Regs *regs, struct gte_rotation out[3]) {
+	int v, quotient;
 #ifdef GTE_LOG
 	GTE_LOG("GTE RTPT\n");
 #endif
 	gteFLAG = 0;
-
 	gteSZ0 = gteSZ3;
-	for (v = 0; v < 3; v++) {
-		vx = VX(v);
-		vy = VY(v);
-		vz = VZ(v);
-		gteMAC1 = A1((((s64)gteTRX << 12) + (gteR11 * vx) + (gteR12 * vy) + (gteR13 * vz)) >> 12);
-		gteMAC2 = A2((((s64)gteTRY << 12) + (gteR21 * vx) + (gteR22 * vy) + (gteR23 * vz)) >> 12);
-		gteMAC3 = A3((((s64)gteTRZ << 12) + (gteR31 * vx) + (gteR32 * vy) + (gteR33 * vz)) >> 12);
-		gteIR1 = limB1(gteMAC1, 0);
-		gteIR2 = limB2(gteMAC2, 0);
-		gteIR3 = limB3(gteMAC3, 0);
-		fSZ(v) = limD(gteMAC3);
-		quotient = limE(DIVIDE(gteH, fSZ(v)));
-		fSX(v) = limG1(F((s64)gteOFX + ((s64)gteIR1 * quotient * gte_x_num >> 2)) >> 16); /* widescreen X scale */
-		fSY(v) = limG2(F((s64)gteOFY + ((s64)gteIR2 * quotient)) >> 16);
-	}
+	for (v = 0; v < 3; v++)
+		quotient = gte_rtp_vertex(regs, v, VX(v), VY(v), VZ(v), out ? &out[v] : NULL);
+	gte_rtp_depth(regs, quotient);
+}
 
-	tmp = (s64)gteDQB + ((s64)gteDQA * quotient);
-	gteMAC0 = F(tmp);
-	gteIR0 = limH(tmp >> 12);
+void gteRTPS(psxCP2Regs *regs)
+{
+	gteRTPS_with_rotation(regs, NULL);
+}
+
+void gteRTPT(psxCP2Regs *regs)
+{
+	gteRTPT_with_rotation(regs, NULL);
 }
 
 void gteMVMVA(psxCP2Regs *regs) {
@@ -514,29 +569,39 @@ void gteNCLIP(psxCP2Regs *regs) {
 #endif
 	gteFLAG = 0;
 
-	gteMAC0 = F((s64)gteSX0 * (gteSY1 - gteSY2) +
-				gteSX1 * (gteSY2 - gteSY0) +
-				gteSX2 * (gteSY0 - gteSY1));
+	/* The same signed double area with two wide products. Keep the
+	 * deltas wide enough for positions written directly by the CPU. */
+	gteMAC0 = F((s64)(gteSX0 - gteSX2) * (gteSY1 - gteSY2) -
+	            (s64)(gteSX1 - gteSX2) * (gteSY0 - gteSY2));
+}
+
+/* Four unsigned depths sum to at most 262140. For the common
+ * scale range even the four-term product fits a signed word. Keep F
+ * on the wide path for arbitrary control register writes. */
+static inline void gte_average_z(psxCP2Regs *regs, s32 scale, s32 sum)
+{
+	s32 mac;
+	gteFLAG = 0;
+	if ((u32)scale + 8192u <= 16384u)
+		mac = scale * sum;
+	else
+		mac = (s32)F((s64)scale * sum);
+	gteMAC0 = mac;
+	gteOTZ = limD(mac >> 12);
 }
 
 void gteAVSZ3(psxCP2Regs *regs) {
 #ifdef GTE_LOG
 	GTE_LOG("GTE AVSZ3\n");
 #endif
-	gteFLAG = 0;
-
-	gteMAC0 = F((s64)gteZSF3 * (gteSZ1 + gteSZ2 + gteSZ3));
-	gteOTZ = limD(gteMAC0 >> 12);
+	gte_average_z(regs, gteZSF3, gteSZ1 + gteSZ2 + gteSZ3);
 }
 
 void gteAVSZ4(psxCP2Regs *regs) {
 #ifdef GTE_LOG
 	GTE_LOG("GTE AVSZ4\n");
 #endif
-	gteFLAG = 0;
-
-	gteMAC0 = F((s64)gteZSF4 * (gteSZ0 + gteSZ1 + gteSZ2 + gteSZ3));
-	gteOTZ = limD(gteMAC0 >> 12);
+	gte_average_z(regs, gteZSF4, gteSZ0 + gteSZ1 + gteSZ2 + gteSZ3);
 }
 
 void gteSQR(psxCP2Regs *regs) {
@@ -939,6 +1004,36 @@ void gteINTPL(psxCP2Regs *regs) {
 	GTE_LOG("GTE INTPL\n");
 #endif
 	gteFLAG = 0;
+	/* When all three differences fit signed halfwords there is no
+	 * accumulator overflow or input saturation. A far color is s32
+	 * and IR is s16, so subtracting modulo 2^32 cannot turn an
+	 * overflowing difference into a signed halfword. */
+	if (shift) {
+		const s32 r = gteIR1, g = gteIR2, b = gteIR3, t = gteIR0;
+		const u32 dr = (u32)gteRFC - r, dg = (u32)gteGFC - g, db = (u32)gteBFC - b;
+		if (((dr + 32768u) | (dg + 32768u) | (db + 32768u)) <= 65535u) {
+			const s32 x = r + ((t * (s32)dr) >> 12);
+			const s32 y = g + ((t * (s32)dg) >> 12);
+			const s32 z = b + ((t * (s32)db) >> 12);
+			gteMAC1 = x;
+			gteMAC2 = y;
+			gteMAC3 = z;
+			gteIR1 = limB1(x, lm);
+			gteIR2 = limB2(y, lm);
+			gteIR3 = limB3(z, lm);
+			gteRGB0 = gteRGB1;
+			gteRGB1 = gteRGB2;
+			/* Each limiter may set FLAG. Sequence them explicitly. */
+			{
+				u32 rgb = (gteRGB & 0xff000000u) | limC1(x >> 4);
+				rgb |= limC2(y >> 4) << 8;
+				rgb |= limC3(z >> 4) << 16;
+				gteRGB2 = rgb;
+			}
+			return;
+		}
+	}
+
 
 	gteMAC1 = ((gteIR1 << 12) + (gteIR0 * limB1(A1U((s64)gteRFC - gteIR1), 0))) >> shift;
 	gteMAC2 = ((gteIR2 << 12) + (gteIR0 * limB2(A2U((s64)gteGFC - gteIR2), 0))) >> shift;

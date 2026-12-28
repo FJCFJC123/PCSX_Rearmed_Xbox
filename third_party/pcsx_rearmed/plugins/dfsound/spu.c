@@ -18,6 +18,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include "../../../../xbox/xbox_profile.h"
 #include <assert.h>
 #include "stdafx.h"
 
@@ -1035,7 +1036,7 @@ static const void * const worker = NULL;
 // here is the main job handler...
 ////////////////////////////////////////////////////////////////////////
 
-void do_samples(unsigned int cycles_to, int force_no_thread)
+static void mix_to_cycle(unsigned int cycles_to, int force_no_thread)
 {
  unsigned int silentch;
  int cycle_diff;
@@ -1044,7 +1045,7 @@ void do_samples(unsigned int cycles_to, int force_no_thread)
  cycle_diff = cycles_to - spu.cycles_played;
  if (cycle_diff < -64*1048576 || cycle_diff > 64*1048576)  /* TEST: raised from 2M so big jumps are processed, not dropped */
   {
-   { extern unsigned int xbox_spu_desync; xbox_spu_desync++; }  /* DIAG */
+   { extern unsigned int xbox_spu_desync; xbox_spu_desync++; XP_INC(spu_desync); }  /* DIAG */
    log_unhandled("desync %u %d\n", cycles_to, cycle_diff);
    spu.cycles_played = cycles_to;
    return;
@@ -1218,13 +1219,25 @@ void schedule_next_irq(void)
 
 // rearmed: called dynamically now
 
+void do_samples(unsigned int cycles_to, int force_no_thread)
+{
+#ifdef XP_GENERAL
+ XP_INC(mix_catchups);
+ XP_BEGIN(spu);
+#endif
+ mix_to_cycle(cycles_to, force_no_thread);
+#ifdef XP_GENERAL
+ XP_END(spu);
+#endif
+}
+
 void CALLBACK SPUasync(unsigned int cycle, unsigned int flags)
 {
  {                                                    // SPU-mix profiler (overlay "SPU" row)
   extern void xbox_spu_prof_begin(void);
   xbox_spu_prof_begin();
  }
- do_samples(cycle, 0);
+ mix_to_cycle(cycle, 0);
  {
   extern void xbox_spu_prof_end(void);
   xbox_spu_prof_end();
@@ -1237,8 +1250,11 @@ void CALLBACK SPUasync(unsigned int cycle, unsigned int flags)
   {                                                   // hardware-SPU prototype (branch hard-spu)
    extern int xbox_hwspu_enabled;
    extern void xbox_hwspu_frame(void);
-   if (xbox_hwspu_enabled)
+   if (xbox_hwspu_enabled) {
+    XP_BEGIN(spu);
     xbox_hwspu_frame();
+    XP_END(spu);
+   }
   }
   out_current->feed(spu.pSpuBuffer, (unsigned char *)spu.pS - spu.pSpuBuffer);
   spu.pS = (short *)spu.pSpuBuffer;

@@ -795,6 +795,12 @@ _jit_data(jit_state_t *_jit, const void *data,
 static void
 _new_pool(jit_state_t *_jit)
 {
+#ifdef XP_COMBINED
+    extern unsigned xp_pool_size(unsigned);
+    const jit_int32_t node_count = xp_pool_size(_jitc->pool.offset);
+#else
+    const jit_int32_t node_count = 1024;
+#endif
     jit_node_t		*list;
     jit_int32_t		 offset;
 
@@ -807,10 +813,10 @@ _new_pool(jit_state_t *_jit)
 		    length * sizeof(jit_node_t *));
 	_jitc->pool.length = length;
     }
-    jit_alloc((jit_pointer_t *)(_jitc->pool.ptr + _jitc->pool.offset),
-	      sizeof(jit_node_t) * 1024);
+    work_alloc((jit_pointer_t *)(_jitc->pool.ptr + _jitc->pool.offset),
+	      sizeof(jit_node_t) * node_count);
     list = _jitc->pool.ptr[_jitc->pool.offset];
-    for (offset = 1; offset < 1024; offset++, list++)
+    for (offset = 1; offset < node_count; offset++, list++)
 	list->next = list + 1;
     list->next = _jitc->list;
     _jitc->list = _jitc->pool.ptr[_jitc->pool.offset];
@@ -892,7 +898,10 @@ jit_new_state(void)
     jit_state_t		*_jit;
 
     jit_alloc((jit_pointer_t *)&_jit, sizeof(jit_state_t));
-    jit_alloc((jit_pointer_t *)&_jitc, sizeof(jit_compiler_t));
+#ifdef JIT_LIGHTREC_WORKSPACE
+    jit_work_begin(_jit);
+#endif
+    work_alloc((jit_pointer_t *)&_jitc, sizeof(jit_compiler_t));
     jit_regset_new(&_jitc->regarg);
     jit_regset_new(&_jitc->regsav);
     jit_regset_new(&_jitc->reglive);
@@ -901,20 +910,29 @@ jit_new_state(void)
 
     jit_init();
 
-    jit_alloc((jit_pointer_t *)&_jitc->spill,
+    work_alloc((jit_pointer_t *)&_jitc->spill,
 	      _jitc->reglen * sizeof(jit_node_t*));
-    jit_alloc((jit_pointer_t *)&_jitc->gen,
+    work_alloc((jit_pointer_t *)&_jitc->gen,
 	      _jitc->reglen * sizeof(jit_int32_t));
-    jit_alloc((jit_pointer_t *)&_jitc->values,
+    work_alloc((jit_pointer_t *)&_jitc->values,
 	      _jitc->reglen * sizeof(jit_value_t));
 
-    jit_alloc((jit_pointer_t *)&_jitc->patches.ptr,
+#ifdef JIT_LIGHTREC_WORKSPACE
+    /* One Lightrec block normally needs one function and few patches.
+     * The x86 backend expands both arrays on demand. */
+    work_alloc((jit_pointer_t *)&_jitc->patches.ptr,
+               (_jitc->patches.length = 64) * sizeof(jit_patch_t));
+    work_alloc((jit_pointer_t *)&_jitc->functions.ptr,
+               (_jitc->functions.length = 2) * sizeof(jit_function_t));
+#else
+    work_alloc((jit_pointer_t *)&_jitc->patches.ptr,
 	      (_jitc->patches.length = 1024) * sizeof(jit_patch_t));
-    jit_alloc((jit_pointer_t *)&_jitc->functions.ptr,
+    work_alloc((jit_pointer_t *)&_jitc->functions.ptr,
 	      (_jitc->functions.length = 16) * sizeof(jit_function_t));
-    jit_alloc((jit_pointer_t *)&_jitc->pool.ptr,
+#endif
+    work_alloc((jit_pointer_t *)&_jitc->pool.ptr,
 	      (_jitc->pool.length = 16) * sizeof(jit_node_t*));
-    jit_alloc((jit_pointer_t *)&_jitc->blocks.ptr,
+    work_alloc((jit_pointer_t *)&_jitc->blocks.ptr,
 	      (_jitc->blocks.length = 16) * sizeof(jit_block_t));
 #if __arm__ && DISASSEMBLER
     jit_alloc((jit_pointer_t *)&_jitc->data_info.ptr,
@@ -989,6 +1007,9 @@ void _jit_really_clear_state(jit_state_t *_jit)
 #endif
 
     jit_free((jit_pointer_t *)&_jitc);
+#ifdef JIT_LIGHTREC_WORKSPACE
+    jit_work_end(_jit);
+#endif
 }
 
 void

@@ -1,6 +1,7 @@
 /*
  * xbox_paths.c - partition auto-detect + persistent config (see xbox_paths.h).
  */
+#include "xbox_profile.h"
 #include <xtl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,9 +40,44 @@ static void mount_partitions(void)
 {
 	char fl[] = "\\??\\F:", fd[] = "\\Device\\Harddisk0\\Partition6";
 	char gl[] = "\\??\\G:", gd[] = "\\Device\\Harddisk0\\Partition7";
+#ifdef PSX_PROFILE
+	/* Disc launches can lack an E: link. Only add a missing mapping.
+	 * Never unlink or replace a drive supplied by the dashboard. */
+	if (!dir_exists("E:\\")) {
+		char el[] = "\\??\\E:", ed[] = "\\Device\\Harddisk0\\Partition1";
+		ANSI_STR d, t;
+		astr(&d, el); astr(&t, ed);
+		IoCreateSymbolicLink(&d, &t);
+	}
+#endif
 	if (!dir_exists("F:\\")) mount_part(fl, fd);
 	if (!dir_exists("G:\\")) mount_part(gl, gd);
 }
+/* Keep dashboard mappings, including D: (the running title), intact.
+ * For dashboard-style FTP, add missing drive letters for data, system,
+ * caches and extended volumes. The FTP root probes each link before use.
+ * Only remove links successfully created here, never an existing mapping. */
+void xbox_paths_ftp_drives(int enable)
+{
+	static const char letters[] = "ECXYZFG"; /* Harddisk0 partitions 1..7 */
+	static unsigned added;
+	char root[] = "?:\\", link[] = "\\??\\?:", target[] = "\\Device\\Harddisk0\\Partition0";
+	unsigned i;
+	for (i = 0; i < sizeof(letters)-1; i++) {
+		unsigned bit = 1u << i;
+		ANSI_STR name, dev;
+		root[0] = link[4] = letters[i];
+		astr(&name, link);
+		if (!enable) {
+			if ((added & bit) && IoDeleteSymbolicLink(&name) >= 0) added &= ~bit;
+		} else if (!(added & bit) && !dir_exists(root)) {
+			target[sizeof(target)-2] = (char)('1' + i);
+			astr(&dev, target);
+			if (IoCreateSymbolicLink(&name, &dev) >= 0) added |= bit;
+		}
+	}
+}
+
 static void ensure_dir(const char *p)
 {
 	if (!dir_exists(p)) CreateDirectory(p, NULL);
@@ -121,6 +157,7 @@ static void load_config(void)
 			else if (!strcmp(k, "pgxp"))     g_gui_settings.pgxp         = atoi(v);
 			else if (!strcmp(k, "vmode"))    g_gui_settings.video_mode   = atoi(v);
 			else if (!strcmp(k, "aspect"))   g_gui_settings.aspect       = atoi(v);
+			else if (!strcmp(k, "ftp"))      g_gui_settings.ftp_enabled  = !strcmp(v, "1");
 		}
 		line = nl ? nl + 1 : 0;
 	}
@@ -158,7 +195,7 @@ void xbox_config_save(void)
 		"roms=%s\ncovers=%s\nbios=%s\n"
 		"cpu=%d\nhle=%d\nregion=%d\nfastboot=%d\n"
 		"volume=%d\nreverb=%d\ninterp=%d\nxapitch=%d\nhwspu=%d\n"
-		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\n",
+		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\nftp=%d\n",
 		g_path_roms, g_path_covers, g_path_bios,
 		g_gui_settings.cpu_interp, g_gui_settings.use_hle,
 		g_gui_settings.region, g_gui_settings.fast_boot,
@@ -168,7 +205,8 @@ void xbox_config_save(void)
 		g_gui_settings.xa_audio, g_gui_settings.cd_audio,
 		g_gui_settings.master_clock, g_gui_settings.diag_overlay,
 		g_gui_settings.chd_live, g_gui_settings.gui_sfx, g_gui_settings.pgxp,
-		g_gui_settings.video_mode, g_gui_settings.aspect);
+		g_gui_settings.video_mode, g_gui_settings.aspect,
+		g_gui_settings.ftp_enabled);
 
 	f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (f == INVALID_HANDLE_VALUE) return;   /* read-only partition (e.g. DVD test) -> skip */
@@ -187,8 +225,17 @@ void xbox_config_save(void)
 extern void xbox_dx8_shutdown(void);     /* xbox_gpu_dx8.cpp: release device before relaunch */
 extern void xbox_fastmem_teardown(void); /* xbox_fastmem.c: un-alias PTEs before relaunch */
 
+#ifdef _XBOX
+#include "xbox_fan.h"
+#endif
 void xbox_soft_reset(void)
 {
+#ifdef _XBOX
+	xbox_fan_stop();
+#endif
+#ifdef PSX_PROFILE
+	xp_finish();
+#endif
 	xbox_config_save();
 	/* XLaunchNewImage is a WARM relaunch. Undo our low-level state first so the next
 	 * instance starts clean: release the D3D device, and UN-ALIAS the fastmem PTEs --

@@ -3,6 +3,7 @@
  * Copyright (C) 2014-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
+#include "../../xbox/xbox_profile.h"
 #include "debug.h"
 #include "memmanager.h"
 #include "lightning-wrapper.h"
@@ -257,6 +258,7 @@ u8 lightrec_alloc_reg_temp(struct regcache *cache, jit_state_t *_jit)
 	struct native_register *nreg = alloc_temp(cache);
 	if (!nreg) {
 		/* No free register, no dirty register to free. */
+		XP_INC(reg_temp_fail);
 		pr_err("No more registers! Abandon ship!\n");
 		return 0;
 	}
@@ -325,6 +327,7 @@ u8 lightrec_alloc_reg_out(struct regcache *cache, jit_state_t *_jit,
 	nreg = alloc_in_out(cache, reg, true);
 	if (!nreg) {
 		/* No free register, no dirty register to free. */
+		XP_INC(reg_out_fail);
 		pr_err("No more registers! Abandon ship!\n");
 		return 0;
 	}
@@ -360,6 +363,7 @@ u8 lightrec_alloc_reg_in(struct regcache *cache, jit_state_t *_jit,
 	nreg = alloc_in_out(cache, reg, false);
 	if (!nreg) {
 		/* No free register, no dirty register to free. */
+		XP_INC(reg_in_fail);
 		pr_err("No more registers! Abandon ship!\n");
 		return 0;
 	}
@@ -575,6 +579,7 @@ static void clean_reg(jit_state_t *_jit,
 		s16 offset = lightrec_offset(regs.gpr)
 			+ (nreg->emulated_register << 2);
 
+		XP_INC(reg_stores);
 		jit_stxi_i(offset, LIGHTREC_REG_STATE, jit_reg);
 
 		if (clean) {

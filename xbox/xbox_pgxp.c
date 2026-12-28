@@ -27,17 +27,20 @@ typedef struct {
 
 int g_pgxp_mode = PGXP_OFF;
 
-/* Compact direct-mapped vertex cache (DuckStation's full 2048x2048 table is
- * ~80MB -- infeasible here), allocated lazily so OFF costs nothing. Collisions
- * overwrite; a value-tag check rejects wrong hits. Size is mode-adaptive: small
- * on Geometry (the only tier on a 64MB console, where headroom is scarce), larger
- * on Memory/Full (128MB only) to cut mid-frame hash collisions that flicker as
- * thin cracks between adjacent triangles. */
-#define PGXP_VC_BITS_SMALL 17u    /* 2^17 * 20B ~= 2.6MB */
-#define PGXP_VC_BITS_BIG   18u    /* 2^18 * 20B ~= 5.2MB (128MB Memory/Full) */
-static pgxp_value *s_vcache;
+/* The screen cache returns X/Y with affine W. Only the separate
+ * register and address shadows consume depth. Keep full floats and the
+ * original hash/capacity. Bit 31 distinguishes written tags (including
+ * the origin) from zeroed slots. Both 11-bit coordinates fit exactly. */
+typedef char pgxp_screen_size[sizeof(pgxp_screen) == 12 ? 1 : -1];
+#define PGXP_VC_BITS_SMALL 17u    /* 1.5 MiB for Geometry */
+#define PGXP_VC_BITS_BIG   18u    /* 3 MiB for Memory/Full */
+static pgxp_screen *s_vcache;
+
+static unsigned int screen_tag(unsigned int sxy)
+{
+	return (sxy & 0x07ff07ffu) | 0x80000000u;
+}
 static unsigned int s_vc_bits = PGXP_VC_BITS_SMALL;
-static unsigned int s_vc_mask = (1u << PGXP_VC_BITS_SMALL) - 1u;
 
 /* tolerance (px) between precise and integer coords before a cache hit is
  * trusted; < 0 disables the check. A value-matched hit is already ~exact, so this
@@ -66,7 +69,7 @@ void *pgxp_ram_base(void)           { return s_ram_base; }
 unsigned xbox_pgxp_bytes(void)
 {
 	unsigned b = 0;
-	if (s_vcache) b += (1u << s_vc_bits) * (unsigned)sizeof(pgxp_value);
+	if (s_vcache) b += (1u << s_vc_bits) * (unsigned)sizeof(*s_vcache);
 	if (s_ram)    b += PGXP_RAM_WORDS    * (unsigned)sizeof(pgxp_value);
 	return b;
 }
@@ -87,7 +90,7 @@ static pgxp_value *shadow_ptr(unsigned int a)
 static unsigned int vc_index(unsigned int sxy)
 {
 	unsigned int h = sxy * 2654435761u;          /* Knuth multiplicative hash */
-	return (h >> (32 - s_vc_bits)) & s_vc_mask;
+	return h >> (32 - s_vc_bits);
 }
 
 static int sext11(unsigned int v)
@@ -101,17 +104,21 @@ static int sext11(unsigned int v)
  * garbage in the unused high bits. */
 static unsigned int norm_sxy(unsigned int sxy)
 {
-	unsigned int x = (unsigned int)(sext11(sxy) & 0xffff);
-	unsigned int y = (unsigned int)(sext11(sxy >> 16) & 0xffff);
-	return (y << 16) | x;
+	/* Replicate each sign bit into the five unused bits of its half.
+	 * 0x0400 * 62 == 0xf800, with no carry into the other half. */
+	return (sxy & 0x07ff07ffu) | ((sxy & 0x04000400u) * 62u);
 }
 
 /* Replay the GPU's 11-bit coord truncation on the precise position so it lands on
  * the same pixel the game intended (matches DuckStation TruncateVertexPosition). */
 static float truncate_pos(float p)
 {
-	int ip = (int)p;
-	int t  = (ip << 21) >> 21;                   /* sign-extend low 11 bits */
+	int ip, t;
+	/* Inside the signed 11-bit range the integer part cannot wrap.
+	 * Avoid a float-to-int round trip on the Xbox x87. */
+	if (p >= -1024.0f && p < 1024.0f) return p;
+	ip = (int)p;
+	t = sext11((unsigned int)ip);
 	return (float)t + (p - (float)ip);
 }
 
@@ -132,17 +139,16 @@ void pgxp_set_mode(int mode)
 		unsigned int n    = 1u << bits;
 		if (!s_vcache || s_vc_bits != bits) {     /* (re)allocate on a size change */
 			if (s_vcache) { free(s_vcache); s_vcache = 0; }
-			s_vcache = (pgxp_value *)malloc(n * sizeof(pgxp_value));
+			s_vcache = (pgxp_screen *)malloc(n * sizeof(*s_vcache));
 			s_vc_bits = bits;
-			s_vc_mask = n - 1u;
 		}
 		if (s_vcache)
-			memset(s_vcache, 0, n * sizeof(pgxp_value));
+			memset(s_vcache, 0, n * sizeof(*s_vcache));
 		else
 			g_pgxp_mode = PGXP_OFF;               /* OOM -> behave as OFF */
 	}
 
-	/* MEMORY/FULL: the ~8MB address-keyed RAM shadow (only when needed). */
+	/* MEMORY/FULL: the 10 MiB address-keyed RAM shadow (only when needed). */
 	if (mode >= PGXP_MEMORY) {
 		if (!s_ram) s_ram = (pgxp_value *)malloc(PGXP_RAM_WORDS * sizeof(pgxp_value));
 		if (s_ram)  memset(s_ram, 0, PGXP_RAM_WORDS * sizeof(pgxp_value));
@@ -156,21 +162,31 @@ void pgxp_set_mode(int mode)
 
 void pgxp_gte_rtps(float x, float y, float z, unsigned int sxy, int creg)
 {
-	pgxp_value v;
-	unsigned int key;
 	if (g_pgxp_mode == PGXP_OFF)
 		return;
-	(void)key;
-	v.x = x; v.y = y; v.z = z; v.flags = PV_VALID | PV_ZVALID;   /* genuine 3D Z */
-
-	if (s_vcache) {                               /* GEOMETRY: SXY-keyed cache */
-		v.value = norm_sxy(sxy);
-		s_vcache[vc_index(v.value)] = v;
+	if (s_vcache) {
+		unsigned int key = norm_sxy(sxy);
+		pgxp_screen *entry = &s_vcache[vc_index(key)];
+		/* Every alias of this tag compares to the same integer X/Y.
+		 * Validate once per projection, before adjacent triangles reuse it.
+		 * A rejected write must still evict the previous occupant. */
+		float px = truncate_pos(x), py = truncate_pos(y);
+		float dx = px - (float)(short)key;
+		float dy = py - (float)(short)(key >> 16);
+		if (dx < 0) dx = -dx;
+		if (dy < 0) dy = -dy;
+		entry->x = px;
+		entry->y = py;
+		entry->tag = (s_tolerance >= 0.0f && (dx > s_tolerance || dy > s_tolerance))
+		           ? 0u : screen_tag(sxy);
 	}
 	/* MEMORY/FULL: seed the COP2 result register so SWC2/MFC2 can follow the
 	 * precise value into RAM. Tag with the FULL register value (not normalized) so
 	 * the register-tracking Validate() matches the real cp2d register. */
 	if (g_pgxp_mode >= PGXP_MEMORY && creg >= 0 && creg < 32) {
+		pgxp_value v;
+		v.x = x; v.y = y; v.z = z;
+		v.flags = PV_VALID | PV_ZVALID;
 		v.value = sxy;
 		s_cp2d[creg] = v;
 	}
@@ -467,32 +483,40 @@ int pgxp_get_vertex_at(unsigned int addr, unsigned int value,
 	return 1;
 }
 
+const pgxp_screen *pgxp_lookup_screen(unsigned int sxy)
+{
+	const pgxp_screen *e;
+	if (g_pgxp_mode == PGXP_OFF || !s_vcache)
+		return NULL;
+	e = &s_vcache[vc_index(norm_sxy(sxy))];
+	return e->tag == screen_tag(sxy) ? e : NULL;
+}
+
+void pgxp_lookup_triangle(unsigned int a, unsigned int b, unsigned int c,
+                          const pgxp_screen *hit[3])
+{
+	const pgxp_screen *cache = s_vcache;
+	const pgxp_screen *p, *q, *r;
+	if (!cache || g_pgxp_mode == PGXP_OFF) {
+		hit[0] = hit[1] = hit[2] = NULL;
+		return;
+	}
+	/* Compute all three independent addresses before loading any
+	 * tags. The tag must match even if two indices collide. */
+	p = &cache[vc_index(norm_sxy(a))];
+	q = &cache[vc_index(norm_sxy(b))];
+	r = &cache[vc_index(norm_sxy(c))];
+	hit[0] = p->tag == screen_tag(a) ? p : NULL;
+	hit[1] = q->tag == screen_tag(b) ? q : NULL;
+	hit[2] = r->tag == screen_tag(c) ? r : NULL;
+}
+
 int pgxp_get_vertex(unsigned int sxy, float *ox, float *oy, float *ow)
 {
-	const pgxp_value *e;
-	unsigned int key;
-	float px, py;
-	if (g_pgxp_mode == PGXP_OFF || !s_vcache)
-		return 0;
-
-	key = norm_sxy(sxy);
-	e = &s_vcache[vc_index(key)];
-	if (!(e->flags & PV_VALID) || e->value != key)
-		return 0;
-
-	px = truncate_pos(e->x);
-	py = truncate_pos(e->y);
-
-	if (s_tolerance >= 0.0f) {
-		float dx = px - (float)sext11(sxy);
-		float dy = py - (float)sext11(sxy >> 16);
-		if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
-		if (dx > s_tolerance || dy > s_tolerance)
-			return 0;
-	}
-
-	*ox = px;
-	*oy = py;
+	const pgxp_screen *e = pgxp_lookup_screen(sxy);
+	if (!e) return 0;
+	*ox = e->x;
+	*oy = e->y;
 	/* The vertex cache is keyed on SXY, so its Z is depth-ambiguous (two vertices
 	 * can project to the same pixel at different depths). Using it for perspective
 	 * W causes warping / vortex / geometry blow-ups, so the GEOMETRY tier is

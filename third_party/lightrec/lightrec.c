@@ -3,6 +3,11 @@
  * Copyright (C) 2014-2021 Paul Cercueil <paul@crapouillou.net>
  */
 
+#include "../../xbox/xbox_profile.h"
+#ifdef XP_GENERAL
+#include "../../xbox/xbox_wait.h"
+unsigned xp_poll_site;
+#endif
 #include "arch.h"
 #include "blockcache.h"
 #include "debug.h"
@@ -263,6 +268,14 @@ lightrec_get_map(struct lightrec_state *state, void **host, u32 kaddr)
 	return map;
 }
 
+#ifdef XP_COMBINED
+/* Dispatch entry, not necessarily the PC of the load in a compiled block. */
+unsigned xp_dispatch_pc(const struct lightrec_state *state)
+{
+	return state->curr_pc;
+}
+#endif
+
 u32 lightrec_rw(struct lightrec_state *state, union code op, u32 base,
 		u32 data, u32 *flags, struct block *block, u16 offset)
 {
@@ -314,8 +327,15 @@ u32 lightrec_rw(struct lightrec_state *state, union code op, u32 base,
 
 	if (!was_tagged) {
 		old_flags = block_set_flags(block, BLOCK_SHOULD_RECOMPILE);
+#ifdef XP_COMBINED
+		if (xp_recording)
+			xp_tag(block->pc, block->hash, offset, opcode, addr,
+			       LIGHTREC_FLAGS_GET_IO_MODE(*flags),
+			       !(old_flags & BLOCK_SHOULD_RECOMPILE), block->_jit != NULL);
+#endif
 
 		if (!(old_flags & BLOCK_SHOULD_RECOMPILE)) {
+			XP_JIT_COUNT(retag);
 			pr_debug("Opcode of block at "PC_FMT" has been tagged"
 				 " - flag for recompilation\n", block->pc);
 
@@ -372,8 +392,37 @@ static void lightrec_rw_helper(struct lightrec_state *state,
 			       union code op, u32 *flags,
 			       struct block *block, u16 offset)
 {
-	u32 ret = lightrec_rw(state, op, state->regs.gpr[op.i.rs],
-			      state->regs.gpr[op.i.rt], flags, block, offset);
+    u32 ret;
+#ifdef XP_GENERAL
+    /* Already-tagged scalar loads can use the canonical PSX hardware
+     * mapping directly. Keep first-pass tags, handlers and load delays. */
+    if (!flags && xp_run_mode && (op.i.op==OP_LW || op.i.op==OP_LHU || op.i.op==OP_LBU)) {
+        u32 addr=kunseg(state->regs.gpr[op.i.rs]+(s16)op.i.imm);
+        if (addr-0x1f801000u<0x8000u && state->nb_maps>PSX_MAP_HW_REGISTERS) {
+            const struct lightrec_mem_map *m=&state->maps[PSX_MAP_HW_REGISTERS];
+            if (m->pc==0x1f801000u && m->length==0x8000u && !m->mirror_of && m->ops) {
+                void *host=(char *)m->address+(addr-m->pc);
+#ifdef XP_PROBE
+                unsigned __int64 sample = xp_recording && ++xp_events.fast_reads >= xp_next_hw ? xp_probe_start() : 0;
+#else
+                XP_INC(fast_reads);
+#endif
+                if (op.i.op==OP_LW) ret=m->ops->lw(state,op.opcode,host,addr);
+                else if (op.i.op==OP_LHU) ret=m->ops->lh(state,op.opcode,host,addr);
+                else ret=m->ops->lb(state,op.opcode,host,addr);
+#ifdef XP_PROBE
+                if (sample) xp_probe_end(XP_HW, sample);
+#endif
+                goto loaded;
+            }
+        }
+    }
+#endif
+    ret=lightrec_rw(state, op, state->regs.gpr[op.i.rs],
+                    state->regs.gpr[op.i.rt], flags, block, offset);
+#ifdef XP_GENERAL
+loaded:
+#endif
 
 	switch (op.i.op) {
 	case OP_LB:
@@ -400,6 +449,15 @@ static void lightrec_rw_cb(struct lightrec_state *state, u32 arg)
 {
 	lightrec_rw_helper(state, mkcode(arg), NULL, NULL, 0);
 }
+
+#ifdef XP_GENERAL
+static void lightrec_poll_cb(struct lightrec_state *state, u32 site)
+{
+    xp_poll_site=site;
+    lightrec_rw_helper(state,mkcode(xw_op(site)),NULL,NULL,0);
+    xp_poll_site=0;
+}
+#endif
 
 static void lightrec_rw_generic_cb(struct lightrec_state *state, u32 arg)
 {
@@ -704,6 +762,7 @@ static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
 	u8 old_flags;
 
 	if (block && lightrec_block_is_outdated(state, block)) {
+		XP_JIT_COUNT(stale);
 		pr_debug("Block at "PC_FMT" is outdated!\n", block->pc);
 
 		old_flags = block_set_flags(block, BLOCK_IS_DEAD);
@@ -728,7 +787,10 @@ static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
 	}
 
 	if (!block) {
+		XP_JIT_COUNT(prepares);
+		XP_BEGIN(predecode);
 		block = lightrec_precompile_block(state, pc);
+		XP_END(predecode);
 		if (!block) {
 			pr_err("Unable to recompile block at "PC_FMT"\n", pc);
 			lightrec_set_exit_flags(state, LIGHTREC_EXIT_SEGFAULT);
@@ -768,6 +830,21 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 			!block_has_flag(block, BLOCK_NEVER_COMPILE) &&
 			!block_has_flag(block, BLOCK_IS_DEAD);
 
+#if !ENABLE_THREADED_COMPILER
+		/* A fresh memory tag only specializes a generic callback.
+		 * The current code remains valid after lightrec_get_block's
+		 * ordinary stale-code check. Let subsequent paths tag more
+		 * sites before rebuilding the same partially tagged block.
+		 * A new write can still invalidate the dispatcher entry.
+		 * Never defer a first compile or a fully specialized block. */
+		if (unlikely(should_recompile) && block->function &&
+		    block->retag_left && !lightrec_block_is_fully_tagged(block)) {
+			--block->retag_left;
+			lut_write(state, lut_offset(block->pc), state->get_next_block);
+			func = block->function;
+			break;
+		}
+#endif
 		if (unlikely(should_recompile)) {
 			pr_debug("Block at "PC_FMT" should recompile\n", pc);
 
@@ -797,8 +874,10 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 			/* Block wasn't compiled yet - run the interpreter */
 			if (block_has_flag(block, BLOCK_FULLY_TAGGED))
 				pr_debug("Block fully tagged, skipping first pass\n");
-			else if (ENABLE_FIRST_PASS && likely(!should_recompile))
+			else if (ENABLE_FIRST_PASS && likely(!should_recompile)) {
+				XP_JIT_COUNT(first_pass);
 				pc = lightrec_emulate_block(state, block, pc);
+			}
 
 			/* Then compile it using the profiled data */
 			err = lightrec_compile_block(state->cstate, block);
@@ -876,7 +955,9 @@ static void * lightrec_emit_code(struct lightrec_state *state,
 	jit_word_t code_size, new_code_size;
 	void *code;
 
+	XP_JIT_MARK(realize);
 	jit_realize();
+	XP_JIT_MARK(buffer);
 
 	if (ENABLE_DISASSEMBLER)
 		jit_set_data(lightning_code_data, sizeof(lightning_code_data), 0);
@@ -903,6 +984,7 @@ static void * lightrec_emit_code(struct lightrec_state *state,
 				return NULL;
 			}
 
+			XP_JIT_COUNT(alloc_retry);
 			/* Remove outdated blocks, and try again */
 			lightrec_remove_outdated_blocks(state->block_cache, block);
 
@@ -918,7 +1000,9 @@ static void * lightrec_emit_code(struct lightrec_state *state,
 		jit_set_code(code, code_size);
 	}
 
+	XP_JIT_MARK(emit);
 	code = jit_emit();
+	XP_JIT_MARK(finish);
 	if (!code) {
 		if (has_code_buffer)
 			lightrec_free_code(state, code);
@@ -1116,6 +1200,9 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 {
 	struct block *block;
 	jit_state_t *_jit;
+#ifdef _M_IX86
+	jit_node_t *known_eob, *dispatch;
+#endif
 	jit_node_t *to_end, *loop, *loop2,
 		   *addr, *addr2, *addr3, *addr4, *addr5;
 	unsigned int i;
@@ -1181,6 +1268,9 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 	else
 		jit_ldxi(JIT_V1, JIT_V1, offset);
 
+#ifdef _M_IX86
+	dispatch = jit_label();
+#endif
 	/* Store back the current PC to the lightrec_state structure */
 	jit_stxi_i(lightrec_offset(curr_pc), LIGHTREC_REG_STATE, JIT_V0);
 
@@ -1224,6 +1314,19 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 
 	/* If we get non-NULL, loop */
 	jit_patch_at(jit_bnei(JIT_V1, 0), loop);
+
+#ifdef _M_IX86
+	/* Known destinations arrive with the current LUT value in V1.
+	 * V0 can be scratch on this host, so restore the actual guest PC
+	 * before testing the event deadline, including on cycle expiry. */
+	{
+		jit_node_t *unresolved = jit_jmpi();
+		known_eob = jit_indirect();
+		sync_next_pc(_jit);
+		jit_patch_at(jit_bgti(LIGHTREC_REG_CYCLE, 0), dispatch);
+		jit_patch(unresolved);
+	}
+#endif
 
 	/* When exiting, the recompiled code will jump to that address */
 	jit_note(__FILE__, __LINE__);
@@ -1316,6 +1419,9 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		goto err_free_jit;
 
 	state->eob_wrapper_func = jit_address(addr2);
+#ifdef _M_IX86
+	state->known_eob = jit_address(known_eob);
+#endif
 	if (OPT_DETECT_IMPOSSIBLE_BRANCHES)
 		state->interpreter_func = jit_address(addr4);
 	if (OPT_HANDLE_LOAD_DELAYS)
@@ -1559,7 +1665,27 @@ static void lightrec_reap_opcode_list(struct lightrec_state *state, void *data)
 	lightrec_free_opcode_list(state, data);
 }
 
+#ifdef PSX_PROFILE
+static int xp_compile_inner(struct lightrec_cstate *cstate, struct block *block);
+
+int lightrec_compile_block(struct lightrec_cstate *cstate, struct block *block)
+{
+	unsigned pc = block->pc;
+	int replaced = block->_jit != NULL;
+	int rc;
+	unsigned failures = xp_reg_failures();
+	XP_JIT_BLOCK(block);
+	XP_BEGIN(compile);
+	rc = xp_compile_inner(cstate, block);
+	if (xp_reg_failures() != failures) xp_events.reg_fail_pc = pc;
+	xp_compile_done(pc, rc ? 0 : block->code_size, replaced, rc != 0);
+	return rc;
+}
+
+static int xp_compile_inner(struct lightrec_cstate *cstate,
+#else
 int lightrec_compile_block(struct lightrec_cstate *cstate,
+#endif
 			   struct block *block)
 {
 	struct block *dead_blocks[ARRAY_SIZE(cstate->targets)];
@@ -1680,6 +1806,9 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 		lightrec_reaper_pause(state->reaper);
 
 	block->function = new_fn;
+#if !ENABLE_THREADED_COMPILER
+	block->retag_left = fully_tagged ? 0 : 4;
+#endif
 	block_clear_flags(block, BLOCK_SHOULD_RECOMPILE);
 
 	/* Add compiled function to the LUT */
@@ -1741,6 +1870,7 @@ int lightrec_compile_block(struct lightrec_cstate *cstate,
 
 			/* Finally, reap the block. */
 			if (!ENABLE_THREADED_COMPILER) {
+				XP_JIT_COUNT(covered);
 				lightrec_unregister_block(state->block_cache, block2);
 				lightrec_free_block(state, block2);
 			} else if (!(was_dead[i / 32] & BIT(i % 32))) {
@@ -2004,6 +2134,9 @@ struct lightrec_state * lightrec_init(char *argv0,
 		goto err_free_dispatcher;
 
 	state->c_wrappers[C_WRAPPER_RW] = lightrec_rw_cb;
+#ifdef XP_GENERAL
+    state->c_wrappers[C_WRAPPER_POLL] = lightrec_poll_cb;
+#endif
 	state->c_wrappers[C_WRAPPER_RW_GENERIC] = lightrec_rw_generic_cb;
 	state->c_wrappers[C_WRAPPER_MFC] = lightrec_mfc_cb;
 	state->c_wrappers[C_WRAPPER_MTC] = lightrec_mtc_cb;
@@ -2115,6 +2248,7 @@ void lightrec_invalidate(struct lightrec_state *state, u32 addr, u32 len)
 
 void lightrec_invalidate_all(struct lightrec_state *state)
 {
+	XP_INC(invalidate_all);
 	memset(state->code_lut, 0, lut_elm_size(state) * CODE_LUT_SIZE);
 }
 

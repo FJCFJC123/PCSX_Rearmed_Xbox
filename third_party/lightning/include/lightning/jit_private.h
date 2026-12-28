@@ -918,6 +918,17 @@ extern void _jit_print_node(jit_state_t*,jit_node_t*);
 extern jit_pointer_t jit_memcpy(jit_pointer_t,const void*,jit_word_t);
 extern jit_pointer_t jit_memmove(jit_pointer_t,const void*,jit_word_t);
 extern void jit_alloc(jit_pointer_t*, jit_word_t);
+/* Lightrec's x86 single-threaded compiler owns one temporary workspace.
+ * Persistent states and generated code never use it. */
+#if defined(_M_IX86) && defined(LIGHTREC_ENABLE_THREADED_COMPILER) && !LIGHTREC_ENABLE_THREADED_COMPILER
+# define JIT_LIGHTREC_WORKSPACE 1
+void jit_work_begin(jit_state_t *);
+void jit_work_end(jit_state_t *);
+void jit_work_alloc(jit_state_t *, jit_pointer_t *, jit_word_t);
+# define work_alloc(p,n) jit_work_alloc(_jit,(p),(n))
+#else
+# define work_alloc(p,n) jit_alloc((p),(n))
+#endif
 extern void jit_realloc(jit_pointer_t*, jit_word_t, jit_word_t);
 void jit_free(jit_pointer_t*);
 

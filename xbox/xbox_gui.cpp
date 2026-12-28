@@ -1,18 +1,8 @@
 /*
  * xbox_gui.cpp - front-end GUI for the PS1-Xbox emulator (RXDK / DX8).
  *
- * Self-contained 2D layer drawn straight to the D3D device (NOT the emulator's
- * batch renderer): flat-colored screen-space quads (DrawPrimitiveUP, XYZRHW +
- * DIFFUSE, alpha-blended) for panels/buttons, and the Xbox native XFONT for all
- * text. Layout is resolution-aware: every rect is computed from the backbuffer
- * W x H, so 640x480 (4:3 SD) and 1280x720 (16:9 HD) both lay out from the same
- * code.
- *
- * Layering: XFONT TextOut is immediate (drawn after its quads onto the surface),
- * so a pop-up that overlaps existing text would let that text bleed through. We
- * therefore render in stacked passes -- main, then (if open) the filter gutter,
- * then (if open) the settings overlay -- each its own quad+text pass on top of
- * the prior, WITHOUT clearing, so later quads cover earlier text.
+ * Resolution-aware front end. Each layer draws its panels, buttons and
+ * atlas text before the next layer. Warm relaunch reloads the textures.
  *
  * Scaffolding state:
  *   - main screen: 5 settings buttons, filter box, scrollable game list, cover.
@@ -29,6 +19,8 @@
 #include <stdio.h>
 #include <math.h>
 #include "xbox_gui_settings.h"
+#include "xbox_fan.h"
+#include "xbox_ftp.h"
 #include "xbox_paths.h"
 #include "xbox_pgxp.h"          /* PGXP_GEOMETRY (mode-gating constants) */
 
@@ -55,7 +47,8 @@ extern "C" void xbox_gui_audio_shutdown(void);
 
 /* settings the boot path / audio wire read; defaults match the old hardcoded config */
 extern "C" { xbox_gui_settings_t g_gui_settings =
-	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*clock*/0, /*diag*/1, /*chd_live*/0, /*gui_sfx*/1 }; }
+	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*hw_spu*/0,
+	  /*clock*/1, /*diag*/0, /*chd_live*/1, /*gui_sfx*/0 }; }
 
 /* ---- theme (ARGB) ---- */
 #define COL_BG        0xff141a26   /* screen background */
@@ -82,6 +75,12 @@ static long              g_font_hr = 1;   /* DIAG: XFONT_OpenDefaultFont result 
 static int               g_w = 640, g_h = 480;
 static HANDLE            g_pad;
 static int               g_pad_inited;
+#ifdef PSX_PROFILE
+extern "C" void xbox_profile_take_pad(HANDLE pad);
+#ifdef XP_COMBINED
+#include "xbox_profile.h"
+#endif
+#endif
 
 /* GUI textures (Xbox "blade" art): whole-element bitmaps; frames are hollow
  * (transparent center). Loaded from D:\gui\*.dds; flat-quad fallback if absent. */
@@ -111,6 +110,7 @@ struct setrow {
 	const char *disp;                           /* ROW_ACTION display value */
 };
 
+static const char *speed_v[]  = { "Normal", "1.25x", "1.5x", "1.67x" };
 static const char *cpu_v[]    = { "Dynarec", "Interpreter" };
 static const char *bios_v[]   = { "Real BIOS", "HLE" };
 static const char *region_v[] = { "NTSC-U", "NTSC-J", "PAL" };
@@ -124,9 +124,7 @@ static const char *chd_v[]    = { "Preload", "Live" };
 static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
 static const char *res_v[]    = { "480 (SD)", "720p", "1080i" };  /* output resolution */
 
-/* Output resolution is the last Video row. HD (720p/1080i) needs the 128MB upper
- * bank for the bigger framebuffer; on a 64MB console the row is locked to SD. */
-#define VID_RES_ROW 6
+enum { VID_DEBUG_ROW = 6, VID_RES_ROW, XBOX_FTP_ROW = 3, XBOX_FAN_ROW };
 static int g_is128;   /* set in xbox_gui_run from GlobalMemoryStatus */
 
 static setrow sys_rows[] = {
@@ -134,6 +132,7 @@ static setrow sys_rows[] = {
 	{ "BIOS",       ROW_CHOICE, bios_v,   2, 0, 0 },
 	{ "Region",     ROW_CHOICE, region_v, 3, 0, 0 },
 	{ "Fast Boot",  ROW_CHOICE, onoff_v,  2, 0, 0 },
+	{ "PS1 CPU",    ROW_CHOICE, speed_v,  4, 0, 0 },
 };
 static setrow vid_rows[] = {
 	{ "Aspect Ratio", ROW_CHOICE, aspect_v, 3, 0, 0 },
@@ -142,7 +141,8 @@ static setrow vid_rows[] = {
 	{ "Scanlines",    ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },
 	{ "PGXP",         ROW_CHOICE, pgxp_v,   4, 0, 0 },
-	{ "Resolution",   ROW_CHOICE, res_v,    3, 0, 0 },   /* VID_RES_ROW; HD locked on 64MB */
+	{ "Debug Overlay",ROW_CHOICE, onoff_v, 2, 0, 0 },   /* VID_DEBUG_ROW */
+	{ "Resolution",   ROW_CHOICE, res_v,    3, 0, 0 },   /* VID_RES_ROW */
 };
 static setrow aud_rows[] = {
 	{ "Volume",        ROW_SLIDER, 0, 0, 100, 0 },
@@ -155,10 +155,15 @@ static setrow aud_rows[] = {
 };
 static setrow xbox_rows[] = {
 	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
-	{ "Diag Overlay", ROW_CHOICE, onoff_v, 2, 1, 0 },
 	{ "CHD Mode",     ROW_CHOICE, chd_v,   2, 0, 0 },
 	{ "GUI Sound",    ROW_CHOICE, onoff_v, 2, 1, 0 },
+	{ "FTP",          ROW_CHOICE, onoff_v, 2, 0, 0 },
+	{ "Fan Override", ROW_SLIDER, 0, 0, FAN_AUTO, 0 },
 };
+
+/* Intentionally unsaved. Each game starts under system control unless
+ * a preset was chosen for that launch. */
+extern "C" int xbox_gui_fan_target(void) { return xbox_rows[XBOX_FAN_ROW].val; }
 static setrow dir_rows[] = {
 	{ "Game Folder",    ROW_ACTION, 0, 0, 0, "D:" },
 	{ "Cover Folder",   ROW_ACTION, 0, 0, 0, "D:\\covers" },
@@ -168,10 +173,10 @@ static setrow dir_rows[] = {
 };
 struct setcat { const char *title; setrow *rows; int nrows; };
 static setcat g_cats[N_BTN] = {
-	{ "System Settings", sys_rows,  4 },
-	{ "Video Settings",  vid_rows,  7 },
+	{ "System Settings", sys_rows,  5 },
+	{ "Video Settings",  vid_rows,  sizeof(vid_rows)/sizeof(vid_rows[0]) },
 	{ "Audio Settings",  aud_rows,  7 },
-	{ "Xbox Settings",   xbox_rows, 4 },
+	{ "Xbox Settings",   xbox_rows, sizeof(xbox_rows)/sizeof(xbox_rows[0]) },
 	{ "Directory Setup", dir_rows,  5 },
 };
 
@@ -206,7 +211,7 @@ static int g_dvd_diag;   /* SPIKE: physical-CD probe overlay on/off (Directory S
 #define PICK_MAX 64
 static int  g_pick, g_pick_target, g_pick_file;   /* target: 0 roms,1 covers,2 bios */
 static char g_pick_dir[128];                        /* "" = drive-root list */
-static char g_pick_names[PICK_MAX][40];
+static char g_pick_names[PICK_MAX][43];
 static int  g_pick_isdir[PICK_MAX];
 static int  g_pick_n, g_pick_sel, g_pick_top;
 
@@ -259,6 +264,7 @@ static void gui_load_settings(void)
 	sys_rows[1].val = clampi(g_gui_settings.use_hle,    0, 1);
 	sys_rows[2].val = clampi(g_gui_settings.region,     0, 2);
 	sys_rows[3].val = clampi(g_gui_settings.fast_boot,  0, 1);
+	sys_rows[4].val = 0;   /* timing changes never carry over to a new launch */
 	aud_rows[0].val = clampi(g_gui_settings.volume,     0, 100);
 	aud_rows[1].val = clampi(g_gui_settings.reverb,     0, 1);
 	aud_rows[2].val = clampi(g_gui_settings.interp,     0, 3);
@@ -267,9 +273,10 @@ static void gui_load_settings(void)
 	aud_rows[5].val = clampi(g_gui_settings.xa_pitch,   0, 1);
 	aud_rows[6].val = clampi(g_gui_settings.hw_spu,     0, 1);
 	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
-	xbox_rows[1].val = clampi(g_gui_settings.diag_overlay, 0, 1);
-	xbox_rows[2].val = clampi(g_gui_settings.chd_live,     0, 1);
-	xbox_rows[3].val = clampi(g_gui_settings.gui_sfx,      0, 1);
+	vid_rows[VID_DEBUG_ROW].val = xbox_debug_overlay_enabled();
+	xbox_rows[1].val = clampi(g_gui_settings.chd_live,     0, 1);
+	xbox_rows[2].val = clampi(g_gui_settings.gui_sfx,      0, 1);
+	xbox_rows[XBOX_FTP_ROW].val = g_gui_settings.ftp_enabled == 1;
 	vid_rows[0].val  = clampi(g_gui_settings.aspect,       0, 2);   /* aspect ratio */
 	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
 	vid_rows[VID_RES_ROW].val = clampi(g_gui_settings.video_mode, 0, g_is128 ? 2 : 1); /* 64MB: up to 720p */
@@ -295,6 +302,7 @@ static void gui_commit_settings(void)
 	g_gui_settings.use_hle    = sys_rows[1].val;   /* BIOS */
 	g_gui_settings.region     = sys_rows[2].val;   /* Region */
 	g_gui_settings.fast_boot  = sys_rows[3].val;   /* Fast Boot */
+	g_gui_settings.cpu_speed  = sys_rows[0].val ? 0 : sys_rows[4].val;
 	g_gui_settings.volume     = aud_rows[0].val;   /* Volume 0..100 */
 	g_gui_settings.reverb     = aud_rows[1].val;   /* Reverb */
 	g_gui_settings.interp     = aud_rows[2].val;   /* Interpolation */
@@ -303,9 +311,13 @@ static void gui_commit_settings(void)
 	g_gui_settings.xa_pitch   = aud_rows[5].val;   /* XA Pitch */
 	g_gui_settings.hw_spu     = aud_rows[6].val;   /* HW SPU prototype */
 	g_gui_settings.master_clock = xbox_rows[0].val;
-	g_gui_settings.diag_overlay = xbox_rows[1].val;
-	g_gui_settings.chd_live     = xbox_rows[2].val;
-	g_gui_settings.gui_sfx      = xbox_rows[3].val;
+	g_gui_settings.diag_overlay = vid_rows[VID_DEBUG_ROW].val;
+#ifdef XP_GENERAL
+	/* A previous debug selection must not leave a hidden mode override. */
+	if (!xbox_debug_overlay_enabled()) xp_run_mode = 2;
+#endif
+	g_gui_settings.chd_live     = xbox_rows[1].val;
+	g_gui_settings.gui_sfx      = xbox_rows[2].val;
 	g_gui_settings.aspect       = vid_rows[0].val;   /* 4:3 / Stretch / 16:9 */
 	g_gui_settings.pgxp         = vid_rows[5].val;
 	g_gui_settings.video_mode   = clampi(vid_rows[VID_RES_ROW].val, 0, g_is128 ? 2 : 1);  /* 64MB: up to 720p */
@@ -422,6 +434,7 @@ static void add_game(const char *dir, const char *fname)
 {
 	char base[48]; int i, L, dot = -1;
 	if (g_ngames >= MAX_GAMES) return;
+	if (strlen(dir) + 1 + strlen(fname) >= sizeof(g_game_path[0])) return;
 	for (i = 0; fname[i]; i++) if (fname[i] == '.') dot = i;
 	L = (dot >= 0) ? dot : i;  if (L > 47) L = 47;
 	for (i = 0; i < L; i++) base[i] = fname[i];
@@ -469,6 +482,9 @@ static void scan_games(void)
 	int i, j;
 	g_ngames = 0;
 	g_nclaimed = 0;
+	/* The sorted indices can change and new art can arrive via FTP. */
+	memset(g_game_serial, 0, sizeof(g_game_serial));
+	g_cover_for = g_cover_want = -2;
 	scan_cues(g_path_roms);
 	scan_ext(g_path_roms, "*.bin");
 	scan_ext(g_path_roms, "*.img");
@@ -491,6 +507,7 @@ static void scan_games(void)
  * library is empty -> caller falls back to scanning D:\ for an ISO-test disc). */
 static const char *launch_sel(void)
 {
+	xbox_ftp_stop();
 	gui_commit_settings();
 	xbox_gui_audio_shutdown();   /* release the menu's DSound so the emulator can create its own */
 	return g_nview > 0 ? g_game_path[g_view[g_sel]] : 0;
@@ -886,30 +903,43 @@ static const unsigned short g_af_adv[95] = {  /* advance*16, ASCII 32..126 (base
 };
 static int af_idx(unsigned char ch) { int i = (int)ch - 32; return (i < 0 || i > 94) ? ('?' - 32) : i; }
 
-/* expose the loaded atlas + advance table so the renderer's memory overlay can reuse
- * this font (it's resident the whole session -> 0 extra MB). See xbox_gpu_dx8.cpp otext(). */
+/* The 128 MB overlay reuses the menu atlas. Stock uses the built-in pixel font. */
 extern "C" IDirect3DTexture8     *xbox_gui_font_tex(void) { return g_tx_font.t; }
 extern "C" const unsigned short  *xbox_gui_font_adv(void) { return g_af_adv; }
 
-/* Free the GUI's frame/button/cover textures once a game launches -- they're not used
- * in-game and reclaim ~2.8MB (critical on 64MB). The atlas FONT is kept (the in-game
- * overlay uses it). A soft reset is a full XBE relaunch, so the GUI reloads everything
- * fresh next time -- nothing to re-expand here. */
+/* Release menu art on selection. Keep the controller handoff independent
+ * of texture ownership. The CHD progress labels still need the atlas. */
 extern "C" void xbox_gui_release_textures(void)
 {
-	guitex *keep_font = &g_tx_font;
 	guitex *t[] = { &g_tx_outer, &g_tx_filter, &g_tx_filter_h, &g_tx_cover,
 	                &g_tx_dir, &g_tx_dir_h, &g_tx_title,
 	                &g_tx_btn[0], &g_tx_btn[1], &g_tx_btn[2], &g_cover_img };
 	int i;
-	(void)keep_font;
+	if (g_dev) g_dev->SetTexture(0, NULL);
+#ifdef PSX_PROFILE
+	if (g_pad_inited) xbox_profile_take_pad(g_pad);
+	g_pad = NULL;
+#endif
 	for (i = 0; i < (int)(sizeof(t) / sizeof(t[0])); i++)
 		if (t[i]->t) { t[i]->t->Release(); t[i]->t = 0; t[i]->w = t[i]->h = 0; }
 	g_tex_loaded = 0;   /* defensive: a GUI re-entry (only after a relaunch) reloads */
 }
 
-/* total bytes of the loaded GUI textures (A8R8G8B8, 4B/texel) for the memory overlay.
- * These persist the whole session (never released), so they're a real budget tenant. */
+/* Called after both live and preloaded disc resolution. The reset
+ * chord lives in xbox_input.c and relaunches the XBE from scratch. */
+extern "C" void xbox_gui_finish_preload(void)
+{
+	if (g_is128 || !g_tx_font.t) return;
+	if (g_dev) {
+		g_dev->SetTexture(0, NULL);
+		g_dev->BlockUntilIdle();
+	}
+	g_tx_font.t->Release();
+	g_tx_font.t = 0;
+	g_tx_font.w = g_tx_font.h = 0;
+}
+
+/* Live menu textures only, A8R8G8B8 at four bytes per pixel. */
 extern "C" unsigned xbox_gui_vram_bytes(void)
 {
 	guitex *all[] = { &g_tx_outer, &g_tx_filter, &g_tx_filter_h, &g_tx_cover,
@@ -1137,6 +1167,11 @@ static void render_main(int focus)
 			label(lx, ly + (rowh - (int)flist)/2, "(no games)", flist, COL_TEXT_DIM, 0);
 	}
 
+	if (g_gui_settings.ftp_enabled) {
+		label(g_list.x + g_w/64, g_list.y + g_list.h + g_h/75, xbox_ftp_status(),
+		      g_h/34, xbox_ftp_connected() ? 0xff80ffd0 : COL_TEXT_DIM, 0);
+	}
+
 	/* cover-art placeholder only when no cover image is loaded */
 	if (!g_cover_img.t)
 		label(g_cover.x, g_cover.y + (g_cover.h - (int)(g_h/18)) / 2, "Cover Art", (unsigned)(g_h/18), COL_TEXT_DIM, g_cover.w);
@@ -1202,8 +1237,16 @@ static void render_overlay(void)
 			quad(ox + bb, yy, ow - bb*2, rowh, COL_FOCUS_FILL);
 		if (row->type == ROW_SLIDER) {                   /* bar in the value column */
 			int bx = vx, by = yy + rowh/2 - rowh/12, bw_ = vw - g_w/24, bh_ = rowh/6;
-			quad(bx, by, bw_, bh_, COL_BTN);
-			quad(bx, by, bw_ * row->val / 100, bh_, COL_FOCUS);
+			if (row == &xbox_rows[XBOX_FAN_ROW]) {
+				int w = vw - g_w/12, gap = g_w / 480 + 1;
+				for (int i = 0; i < 10; ++i) {
+					int l = i*w/10, r = (i+1)*w/10;
+					quad(bx+l, by, r-l-gap, bh_, row->val >= (i+1)*10 ? COL_FOCUS : COL_BTN);
+				}
+			} else {
+				quad(bx, by, bw_, bh_, COL_BTN);
+				quad(bx, by, bw_ * row->val / 100, bh_, COL_FOCUS);
+			}
 		}
 	}
 	scrollbar(ox + ow - bb - sbw - bb, ry, sbw, vis * rowh, cat->nrows, vis, g_ov_top);
@@ -1215,13 +1258,13 @@ static void render_overlay(void)
 		int idx = g_ov_top + r; if (idx >= cat->nrows) break;
 		setrow *row = &cat->rows[idx];
 		int yy = ry + r * rowh + (rowh - (int)fhr)/2;
-		const char *lockhint = "  (128MB only)";   /* (no rows lock on 64MB now: 720p + PGXP coexist) */
-		int locked = 0;
+		const char *lockhint = " (Dynarec only)";
+		int locked = row == &sys_rows[4] && sys_rows[0].val;
 		D3DCOLOR nc = locked ? COL_BTN_BRD : (idx == g_ov_sel) ? COL_TEXT : COL_TEXT_DIM;
 		label(rx, yy, row->name, fhr, nc, 0);
 		if (row->type == ROW_CHOICE) {
 			char line[48]; int j = 0; const char *v = row->choices[row->val];
-			/* locked row: no < > arrows, append a "(128MB)" hint, muted color */
+			/* Show the CPU core requirement instead of adjustment arrows. */
 			if (!locked) { line[j++] = '<'; line[j++] = ' '; }
 			while (*v && j < 36) line[j++] = *v++;
 			if (!locked) { line[j++] = ' '; line[j++] = '>'; }
@@ -1230,10 +1273,28 @@ static void render_overlay(void)
 			label(vx, yy, line, fhr, locked ? COL_BTN_BRD : COL_TEXT, vw);
 		} else if (row->type == ROW_ACTION) {
 			label_clip(vx, yy, row->disp ? row->disp : "Press A", fhr, COL_TEXT, vw);
+		} else if (row == &xbox_rows[XBOX_FAN_ROW]) {
+			char num[8];
+			int size = (int)fhr;
+			if (row->val == FAN_AUTO) strcpy(num, "Auto");
+			else sprintf(num, "%d%%", row->val);
+			while (size > 9 && af_width(num, size) > g_w/12) --size;
+			label(vx + vw - g_w/12, yy + ((int)fhr-size)/2, num, size,
+			      row->val >= 0 && row->val < 20 ? 0xffffbc54 : COL_TEXT, g_w/12);
 		} else { /* slider value number, to the right of the bar */
 			char num[8]; uitoa(row->val, num);
 			label(vx + vw - g_w/20, yy, num, fhr, COL_TEXT, 0);
 		}
+	}
+
+	if (cat->rows == xbox_rows && g_gui_settings.ftp_enabled) {
+		int sz = g_h/32, y = ry + cat->nrows * rowh;
+		const char *state = xbox_ftp_status();
+		while (sz > 9 && af_width(state, sz) > rw) --sz;
+		label(ox, y + (rowh-sz)/2, state, sz, xbox_ftp_connected() ? 0xff80ffd0 : COL_TEXT, ow);
+		const char *login = "Port 21   User xbox   Pass xbox";
+		while (sz > 9 && af_width(login, sz) > rw) --sz;
+		label(ox, y + rowh + (rowh-sz)/2, login, sz, COL_TEXT_DIM, ow);
 	}
 
 	/* footer hint: concise + estimate-centered so it stays inside the panel (the
@@ -1241,6 +1302,14 @@ static void render_overlay(void)
 	{
 		int ffh = g_h / 32, cw = ffh * 3 / 4;
 		const char *f = "Left/Right: Change      B: Back";
+		if (cat->rows == xbox_rows && g_ov_sel == XBOX_FAN_ROW) {
+			int v = xbox_gui_fan_target();
+			f = v >= 0 && v < 20 ? "Low speed may stop fan. Confirm in game."
+			                   : "In game   Back + White + Black";
+			while (ffh > 9 && af_width(f, ffh) > rw) --ffh;
+			label(ox, oy + oh - g_h/15, f, (unsigned)ffh, COL_TEXT_DIM, ow);
+			return;
+		}
 		int n = 0; while (f[n]) n++;
 		int est = n * cw;
 		int fx = ox + (ow - est) / 2; if (fx < ox + ow/20) fx = ox + ow/20;
@@ -1292,8 +1361,8 @@ static void pick_populate(void)
 					    (fd.cFileName[L-2]|32) != 'i' || (fd.cFileName[L-1]|32) != 'n') continue;
 				}
 				if (g_pick_n >= PICK_MAX) break;
-				strncpy(g_pick_names[g_pick_n], fd.cFileName, 39);
-				g_pick_names[g_pick_n][39] = 0;
+				if (strlen(fd.cFileName) >= sizeof(g_pick_names[0])) continue;
+				strcpy(g_pick_names[g_pick_n], fd.cFileName);
 				g_pick_isdir[g_pick_n] = isdir; g_pick_n++;
 			} while (FindNextFile(h, &fd));
 			FindClose(h);
@@ -1319,6 +1388,7 @@ static void pick_enter(void)
 		if (s) *s = 0; else g_pick_dir[0] = 0;
 		pick_populate(); return;
 	}
+	if (strlen(g_pick_dir) + 1 + strlen(name) >= sizeof(g_pick_dir)) return;
 	if (g_pick_isdir[g_pick_sel]) {
 		char nd[160]; sprintf(nd, "%s\\%s", g_pick_dir, name);
 		strncpy(g_pick_dir, nd, 127); g_pick_dir[127] = 0;
@@ -1387,7 +1457,7 @@ static void render_picker(void)
 }
 
 /* Preload progress popup: a small box near the top with the game name + percent.
- * Driven by the CHD extractor, which runs after the GUI loop exits -- g_dev/g_font
+ * Driven by the CHD extractor, which runs after the GUI loop exits -- g_dev and the atlas
  * are still valid, so we reuse them. Throttled by the caller (once per percent). */
 extern "C" void xbox_gui_preload_progress(const char *game, int pct)
 {
@@ -1397,7 +1467,7 @@ extern "C" void xbox_gui_preload_progress(const char *game, int pct)
 	char pc[8];
 
 	if (!g_dev) return;
-	if (!g_font) XFONT_OpenDefaultFont(&g_font);
+	if (g_is128 && !g_font) XFONT_OpenDefaultFont(&g_font);
 	if (pct < 0) pct = 0; if (pct > 100) pct = 100;
 
 	bb  = g_w / 200; if (bb < 2) bb = 2;
@@ -1440,15 +1510,19 @@ extern "C" const char *xbox_gui_run(void *device)
 		D3DSURFACE_DESC d; IDirect3DSurface8 *bb = 0;
 		if (SUCCEEDED(g_dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
 			bb->GetDesc(&d); g_w = d.Width; g_h = d.Height; bb->Release();
+#ifdef XP_PROBE
+			xp_bb_width = g_w;
+			xp_bb_height = g_h;
+#endif
 		}
 	}
 	{ MEMORYSTATUS ms; GlobalMemoryStatus(&ms);
-	  g_is128 = ms.dwTotalPhys > (80u << 20); }   /* HD resolution row needs 128MB */
+	  g_is128 = ms.dwTotalPhys > (80u << 20); }   /* 1080i requires 128 MB */
 	gui_layout(g_w, g_h);
 	gui_load_settings();   /* reflect persisted config (ps1emu.cfg) in the rows */
 	scan_games();          /* scan the configured ROM folder -> library + view */
 
-	if (!g_font) g_font_hr = XFONT_OpenDefaultFont(&g_font);   /* DIAG: capture result */
+	if (g_is128 && !g_font) g_font_hr = XFONT_OpenDefaultFont(&g_font);   /* DIAG: capture result */
 
 	if (!g_tex_loaded) {
 		g_tex_loaded = 1;
@@ -1478,6 +1552,8 @@ extern "C" const char *xbox_gui_run(void *device)
 	if (g_gui_settings.gui_sfx)
 		xbox_gui_audio_init();   /* menu SFX + ambient loop (released on launch); no-op when off */
 
+	if (g_gui_settings.ftp_enabled) xbox_ftp_start();
+
 	int focus = F_LIST;
 	WORD prev = 0xffff;
 	BYTE prev_a = 0, prev_b = 0;
@@ -1486,6 +1562,7 @@ extern "C" const char *xbox_gui_run(void *device)
 		WORD btn; BYTE a[8];
 		pad_read(&btn, a);
 		xbox_gui_audio_pump();   /* advance the menu mixer */
+		xbox_ftp_poll();
 		WORD pressed = (WORD)(btn & ~prev);
 		int  up    = (pressed & XINPUT_GAMEPAD_DPAD_UP)    != 0;
 		int  down  = (pressed & XINPUT_GAMEPAD_DPAD_DOWN)  != 0;
@@ -1494,6 +1571,17 @@ extern "C" const char *xbox_gui_run(void *device)
 		int  a_press = (a[0] > 30 && prev_a <= 30);
 		int  b_press = (a[1] > 30 && prev_b <= 30) || (pressed & XINPUT_GAMEPAD_BACK);
 
+#ifdef XP_COMBINED
+		if (vid_rows[VID_DEBUG_ROW].val && !g_pick && !g_overlay && !g_dvd_diag &&
+		    (pressed & XINPUT_GAMEPAD_LEFT_THUMB))
+#ifdef XP_GENERAL
+            /* Wait needs normal timing. Retain the selection if the user
+             * returns to Normal without changing L3 or launching. */
+            xp_run_mode = sys_rows[4].val ? !xp_run_mode : (xp_run_mode + 1) % 3;
+#else
+			xp_small_pool ^= 1;
+#endif
+#endif
 		if (up || down || left || right) xbox_gui_audio_sfx(SFX_MOVE);
 		if (a_press) xbox_gui_audio_sfx(SFX_CONFIRM);
 		if (b_press) xbox_gui_audio_sfx(SFX_BACK);
@@ -1512,14 +1600,23 @@ extern "C" const char *xbox_gui_run(void *device)
 			if (up   && g_ov_sel > 0)             { g_ov_sel--; if (g_ov_sel < g_ov_top) g_ov_top = g_ov_sel; }
 			if (down && g_ov_sel < cat->nrows-1)  { g_ov_sel++; if (g_ov_sel >= g_ov_top + vis) g_ov_top = g_ov_sel - vis + 1; }
 			setrow *row = &cat->rows[g_ov_sel];
-			int row_locked = 0;   /* no video-row locks on 64MB now (720p + PGXP coexist; 1080i capped via nchoices) */
+			int row_locked = row == &sys_rows[4] && sys_rows[0].val;
 			if (left && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + row->nchoices - 1) % row->nchoices;
+				else if (row == &xbox_rows[XBOX_FAN_ROW]) row->val = xbox_fan_step(row->val, -1);
 				else if (row->type == ROW_SLIDER) { row->val -= 5; if (row->val < 0) row->val = 0; }
 			}
 			if (right && !row_locked) {
 				if (row->type == ROW_CHOICE) row->val = (row->val + 1) % row->nchoices;
+				else if (row == &xbox_rows[XBOX_FAN_ROW]) row->val = xbox_fan_step(row->val, 1);
 				else if (row->type == ROW_SLIDER) { row->val += 5; if (row->val > 100) row->val = 100; }
+			}
+			if (row == &sys_rows[0] && row->val) sys_rows[4].val = 0;
+			if (row == &xbox_rows[XBOX_FTP_ROW] && row->val != g_gui_settings.ftp_enabled) {
+				g_gui_settings.ftp_enabled = row->val;
+				if (row->val) xbox_ftp_start();
+				else xbox_ftp_stop();
+				xbox_config_save();
 			}
 			if (a_press && g_ov_cat == 4) {           /* Directory Setup: open picker / rescan / disc test */
 				if (g_ov_sel <= 2) pick_open(g_ov_sel);
@@ -1534,6 +1631,7 @@ extern "C" const char *xbox_gui_run(void *device)
 				/* Resolution changed -> persist all settings and soft-reset so the new
 				 * output mode applies (the relaunch recreates the device + GUI at it). */
 				if (g_ov_cat == 1 && vid_rows[VID_RES_ROW].val != g_gui_settings.video_mode) {
+					xbox_ftp_stop();
 					gui_commit_settings();
 					xbox_soft_reset();                /* saves + relaunches; does not return */
 				}

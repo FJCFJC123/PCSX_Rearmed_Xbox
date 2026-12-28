@@ -1,3 +1,4 @@
+#include "../../../../xbox/xbox_profile.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -27,6 +28,9 @@
 #include "mem.h"
 #include "plugin.h"
 
+#ifdef XP_DRIVER2_WAIT
+#include "xbox_driver2_wait.h"
+#endif
 #include "xbox_pgxp.h"   /* PGXP "anti-wobble": GTE producer hook */
 
 #if (defined(__arm__) || defined(__aarch64__)) && !defined(ALLOW_LIGHTREC_ON_ARM)
@@ -112,7 +116,7 @@ enum my_cp2_opcodes {
 	OP_CP2_NCCT		= 0x3f,
 };
 
-static void (*cp2_ops[])(struct psxCP2Regs *) = {
+static void (*const cp2_ops[])(struct psxCP2Regs *) = {
 	[OP_CP2_RTPS] = gteRTPS,
 	[OP_CP2_NCLIP] = gteNCLIP,
 	[OP_CP2_OP] = gteOP,
@@ -139,29 +143,36 @@ static void (*cp2_ops[])(struct psxCP2Regs *) = {
 
 static char cache_buf[64 * 1024];
 
-/* PGXP producer: recompute one RTPS/RTPT vertex projection in float (no GTE
- * truncation), keyed on the integer packed SXY the GTE just produced. Mirrors
- * the integer transform in gte.c (gteRTPS) -- see DuckStation gte.cpp:788-882.
- * vi selects the input vector V0/V1/V2 (cp2d[vi*2] lo/hi + cp2d[vi*2+1] lo). */
-static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy, int creg)
+/* Reuse unshifted GTE products only if every intermediate was
+ * exactly representable in the original floating-point transform.
+ * Retain the original calculation for all other matrix/vector pairs. */
+static void pgxp_do_vertex(struct lightrec_registers *regs, int vi, u32 sxy,
+                           int creg, const struct gte_rotation *rot)
 {
-	float vx = (float)(s16)(regs->cp2d[vi * 2] & 0xffff);
-	float vy = (float)(s16)(regs->cp2d[vi * 2] >> 16);
-	float vz = (float)(s16)(regs->cp2d[vi * 2 + 1] & 0xffff);
-	float r11 = (s16)(regs->cp2c[0] & 0xffff), r12 = (s16)(regs->cp2c[0] >> 16);
-	float r13 = (s16)(regs->cp2c[1] & 0xffff), r21 = (s16)(regs->cp2c[1] >> 16);
-	float r22 = (s16)(regs->cp2c[2] & 0xffff), r23 = (s16)(regs->cp2c[2] >> 16);
-	float r31 = (s16)(regs->cp2c[3] & 0xffff), r32 = (s16)(regs->cp2c[3] >> 16);
-	float r33 = (s16)(regs->cp2c[4] & 0xffff);
 	float trx = (float)(s32)regs->cp2c[5];
 	float try_ = (float)(s32)regs->cp2c[6];
 	float trz = (float)(s32)regs->cp2c[7];
 	float ofx = (float)(s32)regs->cp2c[24];   /* 16.16 fixed -> pixels via /65536 */
 	float ofy = (float)(s32)regs->cp2c[25];
 	float H = (float)(u16)(regs->cp2c[26] & 0xffff);
-	float mac1 = trx + (r11 * vx + r12 * vy + r13 * vz) / 4096.0f;
-	float mac2 = try_ + (r21 * vx + r22 * vy + r23 * vz) / 4096.0f;
-	float mac3 = trz + (r31 * vx + r32 * vy + r33 * vz) / 4096.0f;
+	float mac1, mac2, mac3;
+	if (rot->exact) {
+		mac1 = trx + (float)rot->x / 4096.0f;
+		mac2 = try_ + (float)rot->y / 4096.0f;
+		mac3 = trz + (float)rot->z / 4096.0f;
+	} else {
+		float vx = (float)(s16)(regs->cp2d[vi * 2] & 0xffff);
+		float vy = (float)(s16)(regs->cp2d[vi * 2] >> 16);
+		float vz = (float)(s16)(regs->cp2d[vi * 2 + 1] & 0xffff);
+		float r11 = (s16)(regs->cp2c[0] & 0xffff), r12 = (s16)(regs->cp2c[0] >> 16);
+		float r13 = (s16)(regs->cp2c[1] & 0xffff), r21 = (s16)(regs->cp2c[1] >> 16);
+		float r22 = (s16)(regs->cp2c[2] & 0xffff), r23 = (s16)(regs->cp2c[2] >> 16);
+		float r31 = (s16)(regs->cp2c[3] & 0xffff), r32 = (s16)(regs->cp2c[3] >> 16);
+		float r33 = (s16)(regs->cp2c[4] & 0xffff);
+		mac1 = trx + (r11 * vx + r12 * vy + r13 * vz) / 4096.0f;
+		mac2 = try_ + (r21 * vx + r22 * vy + r23 * vz) / 4096.0f;
+		mac3 = trz + (r31 * vx + r32 * vy + r33 * vz) / 4096.0f;
+	}
 	float pz = (H * 0.5f > mac3) ? H * 0.5f : mac3;   /* clamp like DuckStation */
 	float q, px, py;
 	if (pz <= 0.0f)
@@ -226,32 +237,64 @@ static void pgxp_mem_cb(struct lightrec_state *state, u32 op)
 	}
 }
 
-static void cop2_op(struct lightrec_state *state, u32 func)
+/* Keep instruction bits, profiling and precision tracking identical
+ * for the interpreter and specialized x86 callbacks. A constant index
+ * folds the handler lookup and removes unrelated projection checks. */
+#ifdef _M_IX86
+static __forceinline
+#else
+static inline
+#endif
+void cop2_execute(struct lightrec_registers *regs, u32 func, unsigned index)
 {
-	struct lightrec_registers *regs = lightrec_get_registers(state);
-
+#ifdef XP_PROBE
+    unsigned __int64 sample = xp_recording && ++xp_events.gte_calls >= xp_next_gte ? xp_probe_start() : 0;
+#endif
 	psxRegs.code = func;
 
-	if (unlikely(!cp2_ops[func & 0x3f])) {
+	if (index == OP_CP2_RTPS && g_pgxp_mode >= PGXP_GEOMETRY) {
+		struct gte_rotation rot;
+		gteRTPS_with_rotation((psxCP2Regs *)regs->cp2d, &rot);
+		pgxp_do_vertex(regs, 0, regs->cp2d[14], 14, &rot);
+	} else if (index == OP_CP2_RTPT && g_pgxp_mode >= PGXP_GEOMETRY) {
+		struct gte_rotation rot[3];
+		int i;
+		gteRTPT_with_rotation((psxCP2Regs *)regs->cp2d, rot);
+		for (i = 0; i < 3; ++i)
+			pgxp_do_vertex(regs, i, regs->cp2d[12+i], 12+i, &rot[i]);
+	} else if (unlikely(!cp2_ops[index])) {
 		fprintf(stderr, "Invalid CP2 function %u\n", func);
 	} else {
 		/* This works because regs->cp2c comes right after regs->cp2d,
 		 * so it can be cast to a pcsxCP2Regs pointer. */
-		cp2_ops[func & 0x3f]((psxCP2Regs *) regs->cp2d);
+		cp2_ops[index]((psxCP2Regs *) regs->cp2d);
 	}
-
-	/* PGXP: after the GTE op, capture precise projected vertices. RTPS does one
-	 * (SXY2); RTPT does three (SXY0/1/2 from V0/V1/V2). */
-	if (g_pgxp_mode >= PGXP_GEOMETRY) {
-		if ((func & 0x3f) == OP_CP2_RTPS) {
-			pgxp_do_vertex(regs, 0, regs->cp2d[14], 14);
-		} else if ((func & 0x3f) == OP_CP2_RTPT) {
-			pgxp_do_vertex(regs, 0, regs->cp2d[12], 12);
-			pgxp_do_vertex(regs, 1, regs->cp2d[13], 13);
-			pgxp_do_vertex(regs, 2, regs->cp2d[14], 14);
-		}
-	}
+#ifdef XP_PROBE
+    if (sample) xp_probe_end(XP_GTE, sample);
+#endif
 }
+
+static void cop2_op(struct lightrec_state *state, u32 func)
+{
+	cop2_execute(lightrec_get_registers(state), func, func & 63);
+}
+
+#ifdef _M_IX86
+#define GTE_SPECIALIZE(name) \
+	static void direct_##name(struct lightrec_registers *r, u32 op) \
+	{ cop2_execute(r, op, OP_CP2_##name); }
+
+#define GTE_DIRECT_LIST(X) \
+	X(RTPS) X(RTPT) X(AVSZ3) X(AVSZ4) X(NCLIP) X(INTPL) X(MVMVA) X(DPCS)
+GTE_DIRECT_LIST(GTE_SPECIALIZE)
+#define GTE_ENTRY(name) [OP_CP2_##name] = direct_##name,
+static void (*const cop2_direct[64])(struct lightrec_registers *, u32) = {
+	GTE_DIRECT_LIST(GTE_ENTRY)
+};
+#undef GTE_ENTRY
+#undef GTE_DIRECT_LIST
+#undef GTE_SPECIALIZE
+#endif
 
 static bool has_interrupt(void)
 {
@@ -279,11 +322,19 @@ static void lightrec_tansition_from_pcsx(struct lightrec_state *state)
 	}
 }
 
+#ifdef XP_GENERAL
+#include "../psxcounters.h"
+#include "xbox_wait_runtime.h"
+#endif
+
 static void hw_write_byte(struct lightrec_state *state,
 			  u32 op, void *host, u32 mem, u32 val)
 {
 	lightrec_tansition_to_pcsx(state);
 
+#ifdef XP_GENERAL
+    xw_write8(op,mem,val);
+#endif
 	psxHwWrite8(mem, val);
 
 	lightrec_tansition_from_pcsx(state);
@@ -294,6 +345,9 @@ static void hw_write_half(struct lightrec_state *state,
 {
 	lightrec_tansition_to_pcsx(state);
 
+#ifdef XP_GENERAL
+    xw_reset();
+#endif
 	psxHwWrite16(mem, val);
 
 	lightrec_tansition_from_pcsx(state);
@@ -304,10 +358,24 @@ static void hw_write_word(struct lightrec_state *state,
 {
 	lightrec_tansition_to_pcsx(state);
 
+#ifdef XP_GENERAL
+    xw_reset();
+#endif
 	psxHwWrite32(mem, val);
 
 	lightrec_tansition_from_pcsx(state);
 }
+
+#ifdef XP_COMBINED
+/* No speculative/repeated reads or changes to the guest clock. */
+#define XP_HW_SAMPLE(width) do { \
+	if (xp_recording && ++xp_events.hw_reads >= xp_sample_at) \
+		xp_sample_read(xp_dispatch_pc(state), lightrec_get_registers(state)->gpr[31], \
+		               op, mem, width, val, psxRegs.cycle, psxRegs.next_interupt); \
+} while (0)
+#else
+#define XP_HW_SAMPLE(width) ((void)0)
+#endif
 
 static u8 hw_read_byte(struct lightrec_state *state, u32 op, void *host, u32 mem)
 {
@@ -316,6 +384,10 @@ static u8 hw_read_byte(struct lightrec_state *state, u32 op, void *host, u32 mem
 	lightrec_tansition_to_pcsx(state);
 
 	val = psxHwRead8(mem);
+	XP_HW_SAMPLE(8);
+#ifdef XP_GENERAL
+    if (xw.phase || xp_poll_site) xw_read8(op,mem,val);
+#endif
 
 	lightrec_tansition_from_pcsx(state);
 
@@ -330,6 +402,10 @@ static u16 hw_read_half(struct lightrec_state *state,
 	lightrec_tansition_to_pcsx(state);
 
 	val = psxHwRead16(mem);
+	XP_HW_SAMPLE(16);
+#ifdef XP_GENERAL
+    if (xw.phase) xw_reset();
+#endif
 
 	lightrec_tansition_from_pcsx(state);
 
@@ -344,7 +420,32 @@ static u32 hw_read_word(struct lightrec_state *state,
 
 	lightrec_tansition_to_pcsx(state);
 
-	val = psxHwRead32(mem);
+#ifdef XP_GENERAL
+    /* These are the same handlers selected by psxHwRead32. Do not
+     * cache their results or bypass the cycle/interrupt transitions. */
+    if (xp_run_mode && mem==XW_TIMER) val=psxRcntRcount1();
+    else if (xp_run_mode && mem==XW_STATUS) val=psxHwReadGpuSR();
+    else
+#endif
+        val = psxHwRead32(mem);
+	XP_HW_SAMPLE(32);
+#ifdef XP_GENERAL
+    if (xw.phase || xp_poll_site) xw_read(state,op,mem,&val);
+#endif
+
+#ifdef XP_DRIVER2_WAIT
+	if (xp_d2_wait.enabled) {
+		const u32 *gpr = mem == 0x1f801814 ? lightrec_get_registers(state)->gpr : NULL;
+		unsigned n = d2_wait_step(&xp_d2_wait, mem, op, val, psxRegs.cycle,
+			psxRegs.next_interupt, gpr, block_stepping || (gpr && has_interrupt()));
+		if (n) {
+			psxRegs.cycle += 41 * n;
+			val = psxHwRead32(mem);
+			XP_INC(wait_batches);
+			XP_ADD(wait_loops, n);
+		}
+	}
+#endif
 
 	if (GPUSTATUS_POLLING_THRESHOLD > 0 && mem == 0x1f801814) {
 		diff = psxRegs.cycle - old_cycle;
@@ -556,6 +657,10 @@ static bool lightrec_can_hw_direct(u32 kaddr, bool is_write, u8 size)
 
 static const struct lightrec_ops lightrec_ops = {
 	.cop2_op = cop2_op,
+#ifdef _M_IX86
+	.cop2_register_only = 1,
+	.cop2_direct = cop2_direct,
+#endif
 	.enable_ram = lightrec_enable_ram,
 	.hw_direct = lightrec_can_hw_direct,
 	.code_inv = LIGHTREC_CODE_INV ? lightrec_code_inv : NULL,
@@ -757,8 +862,14 @@ static void lightrec_plugin_execute_internal(bool block_only)
 							      psxRegs.pc,
 							      cycles_lightrec);
 		} else {
+#ifdef XP_GENERAL
+            xw_reset();
+#endif
+			XP_INC(lr_calls);
+			XP_BEGIN(lightrec);
 			psxRegs.pc = lightrec_execute(lightrec_state,
 						      psxRegs.pc, cycles_lightrec);
+			XP_END(lightrec);
 		}
 
 		lightrec_tansition_to_pcsx(lightrec_state);
@@ -858,6 +969,10 @@ static void lightrec_plugin_apply_config()
 			cycles_per_op / 1024.f);
 	}
 	cycles_per_op_old = cycles_per_op;
+#ifdef XP_GENERAL
+    xw_normal_clock = cycles_per_op==1024;
+    xw_reset();
+#endif
 	lightrec_set_cycles_per_opcode(lightrec_state, cycles_per_op);
 
 	lightrec_set_unsafe_opt_flags(lightrec_state, lightrec_hacks);

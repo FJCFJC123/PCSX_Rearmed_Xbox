@@ -4,6 +4,10 @@
  */
 
 #include "arch.h"
+#ifdef XP_GENERAL
+#include "../../xbox/xbox_wait.h"
+#include "../../xbox/xbox_profile.h"
+#endif
 #include "blockcache.h"
 #include "debug.h"
 #include "disassembler.h"
@@ -46,6 +50,22 @@ static void
 lightrec_jump_to_eob(struct lightrec_cstate *state, jit_state_t *_jit)
 {
 	lightrec_jump_to_fn(_jit, state->state->eob_wrapper_func);
+}
+
+/* Adapt Lightrec's known-target dispatch for 32-bit x86. Cache the
+ * slot offset only. Read its contents at runtime so invalidating or
+ * recompiling guest code takes effect without patching callers. */
+static void lightrec_jump_to_known_eob(struct lightrec_cstate *state,
+				       jit_state_t *_jit, u32 pc)
+{
+#ifdef _M_IX86
+	jit_ldxi_i(JIT_V1, LIGHTREC_REG_STATE,
+		   lightrec_offset(code_lut) + lut_offset(pc) * sizeof(void *));
+	jit_live(JIT_V1);
+	lightrec_jump_to_fn(_jit, state->state->known_eob);
+#else
+	lightrec_jump_to_eob(state, _jit);
+#endif
 }
 
 static void
@@ -119,6 +139,8 @@ static void lightrec_emit_end_of_block(struct lightrec_cstate *state,
 		jit_movi(JIT_V1, ds->c.i.rt);
 
 		lightrec_jump_to_ds_check(state, _jit);
+	} else if (reg_new_pc < 0) {
+		lightrec_jump_to_known_eob(state, _jit, imm);
 	} else {
 		lightrec_jump_to_eob(state, _jit);
 	}
@@ -164,7 +186,7 @@ static void lightrec_emit_eob(struct lightrec_cstate *state,
 
 	jit_subi(LIGHTREC_REG_CYCLE, LIGHTREC_REG_CYCLE, state->cycles);
 
-	lightrec_jump_to_eob(state, _jit);
+	lightrec_jump_to_known_eob(state, _jit, block->pc + (offset << 2));
 }
 
 static void rec_special_JR(struct lightrec_cstate *state, const struct block *block, u16 offset)
@@ -1249,6 +1271,28 @@ static void rec_io(struct lightrec_cstate *state,
 	}
 
 	if (is_tagged) {
+#ifdef XP_GENERAL
+        /* Only already tagged, unchanged RAM LW instructions. Never guess
+         * the PC from a return register or an enclosing dispatch block. */
+        if (xp_run_mode==2 && c.i.op==OP_LBU && !c.i.imm && offset>0 &&
+            offset+5u<=block->nb_ops && xw_ram(block->pc,block->nb_ops*4u) &&
+            block->code[offset]==c.opcode && xw_cd(block->code+offset-1)) {
+            u32 site=(XW_CD<<29)|((c.opcode&0x03ff0000u)<<3)|
+                (((block->pc&0x1fffffu)>>2)+offset);
+            call_to_c_wrapper(state,block,site,C_WRAPPER_POLL);
+            return;
+        }
+        if (xp_run_mode==2 && c.i.op==OP_LW && !c.i.imm && offset<block->nb_ops &&
+            (block->pc>>29==0 || block->pc>>29==4 || block->pc>>29==5) &&
+            (block->pc&0x1fffffffu)<XW_RAM-block->nb_ops*4u) {
+            u32 site=xw_site(block->pc+4u*offset,block->code+offset,
+                             block->nb_ops-offset,c.opcode);
+            if (site) {
+                call_to_c_wrapper(state,block,site,C_WRAPPER_POLL);
+                return;
+            }
+        }
+#endif
 		call_to_c_wrapper(state, block, c.opcode, C_WRAPPER_RW);
 	} else {
 		lut_entry = lightrec_get_lut_entry(block);
@@ -1312,7 +1356,7 @@ static void rec_store_memory(struct lightrec_cstate *cstate,
 	jit_state_t *_jit = block->_jit;
 	union code c = op->c;
 	u8 rs, rt, tmp = 0, tmp2 = 0, tmp3, addr_reg, addr_reg2, src_reg;
-	s16 imm = (s16)c.i.imm;
+	s32 imm = (s16)c.i.imm;
 	s32 simm = (s32)imm << (1 - lut_is_32bit(state));
 	s32 lut_offt = lightrec_offset(code_lut);
 	bool no_mask = op_flag_no_mask(op->flags);
@@ -1344,6 +1388,14 @@ static void rec_store_memory(struct lightrec_cstate *cstate,
 		addr_reg = tmp;
 	}
 
+#ifdef _M_IX86
+	/* Fold only the final host mapping into the memory operand. The
+	 * unaligned operations use a length operand instead of disp32. */
+	if (c.i.op != OP_META_SWU) {
+		imm = (s32)(addr_offset + (u32)imm);
+		addr_offset = 0;
+	}
+#endif
 	if (addr_offset) {
 		tmp2 = lightrec_alloc_reg_temp(reg_cache, _jit);
 		rec_add_offset(cstate, _jit, tmp2, addr_reg, addr_offset);
@@ -1441,6 +1493,61 @@ static void rec_store_io(struct lightrec_cstate *cstate,
 				cstate->state->offset_io,
 				rec_io_mask(cstate->state), false);
 }
+
+
+#ifdef _M_IX86
+/* Use disp32 for the map base. Allocate every register before the split so
+ * an allocator spill or reload executes regardless of the selected map.
+ * The store address and invalidation index are deliberately different:
+ * mirror writes clear the code entry in the first 2 MiB. */
+static void rec_store_mapped_x86(struct lightrec_cstate *cstate,
+				 const struct block *block, u16 offset,
+				 jit_code_t code, bool invalidate)
+{
+	const struct lightrec_state *state = cstate->state;
+	struct regcache *regs = cstate->reg_cache;
+	jit_state_t *_jit = block->_jit;
+	union code c = block->opcode_list[offset].c;
+	u32 size = state->mirrors_mapped ? RAM_SIZE * 4 : RAM_SIZE;
+	u8 input = c.i.op == OP_SWC2 ? REG_TEMP : c.i.rt;
+	u8 rs, addr, value, index = 0, zero = 0;
+	jit_node_t *scratch, *end;
+	s32 disp = (s16)c.i.imm;
+
+	rs = lightrec_alloc_reg_in(regs, _jit, c.i.rs, 0);
+	addr = lightrec_alloc_reg_temp(regs, _jit);
+	if (disp && (invalidate || !state->mirrors_mapped)) {
+		jit_addi(addr, rs, disp);
+		disp = 0;
+	} else {
+		jit_movr(addr, rs);
+	}
+	lightrec_free_reg(regs, rs);
+	jit_andi(addr, addr, 0x1f800000 | (size - 1));
+
+	value = lightrec_alloc_reg_in(regs, _jit, input, 0);
+	if (invalidate) {
+		index = lightrec_alloc_reg_temp(regs, _jit);
+		zero = input ? lightrec_alloc_reg_in(regs, _jit, 0, 0) : value;
+		scratch = jit_bgti(addr, size);
+		jit_movr(index, addr);
+		jit_andi(index, index, (RAM_SIZE - 1) & (c.i.op == OP_SW ? ~0u : ~3u));
+		jit_stxi_i((s32)(uintptr_t)state->code_lut, index, zero);
+		if (input)
+			lightrec_free_reg(regs, zero);
+		lightrec_free_reg(regs, index);
+	} else {
+		scratch = jit_bmsi(addr, BIT(28));
+	}
+	jit_new_node_www(code, (s32)(state->offset_ram + (u32)disp), addr, value);
+	end = jit_b();
+	jit_patch(scratch);
+	jit_new_node_www(code, (s32)(state->offset_scratch + (u32)disp), addr, value);
+	jit_patch(end);
+	lightrec_free_reg(regs, value);
+	lightrec_free_reg(regs, addr);
+}
+#endif
 
 static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 					   const struct block *block,
@@ -1695,6 +1802,13 @@ static void rec_store(struct lightrec_cstate *state,
 		rec_store_scratch(state, block, offset, code, swap_code);
 		break;
 	case LIGHTREC_IO_DIRECT:
+#ifdef _M_IX86
+		if (c.i.op != OP_META_SWU &&
+		    state->state->offset_ram != state->state->offset_scratch) {
+			rec_store_mapped_x86(state, block, offset, code, !no_invalidate);
+			break;
+		}
+#endif
 		if (no_invalidate) {
 			rec_store_direct_no_invalidate(state, block, offset,
 						       code, swap_code);
@@ -1769,7 +1883,7 @@ static void rec_load_memory(struct lightrec_cstate *cstate,
 	u8 rs, rt, out_reg, addr_reg, flags = REG_EXT;
 	bool no_mask = op_flag_no_mask(op->flags);
 	union code c = op->c;
-	s16 imm;
+	s32 imm;
 
 	if (load_delay || c.i.op == OP_LWC2)
 		out_reg = REG_TEMP;
@@ -1802,6 +1916,14 @@ static void rec_load_memory(struct lightrec_cstate *cstate,
 		addr_reg = rt;
 	}
 
+#ifdef _M_IX86
+	/* Fold only the final host mapping into the memory operand. The
+	 * unaligned operations use a length operand instead of disp32. */
+	if (c.i.op != OP_META_LWU) {
+		imm = (s32)(addr_offset + (u32)imm);
+		addr_offset = 0;
+	}
+#endif
 	if (addr_offset) {
 		rec_add_offset(cstate, _jit, rt, addr_reg, addr_offset);
 		addr_reg = rt;
@@ -1919,6 +2041,36 @@ static void rec_load_direct(struct lightrec_cstate *cstate,
 
 	if (op->i.op == OP_META_LWU)
 		imm = LIGHTNING_UNALIGNED_32BIT;
+
+#ifdef _M_IX86
+	/* The entire mapped base fits in a 32-bit x86 displacement. Select
+	 * the map with the existing address tests, then load directly. The
+	 * destination holds the masked address until the load overwrites it.
+	 * No extra temporary or register allocation inside the branches. */
+	if (different_offsets && c.i.op != OP_META_LWU) {
+		to_not_ram = jit_bmsi(addr_reg, BIT(28));
+		jit_movr(rt, addr_reg);
+		jit_andi(rt, rt, RAM_SIZE - 1);
+		jit_new_node_www(code, rt, rt, (s32)state->offset_ram);
+		to_end = jit_b();
+
+		jit_patch(to_not_ram);
+		to_not_bios = jit_bmci(addr_reg, BIT(22));
+		jit_andi(rt, addr_reg, 0x1fc00000 | (BIOS_SIZE - 1));
+		jit_new_node_www(code, rt, rt, (s32)state->offset_bios);
+		to_end2 = jit_b();
+
+		jit_patch(to_not_bios);
+		jit_andi(rt, addr_reg, 0x1f800fff);
+		jit_new_node_www(code, rt, rt, (s32)state->offset_scratch);
+		jit_patch(to_end2);
+		jit_patch(to_end);
+		if (addr_reg != rt)
+			lightrec_free_reg(reg_cache, addr_reg);
+		lightrec_free_reg(reg_cache, rt);
+		return;
+	}
+#endif
 
 	tmp = lightrec_alloc_reg_temp(reg_cache, _jit);
 
@@ -2669,6 +2821,32 @@ static void rec_CP(struct lightrec_cstate *state,
 	jit_name(__func__);
 	jit_note(__FILE__, __LINE__);
 
+#ifdef _M_IX86
+	/* GTE arithmetic is synchronous. Keep the platform's COP2 entry
+	 * (including PGXP) but skip the general I/O callback trampoline.
+	 * Save the cycle delta separately from the delayed load temporary. */
+	if (c.i.op == OP_CP2 && (c.r.rs & 16) && state->state->ops.cop2_register_only) {
+		unsigned int i;
+		for (i = 0; i < NUM_TEMPS; ++i)
+			lightrec_unload_reg(state->reg_cache, _jit, JIT_R(FIRST_TEMP + i));
+		jit_stxi_i(lightrec_offset(cop2_saved_cycles), LIGHTREC_REG_STATE,
+			   LIGHTREC_REG_CYCLE);
+		jit_prepare();
+		jit_pushargr(LIGHTREC_REG_STATE);
+		jit_pushargi(c.opcode);
+		/* The register file is the first member on x86. Select the
+		 * platform handler once per compiled instruction. */
+		if (offsetof(struct lightrec_state, regs) == 0 &&
+		    state->state->ops.cop2_direct &&
+		    state->state->ops.cop2_direct[c.opcode & 63])
+			jit_finishi(state->state->ops.cop2_direct[c.opcode & 63]);
+		else
+			jit_finishi(state->state->ops.cop2_op);
+		jit_ldxi_i(LIGHTREC_REG_CYCLE, LIGHTREC_REG_STATE,
+			   lightrec_offset(cop2_saved_cycles));
+		return;
+	}
+#endif
 	call_to_c_wrapper(state, block, c.opcode, C_WRAPPER_CP);
 }
 

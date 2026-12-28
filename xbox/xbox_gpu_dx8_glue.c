@@ -8,6 +8,7 @@
  * PHASE 1: untextured geometry (flat/gouraud polys+quads, mono sprites) + fill.
  * Textured primitives are drawn FLAT (base color) for now; textures are Phase 2.
  */
+#include "xbox_profile.h"
 #include "plugins/gpulib/gpu.h"   /* struct psx_gpu gpu; renderer_*; PSX_GPU_STATUS_* */
 #include "xbox_dx8.h"
 #include "xbox_pgxp.h"            /* PGXP precise-vertex lookup ("anti-wobble") */
@@ -90,9 +91,32 @@ static int   g_py_off = 0;               /* letterbox Y offset (16:9 on a 4:3 ba
 static int   g_img_w_px = 640, g_img_h_px = 480; /* output image area (pixels) */
 static int   g_ox = 0,    g_oy = 0;      /* visible-region origin in VRAM (display) */
 static int   g_crop = 0;                 /* overscan crop (screen-relative rows hidden top & bottom) */
-/* overscan crop divisor -- defined here (not just above vout_update) so the display-blit in
- * renderer_update_caches, earlier in the file, can derive the same per-frame crop. */
-#define OVERSCAN_CROP_DIV 18   /* crop h/18 lines top & bottom (~13 of 240) */
+/* Some progressive modes already remove overscan in GP1(07). A
+ * centered active window that omits at least the usual overscan
+ * allowance is intentional. Exclude small timing variations and
+ * interlaced fields. Keep ordinary overscan for the other modes. */
+#define OVERSCAN_CROP_DIV 18
+static int inset_window(int h, int y, int nominal)
+{
+	return nominal > 0 && nominal <= 256 && h > 0 && y > 0 &&
+	       h + 2 * y == nominal && 2 * y >= nominal / OVERSCAN_CROP_DIV;
+}
+
+static int mode_height(int h, int inset)
+{
+	static int stable_h, was_inset;
+	int dh = h - stable_h;
+	if (!stable_h || dh < -32 || dh > 32 || inset || was_inset)
+		stable_h = h;
+	was_inset = inset;
+	return stable_h;
+}
+
+static int overscan_crop(int h, int inset)
+{
+	return inset || h <= 0 ? 0 : h / OVERSCAN_CROP_DIV;
+}
+
 static int   g_draw_x = 0, g_draw_y = 0; /* GP0(E3) drawing-area top-left = the buffer
                                           * being DRAWN. Geometry is positioned relative
                                           * to this, not the display origin -- else
@@ -108,7 +132,7 @@ static int   g_flip_scr_w = 320, g_flip_scr_h = 240, g_flip_crop = 0;
 /* the raw PS1 display mode (gpu.screen.w/h) the last flip committed -- the cmd-list scale
  * refresh only fires when THIS frame's mode differs from it (a real mode change, like Test
  * Drive's loader), so a stable mode leaves the scale entirely to the flip (Driver 2 menu). */
-static int   g_flip_mode_w = -1, g_flip_mode_h = -1;
+static int   g_flip_mode_w = -1, g_flip_mode_h = -1, g_flip_inset;
 /* set for THIS frame when the cmd-list detected a display-mode change and refreshed the live
  * scale (Test Drive loader). The 2D blit then uses the self-consistent disp_base_of origin +
  * live scale; on a STABLE frame (0) it uses the flip's g_ox/g_oy origin -- which is the SAME
@@ -122,6 +146,22 @@ static int g_upl_count;    /* unified-feed upload->backbuffer blits this frame (
 /* renderer CPU time-share: ticks in renderer_do_cmd_list this frame vs wall time per
  * frame -> "GPU" overlay row (% of frame in OUR renderer). High = renderer-bound
  * (optimize transform/batch/cache); low = emulation-bound (Lightrec is the wall). */
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+/* Clock the tiny command lists with the same counter as the recorder.
+ * Calibrate once per presentation against wall time so RND, REM and
+ * GEO stay meaningful without assuming a particular Xbox CPU speed. */
+static unsigned __int64 gp0_last, gp0_cycles;
+static __forceinline unsigned __int64 gp0_stamp(void)
+{
+	unsigned lo, hi;
+	__asm {
+		rdtsc
+		mov lo, eax
+		mov hi, edx
+	}
+	return ((unsigned __int64)hi << 32) | lo;
+}
+#endif
 static LONGLONG g_qpf;       /* perf-counter frequency (0 until inited) */
 static LONGLONG g_rtime;     /* renderer ticks accumulated this frame */
 static LONGLONG g_frame_t0;  /* QPC at last frame boundary */
@@ -200,7 +240,7 @@ static void dbg_frame_counts(void)
 
 extern const unsigned char cmd_lengths[256];   /* gpulib */
 
-static int sext11(unsigned int v) { int x = (int)(v & 0x7ff); return (x & 0x400) ? x - 0x800 : x; }
+static int sext11(unsigned int v) { return (int)((v & 0x7ffu) ^ 0x400u) - 1024; }
 /* The GTE emits screen-relative vertex coords; the drawing offset (E5) just places
  * them in the current VRAM buffer (= the buffer top), so offset and buffer-origin
  * cancel and the screen position is simply the raw coordinate. This is identical to
@@ -220,13 +260,93 @@ static int sext11(unsigned int v) { int x = (int)(v & 0x7ff); return (x & 0x400)
  * the base instead, so absolute-positioned content lands on-screen. Set per-flip in vout_update. */
 static int g_geo_singlebuf;               /* display src stable -> draw buffer == display buffer */
 static int g_disp_base_x, g_disp_base_y;  /* the displayed buffer's VRAM origin (src_x/src_y) */
-static int geo_base_x(void) { return g_geo_singlebuf ? g_disp_base_x : disp_base_of(g_base_x, g_nbase_x, g_off_x); }
-static int geo_base_y(void) { return g_geo_singlebuf ? g_disp_base_y : disp_base_of(g_base_y, g_nbase_y, g_off_y); }
+/* A wide, tall non-wrapping scanout cannot fit another full buffer
+ * on either axis. During a switch to this mode the previous front,
+ * scale, and learned low-resolution bases are stale. */
+static int sole_scanout(void)
+{
+    return gpu.screen.w > 512 && gpu.screen.h > 256 &&
+           gpu.screen.src_x >= 0 && gpu.screen.src_y >= 0 &&
+           gpu.screen.src_x + gpu.screen.w <= 1024 &&
+           gpu.screen.src_y + gpu.screen.h <= 512 &&
+           !(gpu.status & PSX_GPU_STATUS_RGB24);
+}
+/* A drawing offset translates coordinates. It need not lie inside
+ * the drawing area. Only choose a page when the complete clip fits
+ * one of two non-overlapping scanouts observed in this video mode. */
+static int page_y[2] = { -1, -1 };
+static int area_page_y(const uint32_t *regs)
+{
+	int top, bottom, y;
+	if (page_y[0] < 0 || page_y[1] < page_y[0] + g_disp_h ||
+	    page_y[1] + g_disp_h > 512 || g_disp_h < 1 ||
+	    gpu.screen.w != g_disp_w || gpu.screen.h != g_disp_h ||
+	    (gpu.status & PSX_GPU_STATUS_RGB24)) return -1;
+	top = (regs[3] >> 10) & 511;
+	bottom = (regs[4] >> 10) & 511;
+	y = page_y[top >= page_y[1]];
+	if (bottom < top || top < y || bottom >= y + g_disp_h ||
+	    (int)(regs[3] & 1023) < g_disp_x || (int)(regs[4] & 1023) >= g_disp_x + g_disp_w ||
+	    (regs[3] & 1023) > (regs[4] & 1023)) return -1;
+	return y;
+}
 
+/* A switch from one tall page to two smaller pages may precede
+ * the first flip by several draws. Trust only an exact full drawing
+ * area opposite a complete, disjoint scanout in the new mode. */
+static int transition_page_y(const uint32_t *regs)
+{
+	int y = (regs[3] >> 10) & 511, other = gpu.screen.src_y;
+	int w = gpu.screen.w, h = gpu.screen.h, x = gpu.screen.src_x;
+	if ((gpu.status & PSX_GPU_STATUS_RGB24) || g_disp_h <= 256 ||
+	    w <= 0 || h <= 0 || h > 256 || x < 0 || x + w > 1024 ||
+	    other < 0 || other + h > 512 || y + h > 512 ||
+	    (y >= 128) == (other >= 128) || (y < other + h && other < y + h) ||
+	    (int)(regs[3] & 1023) != x || (int)(regs[4] & 1023) != x + w - 1 ||
+	    (int)((regs[4] >> 10) & 511) != y + h - 1) return -1;
+	return y;
+}
+
+static int g_geo_x, g_geo_y, g_clip_page;
+static void refresh_geo_base(const uint32_t *regs)
+{
+    g_clip_page = -1;
+    if (sole_scanout()) {
+        g_geo_x=gpu.screen.src_x;
+        g_geo_y=gpu.screen.src_y;
+    } else if (g_scale_refreshed && (g_clip_page = transition_page_y(regs)) >= 0) {
+        g_geo_x=gpu.screen.src_x;
+        g_geo_y=g_clip_page;
+    } else if (g_geo_singlebuf) {
+        g_geo_x=g_disp_base_x;
+        g_geo_y=g_disp_base_y;
+    } else {
+        g_geo_x=disp_base_of(g_base_x,g_nbase_x,g_off_x);
+        g_geo_y=g_clip_page=area_page_y(regs);
+        if (g_geo_y < 0) g_geo_y=disp_base_of(g_base_y,g_nbase_y,g_off_y);
+    }
+}
+static __inline int geo_base_x(void) { return g_geo_x; }
+static __inline int geo_base_y(void) { return g_geo_y; }
+
+/* PGXP returns the original position with fractional bits. The same E5
+ * and draw-buffer translation applies on a hit and on an integer miss. */
+static __inline float precise_x(float x)
+{
+    return (x + (float)(g_off_x - geo_base_x())) * g_sx + (float)g_px_off;
+}
+static __inline float precise_y(float y)
+{
+    return (y + (float)(g_off_y - geo_base_y() - g_crop)) * g_sy + (float)g_py_off;
+}
 static float vx(uint32_t w) {
 	int rx = sext11(w) + g_off_x - geo_base_x();
-	if (rx < g_geo_minx) g_geo_minx = rx;   /* DIAG: corrected-X span */
-	if (rx > g_geo_maxx) g_geo_maxx = rx;
+#ifdef PC_DX8
+	if (g_feedlog) {
+		if (rx < g_geo_minx) g_geo_minx = rx;   /* DIAG: corrected-X span */
+		if (rx > g_geo_maxx) g_geo_maxx = rx;
+	}
+#endif
 	return (float)rx * g_sx + (float)g_px_off;
 }
 
@@ -237,6 +357,10 @@ static float vx(uint32_t w) {
  * the raw 11-bit coords suffice. */
 static int prim_too_big_3(uint32_t v0, uint32_t v1, uint32_t v2)
 {
+	/* Equal sign bits on X and equal top two bits on Y put all
+	 * three coordinates inside one 1024 by 512 cell. Across a
+	 * boundary, measure the actual extent below as before. */
+	if (!(((v0 ^ v1) | (v0 ^ v2)) & 0x06000400u)) return 0;
 	int x0 = sext11(v0), x1 = sext11(v1), x2 = sext11(v2);
 	int y0 = sext11(v0 >> 16), y1 = sext11(v1 >> 16), y2 = sext11(v2 >> 16);
 	int xlo = x0, xhi = x0, ylo = y0, yhi = y0;
@@ -252,8 +376,12 @@ static float vy(uint32_t w)
 	/* screen-relative coord, shifted up by the overscan crop then zoomed:
 	 * the visible band [crop, h-crop] maps to [0,480] (hides top+bottom overscan) */
 	float r = (float)(sext11(w >> 16) + g_off_y - geo_base_y() - g_crop) * g_sy + (float)g_py_off;
-	if (r < g_geo_miny) g_geo_miny = r;
-	if (r > g_geo_maxy) g_geo_maxy = r;
+#ifdef PC_DX8
+	if (g_feedlog) {
+		if (r < g_geo_miny) g_geo_miny = r;
+		if (r > g_geo_maxy) g_geo_maxy = r;
+	}
+#endif
 	return r;
 }
 /* sprite x/y: same accurate origin as polygons (vx/vy) -- PS1 sprite coords are relative to the
@@ -279,56 +407,60 @@ static unsigned int pgxp_addr_of(const uint32_t *word)
 	return PGXP_NOADDR;
 }
 
-/* PGXP: fill a textured vertex from a PS1 vertex word vw. In MEMORY mode and when
- * the word's RAM address is known, the address-keyed shadow gives a reliable
- * perspective W; otherwise the SXY cache gives de-wobble only (w=1); else affine. */
-/* Returns 1 if this vertex got a real perspective W (< 1) -- the caller forces a
- * whole triangle affine unless ALL three did, since perspective-correct texturing
- * needs consistent W across the triangle (mixed W warps the UVs). */
-static int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, unsigned int addr)
+/* Only Memory mode can supply a perspective W. Off, Geometry and
+ * copied GP0 packets can all use the same affine vertex path. */
+static __forceinline void affine_position(uint32_t vw, float *x, float *y,
+                                          const pgxp_screen *hit)
 {
-	float gx, gy, gw, ax, ay, aw;
-	int gh = 0, ah = 0;
-	/* POSITION from the SXY-keyed cache: the same vertex word always maps to the
-	 * same screen position across adjacent triangles -> shared edges line up, no
-	 * sub-pixel cracks. (For a direct GTE vertex this equals the address shadow's
-	 * position anyway, but the cache guarantees consistency.) */
-	if (g_pgxp_mode >= PGXP_GEOMETRY)
-		gh = pgxp_get_vertex(vw, &gx, &gy, &gw);
-	/* PERSPECTIVE W from the address-keyed shadow (reliable, un-modified GTE depth). */
-	if (g_pgxp_mode >= PGXP_MEMORY && addr != PGXP_NOADDR)
-		ah = pgxp_get_vertex_at(addr, vw, &ax, &ay, &aw);
-
-	if (gh)      { o->x = gx * g_sx + (float)g_px_off; o->y = (gy - (float)g_crop) * g_sy + (float)g_py_off; }
-	else if (ah) { o->x = ax * g_sx + (float)g_px_off; o->y = (ay - (float)g_crop) * g_sy + (float)g_py_off; }
-	else         { o->x = vx(vw);    o->y = vy(vw); }
-
-	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
-	o->color = c; o->u = u; o->v = v;
-	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
-	o->nx = (float)(sext11(vw) + g_off_x);
-	o->ny = (float)(sext11(vw >> 16) + g_off_y);
-	return (ah && aw < 0.999f);     /* perspective W applied? */
+	if (hit) {
+		*x = precise_x(hit->x);
+		*y = precise_y(hit->y);
+	} else {
+		*x = vx(vw);
+		*y = vy(vw);
+	}
 }
 
-/* PGXP: flat (untextured) vertex -- precise position de-wobbles, no W needed. */
-static void fvert(dx8_vert *o, uint32_t vw, unsigned long c)
+/* Keep address validation out of each inlined affine vertex. */
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+static int memory_position(dx8_tvert *o, uint32_t vw, unsigned int addr,
+                           const pgxp_screen *hit)
 {
-	float px, py, pw;
-	if (g_pgxp_mode >= PGXP_GEOMETRY && pgxp_get_vertex(vw, &px, &py, &pw)) {
-		o->x = px * g_sx + (float)g_px_off;
-		o->y = (py - (float)g_crop) * g_sy + (float)g_py_off;
-	} else {
-		o->x = vx(vw); o->y = vy(vw);
-	}
+	float ax, ay, aw;
+	int ah = pgxp_get_vertex_at(addr, vw, &ax, &ay, &aw);
+	/* Shared SXY positions keep adjacent edges together. Only the
+	 * address-matched shadow supplies unambiguous depth. */
+	if (hit)     { o->x = precise_x(hit->x); o->y = precise_y(hit->y); }
+	else if (ah) { o->x = precise_x(ax); o->y = precise_y(ay); }
+	else         { o->x = vx(vw); o->y = vy(vw); }
+	o->w = (ah && aw < 0.999f) ? aw : 1.0f;
+	return ah && aw < 0.999f;
+}
+
+static __forceinline int tvert(dx8_tvert *o, uint32_t vw, unsigned long c, float u, float v, unsigned int addr,
+                               const pgxp_screen *hit)
+{
+	o->color = c; o->u = u; o->v = v;
+	o->nx = (float)(sext11(vw) + g_off_x);
+	o->ny = (float)(sext11(vw >> 16) + g_off_y);
+	if (addr != PGXP_NOADDR) return memory_position(o, vw, addr, hit);
+	affine_position(vw, &o->x, &o->y, hit);
+	o->w = 1.0f;
+	return 0;
+}
+
+static __forceinline void fvert(dx8_vert *o, uint32_t vw, unsigned long c,
+                                const pgxp_screen *hit)
+{
+	affine_position(vw, &o->x, &o->y, hit);
 	o->color = c;
-	/* native VRAM position (raw GTE coord + E5 offset) for the hybrid VRAM-RT mirror */
 	o->nx = (float)(sext11(vw) + g_off_x);
 	o->ny = (float)(sext11(vw >> 16) + g_off_y);
 }
 
 /* ----------------------------- textures -------------------------------- */
-static uint32_t g_texpage;          /* current GP0(E1) texpage (for sprites) */
 static uint32_t g_texwin;           /* current GP0(E2) texture window: maskX/Y, offsX/Y (8-px units).
                                      * Remaps texel coords so a sub-texture tiles within the page;
                                      * baked into the decoded slot (get_idx_slot/get_texture_16) and
@@ -339,6 +471,9 @@ static uint32_t g_texwin;           /* current GP0(E2) texture window: maskX/Y, 
 #define TEXWIN_MY(w)  (((int)(((w) >> 5) & 0x1f)) << 3)
 #define TEXWIN_OX(w)  ((((int)(((w) >> 10) & 0x1f)) << 3) & TEXWIN_MX(w))
 #define TEXWIN_OY(w)  ((((int)(((w) >> 15) & 0x1f)) << 3) & TEXWIN_MY(w))
+/* Preserve the low E6 bits independently of the batch being flushed.
+ * Arm palette classification only once a game has actually used masking. */
+unsigned int xbox_gpu_mask_mode;
 static int g_cur_blend;             /* semi-transparency of the primitive being drawn
                                      * (0 opaque; 1-4 = PS1 ST mode+1). Set per-cmd. */
 
@@ -347,6 +482,59 @@ static int blend_of(uint32_t cmd, uint32_t tpage)
 {
 	if (!(cmd & 0x02000000)) return 0;        /* opaque */
 	return (int)((tpage >> 5) & 3) + 1;       /* 1=avg 2=add 3=sub 4=quarter */
+}
+
+/* A textured polygon writes TPAGE bits 0..8 even when clipped. Keep
+ * E1 as the single source of truth. gpulib skips an incoming E1 if it
+ * matches ex_regs[1], so a private page can lose a blend-mode restore
+ * at a DMA boundary. Preserve dither, draw-to-display and sprite flags. */
+static __inline void polygon_page(uint32_t *ex_regs, uint32_t page)
+{
+	ex_regs[1] = (ex_regs[1] & ~0x1ffu) | (page & 0x1ffu);
+}
+
+/* ABE on a paletted sprite only blends entries with STP set. Index
+ * zero need not be transparent. Test the complete CLUT word for zero,
+ * so 0x8000 remains a visible black texel. These tags are internal to
+ * the palette and expanded texture caches, above the GP0 CLUT field. */
+#define CLUT_SOLID 0x10000u
+#define CLUT_BLEND 0x20000u
+#define CLUT_PARTS (CLUT_SOLID | CLUT_BLEND)
+
+static unsigned short palette_word(const unsigned short *vram, uint32_t clut, int i)
+{
+	int x = (clut & 63) * 16, y = (clut >> 6) & 511;
+	unsigned short word = vram[y * 1024 + ((x + i) & 1023)];
+	if (clut & ((word & 0x8000) ? CLUT_SOLID : CLUT_BLEND)) return 0;
+	return word;
+}
+
+static uint32_t sprite_parts(uint32_t page, uint32_t clut)
+{
+	int i, n = (page & 0x80) ? 256 : 16;
+	uint32_t parts = 0;
+	if (!gpu.vram || (page & 0x100)) return 0;  /* direct / feedback */
+	for (i = 0; i < n; i++) {
+		unsigned short word = palette_word(gpu.vram, clut, i);
+		if (word) parts |= (word & 0x8000) ? CLUT_BLEND : CLUT_SOLID;
+		if (parts == CLUT_PARTS) break;
+	}
+	return parts;
+}
+
+/* Unfiltered palette classification for the mask path. Never reuse
+ * across a VRAM write, even if it only touches a wrapped CLUT tail. */
+static uint32_t mask_parts[128];
+static __inline uint32_t mask_palette_parts(uint32_t page, uint32_t clut)
+{
+	uint32_t key = 0x80000000u | (clut & 0xffffu) | ((page & 128u) << 12);
+	unsigned h = (key * 2654435761u) >> 25;
+	uint32_t entry = mask_parts[h];
+	if ((entry & ~CLUT_PARTS) != key) {
+		entry = key | sprite_parts(page, clut);
+		mask_parts[h] = entry;
+	}
+	return entry & CLUT_PARTS;
 }
 
 /* PS1 15-bit BGR555 texel -> D3D A1R5G5B5 (native, no expansion). 0 = transparent
@@ -385,9 +573,22 @@ static unsigned short conv15(unsigned short t)
 static struct { uint64_t key; int valid; unsigned lru; } g_tc[TCACHE_MAX];   /* key: low32 = (tpage<<16)|clut, high32 = texwin */
 static struct { uint32_t key; int valid; unsigned lru; } g_idxc[ICACHE_MAX];
 static struct { uint32_t key; int valid; unsigned lru; int fill; } g_palc[PCACHE_MAX];  /* fill = entries filled (16 or 256) */
+#ifdef PSX_PROFILE
+#include "xbox_cache_probe.h"
+#endif
 static unsigned g_lru_clock;
 static unsigned g_frame_lru0;   /* g_lru_clock at the start of the current frame */
 static int g_pal_binds;         /* distinct palettes bound THIS frame (reset per frame) */
+
+/* A page or palette hit must still validate its full key and current slot.
+ * These hints may collide or outlive invalidation. A miss always follows the
+ * original first-free/LRU order, including in-flight and bind limits. */
+static unsigned short idx_hint[256], pal_hint[2048];
+
+/* No valid slot can exist above the highest one ever filled. Include
+ * the next free slot on misses, and keep the real hardware capacity
+ * for the profiler. The cold part of the pool need not be visited. */
+static int tc_used, idx_used, pal_used;
 
 /* 16bpp expansion: decode the 256x256 texpage (4/8/15-bit + CLUT) into a pool slot. */
 static int get_texture_16(uint32_t tpage, uint32_t clut, uint64_t key, int mode)
@@ -395,27 +596,36 @@ static int get_texture_16(uint32_t tpage, uint32_t clut, uint64_t key, int mode)
 	static unsigned short rgba[256 * 256];   /* A1R5G5B5 texels */
 	unsigned short pal[256];
 	const unsigned short *vram = gpu.vram;
-	int i, texX, texY, clutX, clutY, tu, tv, slot = -1, freeslot = -1;
+	int i, texX, texY, tu, tv, slot = -1, freeslot = -1;
 	unsigned best = 0xffffffffu;
 	int ncache = xbox_dx8_tex_slots();
 	if (ncache > TCACHE_MAX) ncache = TCACHE_MAX;
 	if (ncache <= 0) return -1;
-	for (i = 0; i < ncache; i++) {
-		if (g_tc[i].valid && g_tc[i].key == key) { g_tc_hit++; g_tc[i].lru = ++g_lru_clock; return i; }
+	for (i = 0; i < ncache && i <= tc_used; i++) {
+		if (g_tc[i].valid && g_tc[i].key == key) { g_tc_hit++; XP_INC(tex_hits); g_tc[i].lru = ++g_lru_clock; return i; }
 		if (!g_tc[i].valid) { if (freeslot < 0) freeslot = i; }
 		else if (g_tc[i].lru < best) { best = g_tc[i].lru; slot = i; }
 	}
+#ifndef PC_DX8
+	/* Stock HD growth occurs after a complete key search. If allocation
+	 * fails, retain the normal LRU and the in-flight eviction guard. */
+	if (freeslot < 0 && ncache < 16 && xbox_dx8_grow_direct())
+		freeslot = ncache;
+#endif
 	/* in-frame eviction guard (see get_pal_slot): never overwrite a slot already used
 	 * this frame -- it may be referenced by an in-flight draw -> NV2A deadlock. Pool
 	 * full of this-frame entries -> skip the prim this frame (transient, self-corrects). */
 	if (freeslot >= 0) slot = freeslot;
 	else if (slot < 0 || g_tc[slot].lru > g_frame_lru0) return -1;
+	if (freeslot < 0) XP_INC(tex16_evict);
+	XP_INC(tex16_miss);
+	XP_BEGIN(texture);
 	g_tc_miss++;
+	if (slot >= tc_used) tc_used = slot + 1;
 	g_tc[slot].key = key; g_tc[slot].valid = 1; g_tc[slot].lru = ++g_lru_clock;
 	texX = (tpage & 0xf) * 64; texY = ((tpage >> 4) & 1) * 256;
-	clutX = (clut & 0x3f) * 16; clutY = (clut >> 6) & 0x1ff;
-	if (mode == 0) for (i = 0; i < 16;  i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
-	else if (mode == 1) for (i = 0; i < 256; i++) pal[i] = conv15(vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)]);
+	if (mode == 0) for (i = 0; i < 16;  i++) pal[i] = conv15(palette_word(vram, clut, i));
+	else if (mode == 1) for (i = 0; i < 256; i++) pal[i] = conv15(palette_word(vram, clut, i));
 	{	/* texture-window remap baked into the slot: slot[tv][tu] = texpage[winV(tv)][winU(tu)] */
 		uint32_t win = (uint32_t)(key >> 32);
 		int mwx = TEXWIN_MX(win), mwy = TEXWIN_MY(win), owx = TEXWIN_OX(win), owy = TEXWIN_OY(win);
@@ -429,7 +639,38 @@ static int get_texture_16(uint32_t tpage, uint32_t clut, uint64_t key, int mode)
 		}
 	}
 	xbox_dx8_tex_update(slot, rgba);
+	XP_END(texture);
 	return slot;
+}
+
+/* The write starts at a page-relative offset on a circular VRAM axis.
+ * E2 fixes the masked bits, so the smallest reachable offset is "bits".
+ * A wrapped tail reaches the page iff it includes that first offset. */
+static int index_axis_written(unsigned start, unsigned length, unsigned period,
+                              unsigned span, unsigned mask, unsigned bits)
+{
+	unsigned end = start + length, i;
+	if (end > period + bits) return 1;
+	if (start >= span || end <= bits) return 0;
+	if (!mask || start <= bits) return 1;
+	if (end > span) end = span;
+	for (i = start; i < end; ++i)
+		if ((i & mask) == bits) return 1;
+	return 0;
+}
+
+/* Compare the VRAM words read by get_idx_slot, using the cached window
+ * rather than the current draw state. 256 texels occupy 64 (4-bit) or
+ * 128 (8-bit) words. Both the write and an 8-bit page can wrap. */
+static int index_page_written(uint32_t key, int x, int y, int w, int h)
+{
+	unsigned win = key >> 9, shift = (key & 0x80u) ? 1 : 2;
+	unsigned dx = ((unsigned)x - (key & 15u) * 64u) & 1023u;
+	unsigned dy = ((unsigned)y - (key & 16u) * 16u) & 511u;
+	if (w <= 0 || h <= 0) return 0;
+	return index_axis_written(dx, w, 1024, 256u >> shift,
+	                          TEXWIN_MX(win) >> shift, TEXWIN_OX(win) >> shift) &&
+	       index_axis_written(dy, h, 512, 256, TEXWIN_MY(win), TEXWIN_OY(win));
 }
 
 /* get (or decode) the P8 INDEX texture for a texpage. Index data depends ONLY on the
@@ -438,23 +679,72 @@ static int get_idx_slot(uint32_t tpage, int mode)
 {
 	static unsigned char idx[256 * 256];
 	const unsigned short *vram = gpu.vram;
-	uint32_t key = (tpage & 0x1ff) | (g_texwin << 9);   /* window folded in: each window = own index slot */
+	/* TPAGE bits 5 and 6 select blending, which is handled by blend_of()
+	 * from the original command. Share the decoded indices across blends,
+	 * keeping the page coordinates, depth and complete E2 window distinct. */
+	uint32_t key = (tpage & 0x19fu) | (g_texwin << 9);
 	int i, texX, texY, tu, tv, slot = -1, freeslot = -1;
 	unsigned best = 0xffffffffu;
+	unsigned hint = (key ^ (key >> 9) ^ (key >> 17)) & 255;
 	int n = xbox_dx8_idx_slots();
 	if (n > ICACHE_MAX) n = ICACHE_MAX;
 	if (n <= 0) return -1;
-	for (i = 0; i < n; i++) {
-		if (g_idxc[i].valid && g_idxc[i].key == key) { g_tc_hit++; g_idxc[i].lru = ++g_lru_clock; return i; }
+	i = idx_hint[hint];
+	if (i < n && g_idxc[i].valid && g_idxc[i].key == key) {
+		g_tc_hit++; XP_INC(tex_hits); g_idxc[i].lru = ++g_lru_clock;
+		return i;
+	}
+	for (i = 0; i < n && i <= idx_used; i++) {
+		if (g_idxc[i].valid && g_idxc[i].key == key) {
+			idx_hint[hint] = (unsigned short)i;
+			g_tc_hit++; XP_INC(tex_hits); g_idxc[i].lru = ++g_lru_clock;
+			return i;
+		}
 		if (!g_idxc[i].valid) { if (freeslot < 0) freeslot = i; }
 		else if (g_idxc[i].lru < best) { best = g_idxc[i].lru; slot = i; }
 	}
 	if (freeslot >= 0) slot = freeslot;           /* in-frame eviction guard (see get_pal_slot) */
-	else if (slot < 0 || g_idxc[slot].lru > g_frame_lru0) return -1;
+	else if (slot < 0 || g_idxc[slot].lru > g_frame_lru0) {
+		XP_INC(idx_blocked);
+		return -1;
+	}
+#ifdef PSX_PROFILE
+	if (xp_recording) {
+		XP_BEGIN(cache_probe);
+		probe_refill(key, slot, n);
+		XP_END(cache_probe);
+	}
+#endif
+	XP_INC(index_miss);
+	XP_BEGIN(texture);
 	g_tc_miss++;
+	idx_hint[hint] = (unsigned short)slot;
+	if (slot >= idx_used) idx_used = slot + 1;
 	g_idxc[slot].key = key; g_idxc[slot].valid = 1; g_idxc[slot].lru = ++g_lru_clock;
 	texX = (tpage & 0xf) * 64; texY = ((tpage >> 4) & 1) * 256;
-	{	/* texture-window remap baked into the index slot (8-px units; win==0 -> identity) */
+	XP_BEGIN(idx_decode);
+	if (!(g_texwin & 1023u)) {
+		/* No E2 masks. A 4-bit page fits in one row, even at x=960.
+		 * Spread one little-endian PS1 word into four byte indices. */
+		for (tv = 0; tv < 256; ++tv) {
+			const unsigned short *row = vram + (texY + tv) * 1024;
+			unsigned char *o = idx + tv * 256;
+			if (!mode) {
+				for (tu = 0; tu < 64; ++tu) {
+					uint32_t v = row[texX + tu];
+					v = (v | (v << 8)) & 0x00ff00ffu;
+					v = (v | (v << 4)) & 0x0f0f0f0fu;
+					memcpy(o + 4 * tu, &v, 4);
+				}
+			} else if (texX <= 896) {
+				memcpy(o, row + texX, 256);
+			} else {
+				/* The last 8-bit page wraps to the start of the same row. */
+				memcpy(o, row + texX, 128);
+				memcpy(o + 128, row, 128);
+			}
+		}
+	} else {	/* texture-window remap baked into the index slot */
 		int mwx = TEXWIN_MX(g_texwin), mwy = TEXWIN_MY(g_texwin), owx = TEXWIN_OX(g_texwin), owy = TEXWIN_OY(g_texwin);
 		for (tv = 0; tv < 256; tv++) {
 			int sv = (tv & ~mwy) | owy;
@@ -464,49 +754,59 @@ static int get_idx_slot(uint32_t tpage, int mode)
 			else           for (tu = 0; tu < 256; tu++) { int su = (tu & ~mwx) | owx; o[tu] = (unsigned char)((vram[row + ((texX + (su >> 1)) & 1023)] >> ((su & 1) * 8)) & 0xff); }
 		}
 	}
+	XP_END(idx_decode);
 	xbox_dx8_idx_update(slot, idx);
+	XP_END(texture);
 	return slot;
 }
 
-/* get (or build) the hardware palette for a CLUT. Always 256 entries (4-bit textures
- * only sample 0..15). BGR555 -> ARGB8888; CLUT entry 0x0000 = transparent. */
 /* convert ncol CLUT entries (BGR555) to ARGB8888; entry 0x0000 = transparent. */
 static void fill_pal(unsigned int *dst, uint32_t clut, int ncol)
 {
 	const unsigned short *vram = gpu.vram;
-	int clutX = (clut & 0x3f) * 16, clutY = (clut >> 6) & 0x1ff, i;
+	int i;
 	for (i = 0; i < ncol; i++) {
-		unsigned short t = vram[(clutY & 511) * 1024 + ((clutX + i) & 1023)];
+		unsigned short t = palette_word(vram, clut, i);
 		unsigned R = t & 0x1f, G = (t >> 5) & 0x1f, B = (t >> 10) & 0x1f;
 		dst[i] = t ? (0xff000000u | ((R << 3) << 16) | ((G << 3) << 8) | (B << 3)) : 0u;
 	}
 }
 
+static unsigned int palargb[256];
+
+static __inline int touch_palette(int i, uint32_t clut, int ncol)
+{
+	/* First use this frame consumes one bind, even on a hint hit. */
+	if (g_palc[i].lru <= g_frame_lru0) {
+		if (g_pal_binds >= PAL_MAX_BINDS) return -1;      /* -> 16bpp this frame */
+		g_pal_binds++;
+	}
+	g_palc[i].lru = ++g_lru_clock;
+	if (ncol > g_palc[i].fill) {                          /* cached as 16 but an 8-bit tex needs 256 -> upgrade */
+		XP_INC(pal_upgrade);
+		fill_pal(palargb, clut, ncol);
+		xbox_dx8_pal_update(i, palargb, ncol);
+		g_palc[i].fill = ncol;
+	}
+	return i;
+}
+
 static int get_pal_slot(uint32_t clut, int mode)
 {
-	static unsigned int palargb[256];
-	uint32_t key = clut & 0xffff;
+	uint32_t key = clut & (0xffffu | CLUT_PARTS);
 	int i, slot = -1, freeslot = -1, ncol = (mode == 0) ? 16 : 256;  /* 4-bit needs 16; 8-bit needs 256 */
 	unsigned best = 0xffffffffu;
+	unsigned hint = (key * 2654435761u) >> 21;
 	int n = xbox_dx8_pal_slots();
 	if (n > PCACHE_MAX) n = PCACHE_MAX;
 	if (n <= 0) return -1;
-	for (i = 0; i < n; i++) {
-		if (g_palc[i].valid && g_palc[i].key == key) {            /* hit */
-			/* first use of this cached palette this frame = a new BIND. Cap binds at
-			 * PAL_MAX_BINDS so we never SetPalette >192 distinct palettes/frame (the
-			 * NV2A freeze) even though the cache holds more. */
-			if (g_palc[i].lru <= g_frame_lru0) {
-				if (g_pal_binds >= PAL_MAX_BINDS) return -1;      /* -> 16bpp this frame */
-				g_pal_binds++;
-			}
-			g_palc[i].lru = ++g_lru_clock;
-			if (ncol > g_palc[i].fill) {                          /* cached as 16 but an 8-bit tex needs 256 -> upgrade */
-				fill_pal(palargb, clut, ncol);
-				xbox_dx8_pal_update(i, palargb, ncol);
-				g_palc[i].fill = ncol;
-			}
-			return i;
+	i = pal_hint[hint];
+	if (i < n && g_palc[i].valid && g_palc[i].key == key)
+		return touch_palette(i, clut, ncol);
+	for (i = 0; i < n && i <= pal_used; i++) {
+		if (g_palc[i].valid && g_palc[i].key == key) {
+			pal_hint[hint] = (unsigned short)i;
+			return touch_palette(i, clut, ncol);
 		}
 		if (!g_palc[i].valid) { if (freeslot < 0) freeslot = i; }
 		else if (g_palc[i].lru < best) { best = g_palc[i].lru; slot = i; }   /* LRU victim */
@@ -520,10 +820,18 @@ static int get_pal_slot(uint32_t clut, int mode)
 	if (freeslot >= 0) slot = freeslot;
 	else if (slot < 0 || g_palc[slot].lru > g_frame_lru0) return -1;
 	g_pal_binds++;
+	if (freeslot < 0) XP_INC(pal_evict);
+	XP_INC(pal_miss);
+	XP_BEGIN(texture);
+	XP_BEGIN(pal_fill);
 	g_pal_miss++;   /* separate from index misses so the overlay distinguishes them */
+	pal_hint[hint] = (unsigned short)slot;
+	if (slot >= pal_used) pal_used = slot + 1;
 	g_palc[slot].key = key; g_palc[slot].valid = 1; g_palc[slot].lru = ++g_lru_clock; g_palc[slot].fill = ncol;
 	fill_pal(palargb, clut, ncol);
 	xbox_dx8_pal_update(slot, palargb, ncol);
+	XP_END(pal_fill);
+	XP_END(texture);
 	return slot;
 }
 
@@ -535,6 +843,11 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 	int mode = (tpage >> 7) & 3;
 	g_tex_draws++;
 	if (!gpu.vram) return -1;
+	/* An all-solid palette clears bit 15 on every visible texel, while
+	 * one with all STP entries leaves it set. Zero texels do not write. */
+	if (xbox_gpu_mask_mode && !(xbox_gpu_mask_mode & 1) && mode < 2 &&
+	    ((clut & CLUT_SOLID) || (!(clut & CLUT_BLEND) && mask_palette_parts(tpage, clut) == CLUT_SOLID)))
+		xbox_gpu_mask_mode |= DX8_MASK_SOLID;
 #ifdef PC_DX8
 	if (g_primlog) { printf("[prim]   TEXPAGE base=(%d,%d) mode=%d clut=(%d,%d) disp=(%d,%d %dx%d)\n",
 	                        (int)(tpage & 0xf) * 64, (int)((tpage >> 4) & 1) * 256, mode,
@@ -558,29 +871,71 @@ static int get_texture(uint32_t tpage, uint32_t clut)
 			if (is >= 0)
 				return TEX_PALETTED | (is & 0x3ff) | ((ps & 0x3ff) << 10);   /* idx:10 bits, pal:10 bits */
 		}
+		XP_INC(pal_fallback);
 	}
-	{ uint64_t key = ((uint64_t)g_texwin << 32) | ((tpage & 0x1ff) << 16) | (clut & 0xffff);   /* 15-bit direct, or paletted overflow; +texwin */
+	{ uint64_t key = ((uint64_t)g_texwin << 32) | ((tpage & 0x1ff) << 16) | (clut & 0xffff)
+	                 | ((clut & CLUT_PARTS) << 9);  /* bits 25 and 26 are free above tpage */
 	  return get_texture_16(tpage, clut, key, mode); }
 }
 
 #define UVU(w) ((int)((w) & 0xff))
 #define UVV(w) ((int)(((w) >> 8) & 0xff))
 
+/* A flat 1:1 rectangle may end exactly at the first row of its own
+ * palette. At native resolution the bottom edge is excluded. With
+ * scaling, the last sample can cross into the CLUT because both UVs
+ * are biased half a texel. Keep that edge on the last image texel. */
+static int palette_edge(const uint32_t *p)
+{
+	int page = p[4] >> 16, clut = p[2] >> 16;
+	int v = UVV(p[6]), u = UVU(p[2]);
+	int left, right, pal, shift;
+	if ((page & 0x100) || g_texwin || v <= UVV(p[2]) ||
+	    v + ((page & 16) << 4) != ((clut >> 6) & 511)) return 0;
+	if (UVV(p[8]) != v || UVV(p[4]) != UVV(p[2]) ||
+	    UVU(p[6]) != u || UVU(p[4]) != UVU(p[8]) || UVU(p[4]) <= u ||
+	    sext11(p[3]) - sext11(p[1]) != UVU(p[4]) - u ||
+	    sext11(p[5] >> 16) - sext11(p[1] >> 16) != v - UVV(p[2]) ||
+	    ((p[1] ^ p[3]) & 0x07ff0000) || ((p[5] ^ p[7]) & 0x07ff0000) ||
+	    ((p[1] ^ p[5]) & 0x7ff) || ((p[3] ^ p[7]) & 0x7ff)) return 0;
+	shift = (page & 128) ? 1 : 2;
+	left = (page & 15) * 64 + (u >> shift);
+	right = (page & 15) * 64 + ((UVU(p[4]) - 1) >> shift);
+	pal = (clut & 63) * 16;
+	return left < pal + ((page & 128) ? 256 : 16) && right >= pal;
+}
+
 /* DIAGNOSTIC: draw textured prims as FLAT MAGENTA (decode/upload still runs via
  * get_texture in the caller). If we sail past the SCE text, the hang is the
  * textured DRAW; if it still freezes, it's the decode/LockRect. */
 #define DX8_TEX_DIAG 0   /* normal textured rendering (E5-applied test) */
 
+/* GP0 opcode bit 0 on textured primitives requests the raw texture. The
+ * packet RGB bytes may be garbage. Use neutral diffuse for MODULATE2X so
+ * raw and modulated draws can still share batches. */
+#define RAW_TEX_RGB 0x00808080u
+
+/* Polygon UVs are byte indices. palette_edge can subtract one
+ * only from a strictly positive V. Cache the half-texel centers to
+ * avoid six integer-to-float conversions per textured triangle. */
+#define UV4(i) (i)+0.5f, (i)+1.5f, (i)+2.5f, (i)+3.5f
+#define UV16(i) UV4(i), UV4((i)+4), UV4((i)+8), UV4((i)+12)
+#define UV64(i) UV16(i), UV16((i)+16), UV16((i)+32), UV16((i)+48)
+static const float texel_center[256] = { UV64(0), UV64(64), UV64(128), UV64(192) };
+#undef UV64
+#undef UV16
+#undef UV4
+
 /* c0/c1/c2 = PS1 per-vertex modulation colors (flat prims pass the same color 3x).
  * The texture stage does MODULATE2X (texel * diffuse * 2), so a PS1 color of 0x80
  * per channel is neutral (1.0x) and 0xff doubles -- matching texel*color/128. */
-static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
+static void tri_tex(int tex, int cmd, uint32_t c0, uint32_t v0, int u0, int t0,
                     uint32_t c1, uint32_t v1, int u1, int t1,
                     uint32_t c2, uint32_t v2, int u2, int t2,
                     unsigned int a0, unsigned int a1, unsigned int a2)
 {
 	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
-	g_prim_count++;
+	g_prim_count++; XP_INC(prims);
 #if DX8_TEX_DIAG
 	dx8_vert t[3];
 	(void)tex; (void)u0; (void)t0; (void)u1; (void)t1; (void)u2; (void)t2;
@@ -590,15 +945,20 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	t[2].x = vx(v2); t[2].y = vy(v2); t[2].color = 0xffff00ff;
 	xbox_dx8_draw_tris(t, 1, g_cur_blend);
 #else
+	const pgxp_screen *hit[3];
 	dx8_tvert t[3];
 	int paletted, slot, palslot; float sc;
-	if (tex < 0) return;
+	if (tex < 0) { XP_INC(tex_skips); return; }
+	/* Both halves of a Gouraud quad use the original command, even when
+	 * the first color of the second triangle comes from another word. */
+	pgxp_lookup_triangle(v0, v1, v2, hit);
+	if (cmd & 1) c0 = c1 = c2 = RAW_TEX_RGB;
 	if (tex & TEX_FROMRT) {   /* framebuffer feedback: sample the VRAM-RT (normalized UV; backend scales) */
 		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
 		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
-		tvert(&t[0], v0, col(c0), (bx + u0 + 0.5f) * (1.0f/1024.0f), (by + t0 + 0.5f) * (1.0f/512.0f), a0);
-		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1);
-		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2);
+		tvert(&t[0], v0, col(c0), (bx + u0 + 0.5f) * (1.0f/1024.0f), (by + t0 + 0.5f) * (1.0f/512.0f), a0, hit[0]);
+		tvert(&t[1], v1, col(c1), (bx + u1 + 0.5f) * (1.0f/1024.0f), (by + t1 + 0.5f) * (1.0f/512.0f), a1, hit[1]);
+		tvert(&t[2], v2, col(c2), (bx + u2 + 0.5f) * (1.0f/1024.0f), (by + t2 + 0.5f) * (1.0f/512.0f), a2, hit[2]);
 		t[0].w = t[1].w = t[2].w = 1.0f;   /* feedback is 2D -> affine */
 #ifdef PC_DX8
 		if (g_feedlog) { printf("[fb] TRI scr(%.0f,%.0f)(%.0f,%.0f)(%.0f,%.0f) rtUV(%.3f,%.3f)..(%.3f,%.3f) base=(%d,%d) blend=%d\n",
@@ -614,9 +974,9 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
 	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
 	{
-		int p0 = tvert(&t[0], v0, col(c0), (u0 + 0.5f) * sc, (t0 + 0.5f) * sc, a0);
-		int p1 = tvert(&t[1], v1, col(c1), (u1 + 0.5f) * sc, (t1 + 0.5f) * sc, a1);
-		int p2 = tvert(&t[2], v2, col(c2), (u2 + 0.5f) * sc, (t2 + 0.5f) * sc, a2);
+		int p0 = tvert(&t[0], v0, col(c0), texel_center[u0] * sc, texel_center[t0] * sc, a0, hit[0]);
+		int p1 = tvert(&t[1], v1, col(c1), texel_center[u1] * sc, texel_center[t1] * sc, a1, hit[1]);
+		int p2 = tvert(&t[2], v2, col(c2), texel_center[u2] * sc, texel_center[t2] * sc, a2, hit[2]);
 		/* perspective-correct texturing needs consistent W -> all-or-nothing per tri */
 		if (!(p0 && p1 && p2)) { t[0].w = t[1].w = t[2].w = 1.0f; }
 	}
@@ -632,8 +992,7 @@ static void tri_tex(int tex, uint32_t c0, uint32_t v0, int u0, int t0,
 static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, int v)
 {
 	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
-	unsigned long d = col(mc);   /* PS1 modulation color -> diffuse (MODULATE2X) */
-	g_prim_count++;
+	unsigned long d = col((mc & 0x01000000u) ? RAW_TEX_RGB : mc);
 #ifdef PC_DX8
 	if (g_primlog) { printf("[prim] SPR scr=(%.0f,%.0f %.0fx%.0f) raw=(%d,%d %dx%d) uv=(%d,%d) tex=%08x blend=%d\n",
 	                        x0, y0, x1 - x0, y1 - y0, x, y, w, h, u, v, (unsigned)tex, g_cur_blend); fflush(stdout); }
@@ -650,7 +1009,7 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 #else
 	dx8_tvert q[6];
 	int paletted, slot, palslot; float sc, u0, v0, u1, v1;
-	if (tex < 0) return;
+	if (tex < 0) { XP_INC(tex_skips); return; }
 	if (tex & TEX_FROMRT) {   /* framebuffer feedback sprite: sample the VRAM-RT */
 		extern void xbox_dx8_draw_tris_fb(const dx8_tvert *, int, int);
 		int bx = (int)(tex & 0xf) * 64, by = (int)((tex >> 4) & 1) * 256;
@@ -696,12 +1055,250 @@ static void sprite_tex(int tex, uint32_t mc, int x, int y, int w, int h, int u, 
 #endif
 }
 
+/* Split mixed palettes in packet order. A later sprite may overlap
+ * both parts of this one. Reuse the same index page on the Xbox and
+ * let the existing alpha test discard texels outside each pass. */
+static void sprite_packet(uint32_t page, uint32_t clut, uint32_t mc, int x, int y, int w, int h, int u, int v)
+{
+	int blend = g_cur_blend;
+	/* Sprites and the mask path ask the same question about the same
+	 * unmodified palette. Reuse its classification until the next VRAM
+	 * write. Direct-color pages have no CLUT and cannot share this key. */
+	uint32_t parts = blend && gpu.vram && !(page & 256u) ?
+	                 mask_palette_parts(page, clut) : 0;
+	g_prim_count++; XP_INC(prims);
+	if (parts == CLUT_PARTS) {
+		int solid = get_texture(page, clut | CLUT_SOLID);
+		int translucent = get_texture(page, clut | CLUT_BLEND);
+		g_cur_blend = 0;
+		sprite_tex(solid, mc, x, y, w, h, u, v);
+		g_cur_blend = blend;
+		sprite_tex(translucent, mc, x, y, w, h, u, v);
+	} else {
+		if (parts == CLUT_SOLID) g_cur_blend = 0;
+		sprite_tex(get_texture(page, clut), mc, x, y, w, h, u, v);
+		g_cur_blend = blend;
+	}
+}
+
 /* ------------------------------- renderer API --------------------------- */
 
-int  renderer_init(void)    { return xbox_dx8_init(); }
+/* Preserve one reversible display -> scratch -> display transfer. Reusing
+ * the normal upload staging area costs no second framebuffer. The upper
+ * part holds the exact PS1 words, so changes to scratch by any path force
+ * a native restore. All guest reads still use the ordinary PS1 image. */
+#define UPLOAD_WORDS (1024 * 512)
+static unsigned short upload_pixels[UPLOAD_WORDS];
+static struct {
+	int valid, sx, sy, dx, dy, w, h;
+	int left, top, width, height;
+	int rgb_offset;
+} saved_rect;
+
+/* Include the final partially covered output pixel. Truncating the
+ * exclusive end leaves a strip of highlight after a fractional scale. */
+static int display_end(int end, int pixels, int units)
+{
+	return (end * pixels + units - 1) / units;
+}
+
+static void invalidate_saved_rect(int x, int y, int w, int h)
+{
+	if (!saved_rect.valid) return;
+	if (x < 0 || y < 0 || x + w > 1024 || y + h > 512 ||
+	    (x < saved_rect.dx + saved_rect.w && x + w > saved_rect.dx &&
+	     y < saved_rect.dy + saved_rect.h && y + h > saved_rect.dy))
+		saved_rect.valid = 0;
+}
+
+static void save_display_rect(const unsigned int *bb, int bw, int bh, int pitch,
+                              const unsigned short *vram, int sx, int sy, int dx, int dy,
+                              int w, int h, int left, int top, int width, int height)
+{
+	int x, y;
+	saved_rect.valid = 0;
+	if (left < 0 || top < 0 || width < 1 || height < 1 ||
+	    width > 1024 || height > 512 || left + width > bw || top + height > bh ||
+	    dx < 0 || dy < 0 || w < 1 || h < 1 || dx + w > 1024 || dy + h > 512 ||
+	    width * height + w * h > UPLOAD_WORDS)
+		return;
+	for (y = 0; y < height; y++) {
+		const unsigned int *row = (const unsigned int *)((const char *)bb + (top + y) * pitch) + left;
+		unsigned short *dst = upload_pixels + y * width;
+		for (x = 0; x < width; x++) {
+			unsigned int p = row[x];   /* X8R8G8B8 -> A1R5G5B5 */
+			dst[x] = (unsigned short)(0x8000 | ((p >> 9) & 0x7c00) |
+			                          ((p >> 6) & 0x03e0) | ((p >> 3) & 0x1f));
+		}
+	}
+	for (y = 0; y < h; y++)
+		memcpy(upload_pixels + width * height + y * w, vram + (dy + y) * 1024 + dx, w * 2);
+	/* A one-row save can expose 5-bit rounding as a moving seam over
+	 * a smooth gradient. Preserve a full-color copy when there is room
+	 * after both the standard 1555 fallback and the native comparison. */
+	saved_rect.rgb_offset = 0;
+	if (height <= DX8_STRIP_ROWS && 3 * width * height + w * h <= UPLOAD_WORDS) {
+		int offset = width * height + w * h;
+		for (y = 0; y < height; y++)
+			memcpy(upload_pixels + offset + 2 * y * width,
+			       (const char *)bb + (top + y) * pitch + 4 * left, 4 * width);
+		saved_rect.rgb_offset = offset;
+	}
+	saved_rect.sx = sx; saved_rect.sy = sy;
+	saved_rect.dx = dx; saved_rect.dy = dy;
+	saved_rect.w = w; saved_rect.h = h;
+	saved_rect.left = left; saved_rect.top = top;
+	saved_rect.width = width; saved_rect.height = height;
+	saved_rect.valid = 1;
+}
+
+/* Called after gpulib copied the native words. Only an exact reverse
+ * transfer at the original output coordinates can use the saved image. */
+static int matches_saved_rect(const unsigned short *vram, int sx, int sy, int dx, int dy,
+                              int w, int h, int left, int top, int width, int height)
+{
+	int y;
+	if (!saved_rect.valid || sx != saved_rect.dx || sy != saved_rect.dy ||
+	    dx != saved_rect.sx || dy != saved_rect.sy || w != saved_rect.w || h != saved_rect.h ||
+	    left != saved_rect.left || top != saved_rect.top ||
+	    width != saved_rect.width || height != saved_rect.height)
+		return 0;
+	for (y = 0; y < h; y++)
+		if (memcmp(upload_pixels + width * height + y * w, vram + (dy + y) * 1024 + dx, w * 2))
+			return 0;
+	return 1;
+}
+
+/* A full erase following an image upload must also evict that
+ * image from the CPU copy used by direct textures and scratch reads. */
+static int uploaded_display;
+static void update_vram(int x, int y, int w, int h, int source_x, int source_y);
+
+/* Track a consecutive run of full-width CPU uploads. A page built in
+ * strips may never have been scanned out or mirrored into a display
+ * target. Do not read stale geometry over those pixels on GP0(80).
+ * The VRAM words themselves stay in gpulib. */
+static struct { int y, rows; } page_upload;
+
+static void note_page_upload(int x, int y, int w, int h)
+{
+	if (x != g_disp_x || w != g_disp_w || w <= 0 || h <= 0 ||
+	    y < 0 || y + h > 512 || x < 0 || x + w > 1024 ||
+	    gpu.screen.w != w || gpu.screen.h != g_disp_h ||
+	    g_disp_h <= 0 || g_disp_h > 256 || h > g_disp_h ||
+	    (gpu.status & (PSX_GPU_STATUS_RGB24 | PSX_GPU_STATUS_BLANKING)) ||
+	    (gpu.ex_regs[6] & 3)) {
+		page_upload.rows = 0;
+		return;
+	}
+	if (!page_upload.rows || y != page_upload.y + page_upload.rows ||
+	    page_upload.rows + h > g_disp_h) {
+		page_upload.y = y;
+		page_upload.rows = 0;
+	}
+	page_upload.rows += h;
+}
+
+static void observe_page(int x, int y, int w, int h, int rgb24)
+{
+	if (rgb24 || x != g_disp_x || w != g_disp_w || h != g_disp_h) {
+		page_y[0] = page_y[1] = -1;
+		page_upload.rows = 0;
+	}
+	if (!rgb24) page_y[y >= 128] = y;
+}
+
+/* A page copy needs a known destination and either a known source
+ * in this mode or a complete fresh upload. Reject wrapping, masking
+ * and overlap. Only rendered copies can include DMA row padding. */
+static int display_pair(int sx, int sy, int dx, int dy, int w, int h, int uploaded)
+{
+	return !(gpu.status & PSX_GPU_STATUS_RGB24) && !(gpu.ex_regs[6] & 3) &&
+	       sx == g_disp_x && dx == sx && sx >= 0 && sy >= 0 && dy >= 0 &&
+	       w >= g_disp_w && w <= ((g_disp_w + 15) & ~15) && sx + w <= 1024 &&
+	       h == g_disp_h && h > 0 && sy + h <= 512 && dy + h <= 512 &&
+	       (sy + h <= dy || dy + h <= sy) && (sy >= 128) != (dy >= 128) &&
+	       (uploaded || page_y[sy >= 128] == sy) && page_y[dy >= 128] == dy;
+}
+
+/* Two consecutive CPU uploads can initialize both buffers before the
+ * second page has ever been displayed. Check against the committed
+ * scanout and the live mode. Never infer a pair from one offscreen
+ * write, a partial image, or a write crossing a page boundary. */
+static int upload_pair(int first_y, int x, int y, int w, int h)
+{
+	return first_y >= 0 && page_upload.rows == h && page_upload.y == y &&
+	       h > 0 && h == g_disp_h && w == g_disp_w && x == g_disp_x &&
+	       (first_y == g_disp_y || y == g_disp_y) &&
+	       (first_y >= 128) != (y >= 128) &&
+	       (first_y + h <= y || y + h <= first_y) &&
+	       g_flip_scr_w == w && g_flip_scr_h > 0 && g_flip_scr_h + 2*g_flip_crop == h &&
+	       gpu.screen.src_x == x && gpu.screen.src_y == g_disp_y;
+}
+
+static void blit_uploaded_page(int x, int y)
+{
+	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
+	xbox_dx8_vram_blit_band(gpu.vram, x, y + g_flip_crop, g_flip_scr_w, g_flip_scr_h,
+	                        y >= 128, g_px_off, g_py_off, g_img_w_px, g_img_h_px);
+}
+
+/* While the display is disabled the old scanout can become texture
+ * storage. A page switch can do this even at unchanged resolution.
+ * Keep VRAM writes and cache invalidation immediate. Only defer their
+ * display until the new page is known. Store bounds, never a second image. */
+#define PENDING_LIMIT 64
+static dx8_area pending_uploads[PENDING_LIMIT];
+static unsigned pending_count;
+
+static void present_uploads(int ox, int oy, int width, int height)
+{
+	unsigned i;
+	int top = oy + g_crop, bottom = oy + height - g_crop;
+	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
+	if (gpu.vram && !(gpu.status & PSX_GPU_STATUS_RGB24) && width > 0 && bottom > top &&
+	    ox >= 0 && oy >= 0 && ox + width <= 1024 && oy + height <= 512) {
+		for (i = 0; i < pending_count; ++i) {
+			dx8_area r = pending_uploads[i];
+			int left, right, y0, y1;
+			if (r.left < ox) r.left = ox;
+			if (r.top < top) r.top = top;
+			if (r.right > ox + width) r.right = ox + width;
+			if (r.bottom > bottom) r.bottom = bottom;
+			if (r.left >= r.right || r.top >= r.bottom) continue;
+			left  = (r.left - ox) * g_img_w_px / width;
+			right = (r.right - ox) * g_img_w_px / width;
+			y0 = (r.top - top) * g_img_h_px / (bottom - top);
+			y1 = (r.bottom - top) * g_img_h_px / (bottom - top);
+			xbox_dx8_vram_blit_band(gpu.vram, r.left, r.top, r.right - r.left, r.bottom - r.top,
+			                        oy >= 128, g_px_off + left, g_py_off + y0, right - left, y1 - y0);
+			g_upl_count++; XP_INC(uploads);
+		}
+	}
+	pending_count = 0;
+}
+
+static int defer_upload(int x, int y, int w, int h)
+{
+	dx8_area *r;
+	if (!(gpu.status & PSX_GPU_STATUS_BLANKING) || (gpu.status & PSX_GPU_STATUS_RGB24) ||
+	    g_flip_mode_w <= 0 ||
+	    (gpu.screen.w == g_flip_mode_w && gpu.screen.h == g_flip_mode_h &&
+	     gpu.screen.src_x == g_disp_x && gpu.screen.src_y == g_disp_y) ||
+	    x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1024 || y + h > 512)
+		return 0;
+	if (pending_count == PENDING_LIMIT)
+		present_uploads(gpu.screen.src_x, gpu.screen.src_y, gpu.screen.w, gpu.screen.h);
+	r = &pending_uploads[pending_count++];
+	r->left = x; r->top = y; r->right = x + w; r->bottom = y + h;
+	return 1;
+}
+
+int  renderer_init(void)    { memset(mask_parts, 0, sizeof(mask_parts)); xbox_gpu_mask_mode = 0; page_upload.rows = 0; uploaded_display = 0; pending_count = 0; page_y[0] = page_y[1] = -1; saved_rect.valid = 0; return xbox_dx8_init(); }
 void renderer_finish(void)  { xbox_dx8_finish(); }
 void renderer_notify_screen_change(const struct psx_gpu_screen *s)
 {
+	saved_rect.valid = 0;
 #ifdef PC_DX8
 	/* gpulib calls this on a GP1(08) display-mode change (before the frame's GP0 draws). On a
 	 * display-WIDTH change, clear the backbuffer so stale content from the previous narrower
@@ -722,6 +1319,161 @@ void renderer_notify_screen_change(const struct psx_gpu_screen *s)
 void renderer_sync_ecmds(uint32_t *ecmds) { (void)ecmds; }
 /* debug accessor: raw PS1 VRAM pointer for the backend's F12 gpu.vram view (PC). */
 const unsigned short *xbox_glue_gpu_vram(void) { return (const unsigned short *)gpu.vram; }
+/* Sample a rendered 15-bit display at native pixel centers. Leave
+ * overscan and transfer padding in CPU VRAM unchanged. */
+static void invalidate_texture_pages(int x, int y, int w, int h);
+static unsigned short read_bgr555(unsigned int p)
+{
+	return (unsigned short)(((p >> 19) & 31) | ((p >> 6) & 0x3e0) | ((p << 7) & 0x7c00));
+}
+
+/* 1 = captured, 0 = incompatible mapping, -1 = readback unavailable.
+ * Only an unavailable readback may retry a verified display copy on GPU. */
+static int capture_page(int y, int target_y)
+{
+	int bw = 0, bh = 0, pitch = 0, row, col;
+	int width = g_flip_scr_w, height = g_flip_scr_h;
+	const unsigned int *bb;
+	int u[1024], target = target_y + g_flip_crop;
+	if (!gpu.vram || (gpu.status & PSX_GPU_STATUS_RGB24) ||
+	    g_flip_mode_w <= 0 || g_flip_mode_h <= 0 ||
+	    g_disp_x < 0 || g_disp_x + width > 1024 || target < 0 || target + height > 512 ||
+	    width != g_disp_w ||
+	    height + 2 * g_flip_crop != g_disp_h ||
+	    width <= 0 || height <= 0 || g_img_w_px <= 0 || g_img_h_px <= 0 ||
+	    g_ox != g_disp_x || g_oy != g_disp_y + g_flip_crop) return 0;
+
+	/* Use the addressed page even if the display register has advanced
+	 * already. The backend flushes the last batch before locking it. */
+	bb = xbox_dx8_snapshot_band(y >= 128, &bw, &bh, &pitch);
+	if (!bb) return -1;
+	if (g_px_off < 0 || g_py_off < 0 || g_px_off + g_img_w_px > bw ||
+	    g_py_off + g_img_h_px > bh || pitch < bw * 4) {
+		xbox_dx8_bb_snapshot_end();
+		return -1;
+	}
+	for (col = 0; col < width; col++)
+		u[col] = g_px_off + (2 * col + 1) * g_img_w_px / (2 * width);
+	for (row = 0; row < height; row++) {
+		int v = g_py_off + (2 * row + 1) * g_img_h_px / (2 * height);
+		const unsigned int *src = (const unsigned int *)((const char *)bb + v * pitch);
+		unsigned short *dst = (unsigned short *)gpu.vram + (target + row) * 1024 + g_ox;
+		for (col = 0; col < width; col++) dst[col] = read_bgr555(src[u[col]]);
+	}
+	xbox_dx8_bb_snapshot_end();
+	return 1;
+}
+
+void renderer_read_display(int x, int y, int w, int h)
+{
+	page_upload.rows = 0;
+	if (x != g_disp_x || y != g_disp_y || w < g_disp_w || h < g_disp_h ||
+	    x + w > 1024 || y + h > 512 || capture_page(y, y) != 1) return;
+	invalidate_saved_rect(g_ox, g_oy, g_flip_scr_w, g_flip_scr_h);
+	invalidate_texture_pages(g_ox, g_oy, g_flip_scr_w, g_flip_scr_h);
+}
+
+/* A missing CPU lock does not mean the rendered surface is unusable.
+ * The CPU copy in gpulib can still be an old upload (no 3D geometry).
+ * Try a direct copy and read the destination back after the target switch.
+ * Never stamp those stale CPU pixels over a successful display copy. */
+unsigned xbox_page_retries, xbox_page_misses;
+static int copy_display_page(int sx, int sy, int dx, int dy, int w, int h)
+{
+	extern void xbox_dx8_rt_upload(int, int, int, int, const unsigned short *);
+	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
+	int captured, copied = 0;
+	int uploaded = page_upload.rows == h && page_upload.y == sy &&
+	               gpu.vram && w == g_disp_w && gpu.screen.w == w && gpu.screen.h == h &&
+	               g_flip_scr_w == w && g_flip_scr_h > 0 && g_flip_scr_h + 2*g_flip_crop == h &&
+	               !(gpu.status & PSX_GPU_STATUS_BLANKING);
+	page_upload.rows = 0;
+	if (!display_pair(sx, sy, dx, dy, w, h, uploaded)) return 0;
+	/* gpulib already copied the complete image. Use that copy for
+	 * both targets, even on the first flip to the new source page. */
+	if (uploaded) {
+		xbox_dx8_vram_blit_band(gpu.vram, sx, sy + g_flip_crop, g_flip_scr_w, g_flip_scr_h,
+		                        sy >= 128, g_px_off, g_py_off, g_img_w_px, g_img_h_px);
+		captured = 1;
+	} else captured = capture_page(sy, dy);
+	if (!captured) return 0;
+	if (captured < 0) {
+		xbox_page_retries++;
+		copied = xbox_dx8_copy_band(sy >= 128, dy >= 128);
+		if (!copied) { xbox_page_misses++; return 0; }
+		captured = capture_page(dy, dy);
+		if (captured != 1) xbox_page_misses++;
+	}
+	XP_BEGIN(vram);
+	invalidate_saved_rect(dx, dy, w, h);
+	if (captured == 1)
+		xbox_dx8_rt_upload(dx, dy, w, h, (const unsigned short *)gpu.vram + dy * 1024 + dx);
+	invalidate_texture_pages(dx, dy, w, h);
+	if (uploaded || (!copied && !xbox_dx8_copy_band(sy >= 128, dy >= 128)))
+		xbox_dx8_vram_blit_band(gpu.vram, dx, dy + g_flip_crop, g_flip_scr_w, g_flip_scr_h,
+		                        dy >= 128, g_px_off, g_py_off, g_img_w_px, g_img_h_px);
+	XP_END(vram);
+	return 1;
+}
+
+/* A game can shuffle a padded row via an offscreen scratch line. Keep
+ * the hardware copy at output resolution, even when the row lives on
+ * the draw page instead of the previous scanout. Only join adjacent
+ * transfers of the same row. Unrelated uploads keep their normal path. */
+static struct { int valid, x, y, w, line, page, top, height, left, width; } row_copy;
+
+static int display_row(int sx, int sy, int dx, int dy, int w, int h)
+{
+	int page, row, top, bottom, shift, saved = row_copy.valid;
+	row_copy.valid = 0;
+	if (h != 1 || w <= 0 || sx < 0 || dx < 0 || sx + w > 1024 || dx + w > 1024 ||
+	    sy < 0 || dy < 0 || sy >= 512 || dy >= 512 ||
+	    (gpu.status & PSX_GPU_STATUS_RGB24) || (gpu.ex_regs[6] & 3) ||
+	    g_flip_scr_w != g_disp_w || g_flip_scr_w <= 0 || g_flip_scr_h <= 0 ||
+	    g_flip_scr_h + 2 * g_flip_crop != g_disp_h ||
+	    gpu.screen.w != g_disp_w || gpu.screen.h != g_disp_h ||
+	    page_y[0] < 0 || page_y[1] < page_y[0] + g_disp_h || page_y[1] + g_disp_h > 512)
+		return 0;
+	if (saved && sy == row_copy.y && sx == row_copy.x && dy == row_copy.line &&
+	    dx > g_disp_x && dx < g_disp_x + g_disp_w && dx + w == g_disp_x + row_copy.w &&
+	    g_img_w_px == row_copy.width && g_px_off == row_copy.left) {
+		shift = ((dx - g_disp_x) * g_img_w_px + g_disp_w / 2) / g_disp_w;
+		if (shift > 0 && shift < g_img_w_px &&
+		    xbox_dx8_move_row(row_copy.page, g_px_off, g_px_off + shift, row_copy.top,
+		                      g_img_w_px - shift, row_copy.height)) {
+			invalidate_saved_rect(dx, dy, w, h);
+			invalidate_texture_pages(dx, dy, w, h);
+			return 1;
+		}
+		return 0;
+	}
+	if (sx != g_disp_x || w < g_disp_w || w > ((g_disp_w + 15) & ~15) ||
+	    (dy >= page_y[0] && dy < page_y[0] + g_disp_h) ||
+	    (dy >= page_y[1] && dy < page_y[1] + g_disp_h)) return 0;
+	page = sy >= page_y[1];
+	row = sy - page_y[page] - g_flip_crop;
+	if (row < 0 || row >= g_flip_scr_h) return 0;
+	top = g_py_off + row * g_img_h_px / g_flip_scr_h;
+	bottom = g_py_off + (row + 1) * g_img_h_px / g_flip_scr_h;
+	if (bottom <= top || bottom - top > DX8_STRIP_ROWS) return 0;
+	row_copy.valid = 1;
+	row_copy.x = dx; row_copy.y = dy; row_copy.w = w; row_copy.line = sy;
+	row_copy.page = page; row_copy.top = top; row_copy.height = bottom - top;
+	row_copy.left = g_px_off; row_copy.width = g_img_w_px;
+	return 0; /* keep the normal CPU scratch save for other readers */
+}
+
+/* Permit a double-buffered save only when all four coordinates refer
+ * to the current draw page and its projection matches the last flip. */
+static int drawing_display_page(void)
+{
+	return !(gpu.status & PSX_GPU_STATUS_RGB24) && g_flip_mode_w > 0 &&
+	       g_scr_w == g_flip_scr_w && g_scr_h == g_flip_scr_h &&
+	       g_crop == g_flip_crop && geo_base_x() == g_disp_x &&
+	       geo_base_y() == g_disp_y && g_disp_x + g_disp_w <= 1024 &&
+	       g_disp_y + g_disp_h <= 512;
+}
+
 /* Approach B (recovered from main 7a5e99c): gpulib calls this from do_vram_copy on a
  * VRAM->VRAM copy. Games that SAVE an on-screen region into an off-screen scratch and
  * RESTORE it (Driver 2's menu highlight: copy row -> scratch, draw highlight, copy
@@ -736,12 +1488,37 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	/* Zero-copy snapshot: returns the locked composited-frame pointer + byte pitch (no full-frame
 	 * malloc -- that failed at the RAM edge). MUST pair with xbox_dx8_bb_snapshot_end(). */
 	extern const unsigned int *xbox_dx8_bb_snapshot(int *, int *, int *);
-	extern void xbox_dx8_bb_snapshot_end(void);
 	unsigned short *vram = (unsigned short *)gpu.vram;
 	const unsigned int *bb; int bw = 0, bh = 0, pitch = 0, px, py;
-	int dispR = g_disp_x + g_disp_w, dispB = g_disp_y + g_disp_h;
-	int src_on  =  (sx < dispR && sx + w > g_disp_x && sy < dispB && sy + h > g_disp_y);
-	int dst_off = !(dx < dispR && dx + w > g_disp_x && dy < dispB && dy + h > g_disp_y);
+	/* A resolved E3/E4 page describes the image being rendered even
+	 * if the last flip still describes the previous resolution. Only
+	 * use it for sources contained in that page, and never treat the
+	 * other visible page as scratch. */
+	int current = g_clip_page >= 0 && g_scr_w == gpu.screen.w &&
+	              g_scr_h + 2 * g_crop == gpu.screen.h &&
+	              sx >= geo_base_x() && sx + w <= geo_base_x() + g_scr_w &&
+	              sy >= g_clip_page && sy + h <= g_clip_page + gpu.screen.h &&
+	              (dx + w <= gpu.screen.src_x || dx >= gpu.screen.src_x + g_scr_w ||
+	               dy + h <= gpu.screen.src_y || dy >= gpu.screen.src_y + gpu.screen.h);
+	int addressed = current || drawing_display_page();
+	int live = sole_scanout() && g_scr_w == gpu.screen.w && g_scr_h == gpu.screen.h - 2*g_crop;
+	int originX = current ? geo_base_x() : (live ? gpu.screen.src_x : g_disp_x);
+	int originY = current ? g_clip_page : (live ? gpu.screen.src_y : g_disp_y);
+	int dispR = originX + ((current || live) ? gpu.screen.w : g_disp_w);
+	int dispB = originY + ((current || live) ? gpu.screen.h : g_disp_h);
+	int mapX = (current || live) ? originX : g_ox;
+	int mapY = (current || live) ? originY + g_crop : g_oy;
+	int mapW = (current || live) ? g_scr_w : g_flip_scr_w;
+	int mapH = (current || live) ? g_scr_h : g_flip_scr_h;
+	int src_on  =  (sx < dispR && sx + w > originX && sy < dispB && sy + h > originY);
+	int dst_off = !(dx < dispR && dx + w > originX && dy < dispB && dy + h > originY);
+	/* gpulib has copied CPU words, but the source may have newer GPU
+	 * geometry. Synchronize the destination before any upload. A normal
+	 * display upload here could also overwrite the source draw target. */
+	if (display_row(sx, sy, dx, dy, w, h)) { page_upload.rows = 0; return; }
+	if (copy_display_page(sx, sy, dx, dy, w, h)) return;
+	/* One update per copy, with source provenance for the display blit. */
+	update_vram(dx, dy, w, h, sx, sy);
 	/* A display-buffer-SIZED VRAM->VRAM copy whose DST lands on a display band = the game
 	 * compositing a parked background into a back/front buffer (Test Drive menu: bg at off-screen
 	 * 640,256 copied into both display buffers 0,0 and 0,256 every frame). gpulib performs this in
@@ -760,27 +1537,40 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 		extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
 		xbox_dx8_vram_blit_band(vram, sx, sy, w, h, dband, scx, scy, scw, sch);
 	}
-	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || g_scr_w <= 0 || g_scr_h <= 0) return;
-	bb = xbox_dx8_bb_snapshot(&bw, &bh, &pitch);
+	if (!vram || w <= 0 || h <= 0 || !src_on || !dst_off || mapW <= 0 || mapH <= 0) return;
+	if (addressed && !live)
+		bb = xbox_dx8_snapshot_band(originY >= 128 ? DX8_RENDERED_BAND1 : 0, &bw, &bh, &pitch);
+	else bb = xbox_dx8_bb_snapshot(&bw, &bh, &pitch);
 	if (!bb || bw <= 0 || bh <= 0 || pitch <= 0) { xbox_dx8_bb_snapshot_end(); return; }
 #ifdef PC_DX8
 	printf("[vramsave] SAVE copy src=(%d,%d) -> scratch=(%d,%d) %dx%d (filling from backbuffer)\n",
 	       sx, sy, dx, dy, w, h); fflush(stdout);
 #endif
+	/* Match capture_page's native pixel centers. Don't pull from the
+	 * side bars or round a negative cropped row into the first row. */
 	for (py = 0; py < h; py++) {
+		int y = sy + py - mapY, scy;
+		const unsigned int *row;
+		if ((unsigned)y >= (unsigned)mapH) continue;
+		scy = (2*y + 1) * g_img_h_px / (2*mapH) + g_py_off;
+		if ((unsigned)scy >= (unsigned)bh) continue;
+		row = (const unsigned int *)((const char *)bb + (size_t)scy * pitch);
 		for (px = 0; px < w; px++) {
-			/* map the VRAM source pixel to backbuffer (screen) coords -- the mapping the
-			 * backbuffer was PRESENTED with (flip snapshot, paired with g_ox/g_oy), NOT the
-			 * live cmd-list scale; else the crop delta creeps the read per round-trip. */
-			int scx = (sx + px - g_ox) * g_img_w_px / g_flip_scr_w + g_px_off;
-			int scy = (sy + py - g_oy) * g_img_h_px / g_flip_scr_h + g_py_off;
-			unsigned int p; unsigned R, G, B;
-			if (scx < 0 || scy < 0 || scx >= bw || scy >= bh) continue;
-			p = *(const unsigned int *)((const char *)bb + (size_t)scy * pitch + (size_t)scx * 4);  /* X8R8G8B8 */
-			R = (p >> 16) & 0xff; G = (p >> 8) & 0xff; B = p & 0xff;
-			vram[((dy + py) & 511) * 1024 + ((dx + px) & 1023)] =
-				(unsigned short)(((B >> 3) << 10) | ((G >> 3) << 5) | (R >> 3));   /* -> BGR555 */
+			int x = sx + px - mapX, scx;
+			if ((unsigned)x >= (unsigned)mapW) continue;
+			scx = (2*x + 1) * g_img_w_px / (2*mapW) + g_px_off;
+			if ((unsigned)scx < (unsigned)bw)
+				vram[((dy + py) & 511) * 1024 + ((dx + px) & 1023)] = read_bgr555(row[scx]);
 		}
+	}
+	if ((live || addressed) && !(gpu.ex_regs[6] & 3) && sx >= mapX && sy >= mapY &&
+	    sx + w <= mapX + mapW && sy + h <= mapY + mapH) {
+		int left = (sx - mapX) * g_img_w_px / mapW;
+		int top = (sy - mapY) * g_img_h_px / mapH;
+		int right = display_end(sx + w - mapX, g_img_w_px, mapW);
+		int bottom = display_end(sy + h - mapY, g_img_h_px, mapH);
+		save_display_rect(bb, bw, bh, pitch, vram, sx, sy, dx, dy, w, h,
+		                  left + g_px_off, top + g_py_off, right - left, bottom - top);
 	}
 	xbox_dx8_bb_snapshot_end();
 }
@@ -793,8 +1583,21 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
  * stale earlier texture (e.g. Spyro cutscene loads stuck on the Insomniac logo). */
 void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
-	int i, x2 = x + w, y2 = y + h;
 	(void)sc;
+	row_copy.valid = 0;
+	update_vram(x, y, w, h, -1, -1);
+}
+
+static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
+{
+	int x2 = x + w, y2 = y + h;
+	int first_y = -1;
+	if (source_x < 0) {
+		if (page_upload.rows == g_disp_h) first_y = page_upload.y;
+		note_page_upload(x, y, w, h);
+	}
+	XP_BEGIN(vram);
+	invalidate_saved_rect(x, y, w, h);
 #ifdef PC_DX8
 	/* DIAG: sample the first source pixels of menu-row-sized uploads (255x36) so we can tell
 	 * whether the game uploads garbage (data bad at upload) or our blit mangles good data. */
@@ -827,6 +1630,28 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 		}
 	}
 #endif
+	if (source_x < 0 && !(gpu.status & PSX_GPU_STATUS_RGB24) &&
+	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
+	    y < g_disp_y + g_disp_h && y2 > g_disp_y)
+		uploaded_display = 1;
+	if (source_x < 0 && defer_upload(x, y, w, h)) {
+		invalidate_texture_pages(x, y, w, h);
+		XP_END(vram);
+		return;
+	}
+	if (pending_count && !(gpu.status & PSX_GPU_STATUS_BLANKING))
+		present_uploads(gpu.screen.src_x, gpu.screen.src_y, gpu.screen.w, gpu.screen.h);
+	if (first_y >= 0 && gpu.vram && upload_pair(first_y, x, y, w, h)) {
+		/* Each source has its own pixels. Keep draw and front selection
+		 * unchanged, even when the game immediately starts flipping. */
+		blit_uploaded_page(x, first_y);
+		blit_uploaded_page(x, y);
+		g_upl_count += 2;
+		XP_ADD(uploads, 2);
+		invalidate_texture_pages(x, y, w, h);
+		XP_END(vram);
+		return;
+	}
 	/* UNIFIED FEED SPIKE: an upload/blit that lands in the display region is 2D image
 	 * content the game wants to show -> draw it STRAIGHT onto the backbuffer (the same
 	 * surface 3D geometry uses), at its mapped screen position. Uploads to off-screen
@@ -837,7 +1662,6 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 	    !(gpu.status & PSX_GPU_STATUS_RGB24) &&   /* 24-bit FMV: handled wholesale in vout_update, not per-write (this path reads BGR555 -> garbage) */
 	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
 	    y < g_disp_y + g_disp_h && y2 > g_disp_y) {
-		static unsigned short bg2[1024 * 512];
 		const unsigned short *vram = gpu.vram;
 		int ix0 = x  > g_disp_x ? x  : g_disp_x;
 		int iy0 = y  > g_disp_y ? y  : g_disp_y;
@@ -853,11 +1677,12 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 			 * and E5 handlers, so it stays band-correct under double-buffering. Local vars only:
 			 * the flip path's globals are untouched. PS1_STALEBLIT=1 reverts for A/B. */
 			int lsw = gpu.screen.w, lsh = gpu.screen.h;
-			int lcrop = lsh / OVERSCAN_CROP_DIV; if (lcrop * 2 >= lsh) lcrop = 0;
+			int lcrop = overscan_crop(lsh, inset_window(lsh, gpu.screen.y, gpu.screen.vres));
 			int lscr_w = lsw, lscr_h = lsh - 2 * lcrop;
 			int bx = disp_base_of(g_base_x, g_nbase_x, ix0);
 			int by = disp_base_of(g_base_y, g_nbase_y, iy0);
 			int dx, dy, dx2, dy2;
+			int rgb_offset = 0;
 			/* Origin convention: on a mode-change frame use the self-consistent disp_base_of +
 			 * live scale (fixes Test Drive's loader quadrant); on a STABLE frame fall back to the
 			 * flip's g_ox/g_oy -- the SAME mapping renderer_vram_copy's save/restore uses, so
@@ -868,7 +1693,15 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 			  if (force < 0) { const char *e = getenv("PS1_STALEBLIT"); force = (e && *e == '1') ? 1 : 0; }
 			  if (force) stale = 1; }   /* PS1_STALEBLIT=1: always the old path (full A/B revert) */
 #endif
-			if (stale || lscr_w <= 0 || lscr_h <= 0) {   /* flip-origin cached mapping (stable frames) */
+			if (sole_scanout() && g_scr_w == lsw && g_scr_h == lscr_h) {
+                /* A previous list might have left g_scale_refreshed set.
+                 * Use the same origin as the source snapshot and geometry. */
+                int ox = gpu.screen.src_x, oy = gpu.screen.src_y + g_crop;
+                dx  = (ix0 - ox) * g_img_w_px / g_scr_w + g_px_off;
+                dy  = (iy0 - oy) * g_img_h_px / g_scr_h + g_py_off;
+                dx2 = (ix1 - ox) * g_img_w_px / g_scr_w + g_px_off;
+                dy2 = (iy1 - oy) * g_img_h_px / g_scr_h + g_py_off;
+            } else if (stale || lscr_w <= 0 || lscr_h <= 0) {   /* flip-origin cached mapping (stable frames) */
 				dx  = (ix0 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
 				dy  = (iy0 - g_oy) * g_img_h_px / g_scr_h + g_py_off;
 				dx2 = (ix1 - g_ox) * g_img_w_px / g_scr_w + g_px_off;
@@ -885,24 +1718,49 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 				       bx, by, lscr_w, lscr_h, stale, g_scr_w, g_scr_h, g_img_w_px, g_img_h_px, g_px_off, g_py_off);
 				fflush(stdout);
 #endif
-			if (sw > 1024) sw = 1024;
-			if (sh > 512)  sh = 512;
-			for (row = 0; row < sh; row++) {
-				const unsigned short *s = vram + ((iy0 + row) & 511) * 1024;
-				unsigned short *d = bg2 + row * sw;
-				for (col = 0; col < sw; col++) {
-					unsigned short t = s[(ix0 + col) & 1023];   /* PS1 BGR555 */
-					d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10)
-					                                 | (t & 0x3e0)
-					                                 | ((t >> 10) & 0x1f));  /* -> A1R5G5B5 */
+			if (saved_rect.valid && (sole_scanout() || drawing_display_page()) && !(gpu.ex_regs[6] & 3) &&
+			    g_scr_w == lsw && g_scr_h == lscr_h && sw == w && sh == h &&
+			    matches_saved_rect(vram, source_x, source_y, x, y, w, h,
+			                       dx, dy,
+			                       display_end(ix1 - (sole_scanout() ? gpu.screen.src_x : g_ox), g_img_w_px, g_scr_w) + g_px_off - dx,
+			                       display_end(iy1 - (sole_scanout() ? gpu.screen.src_y + g_crop : g_oy), g_img_h_px, g_scr_h) + g_py_off - dy)) {
+				/* Upload at 1:1 so a subsequent save cannot compound resampling. */
+				sw = saved_rect.width;
+				sh = saved_rect.height;
+				rgb_offset = saved_rect.rgb_offset;
+				dx2 = dx + sw;
+				dy2 = dy + sh;
+			} else {
+				if (sw > 1024) sw = 1024;
+				if (sh > 512)  sh = 512;
+				for (row = 0; row < sh; row++) {
+					const unsigned short *s = vram + ((iy0 + row) & 511) * 1024;
+					unsigned short *d = upload_pixels + row * sw;
+					for (col = 0; col < sw; col++) {
+						unsigned short t = s[(ix0 + col) & 1023];   /* PS1 BGR555 */
+						d[col] = (unsigned short)(0x8000 | ((t & 0x1f) << 10)
+						                                 | (t & 0x3e0)
+						                                 | ((t >> 10) & 0x1f));  /* -> A1R5G5B5 */
+					}
 				}
 			}
+			saved_rect.valid = 0;  /* consumed, or upload_pixels was reused */
 			{ extern void xbox_dx8_blit_vram_rect(const unsigned short *, int, int, int, int, int, int);
-			  xbox_dx8_blit_vram_rect(bg2, sw, sh, dx, dy, dx2 - dx, dy2 - dy); }
-			g_upl_count++;
+			  if (!rgb_offset || !xbox_dx8_restore_strip(upload_pixels + rgb_offset, sw, sh, dx, dy))
+				  xbox_dx8_blit_vram_rect(upload_pixels, sw, sh, dx, dy, dx2 - dx, dy2 - dy); }
+			g_upl_count++; XP_INC(uploads);
 		}
 	}
-	for (i = 0; i < TCACHE_MAX; i++) {
+	invalidate_texture_pages(x, y, w, h);
+	XP_END(vram);
+}
+
+/* Readback updates CPU VRAM without a second draw or a mirror upload. */
+static void invalidate_texture_pages(int x, int y, int w, int h)
+{
+	int i, x2 = x + w, y2 = y + h;
+	memset(mask_parts, 0, sizeof(mask_parts));
+	for (i = 0; i < tc_used; i++) {
 		uint32_t key, tpage, clut;
 		int tX, tY, cX, cY;
 		if (!g_tc[i].valid) continue;
@@ -914,23 +1772,51 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 		/* texpage region (256x256 overestimate) or the CLUT row overlaps the write? */
 		if ((x < tX + 256 && x2 > tX && y < tY + 256 && y2 > tY) ||
 		    (x < cX + 256 && x2 > cX && y <= cY && y2 > cY))
-			g_tc[i].valid = 0;   /* force re-decode on next use */
+			{ g_tc[i].valid = 0; XP_INC(tex_invalid); }   /* force re-decode on next use */
 	}
-	for (i = 0; i < ICACHE_MAX; i++) {   /* index pool: invalidate if the texpage region was written */
-		uint32_t tpage; int tX, tY;
+#ifdef PSX_PROFILE
+	if (xp_recording) {
+		XP_BEGIN(cache_probe);
+		probe_write(x, y, w, h);
+		XP_END(cache_probe);
+	}
+#endif
+	for (i = 0; i < idx_used; i++) {
 		if (!g_idxc[i].valid) continue;
-		tpage = g_idxc[i].key & 0x1ff;
-		tX = (int)(tpage & 0xf) * 64;  tY = (int)((tpage >> 4) & 1) * 256;
-		if (x < tX + 256 && x2 > tX && y < tY + 256 && y2 > tY)
-			g_idxc[i].valid = 0;
+		if (index_page_written(g_idxc[i].key, x, y, w, h)) {
+#ifdef PSX_PROFILE
+			if (xp_recording) {
+				XP_BEGIN(cache_probe);
+				probe_invalidate(g_idxc[i].key, x, y, w, h);
+				XP_END(cache_probe);
+			}
+#endif
+			g_idxc[i].valid = 0; XP_INC(tex_invalid);
+		}
+#ifdef PSX_PROFILE
+		else if (xp_recording && (x2 > 1024 || y2 > 512 || (g_idxc[i].key & 0x8f) == 0x8f)) {
+			XP_BEGIN(cache_probe);
+			if (probe_page(g_idxc[i].key, x, y, w, h) == PROBE_TOUCHED)
+				XP_INC(idx_wrap_missed);
+			XP_END(cache_probe);
+		}
+#endif
 	}
-	for (i = 0; i < PCACHE_MAX; i++) {   /* palette pool: invalidate if the CLUT row was written */
-		uint32_t clut; int cX, cY;
+	/* Match palette_word exactly. A 4-bit palette reads just 16 words,
+	 * a promoted one reads all 256. Both the palette and a rectangular
+	 * VRAM write can wrap. A later promotion rebuilds the whole row. */
+	if (w <= 0 || h <= 0) return;
+	for (i = 0; i < pal_used; i++) {
+		uint32_t clut;
+		unsigned dx, dy;
 		if (!g_palc[i].valid) continue;
-		clut = g_palc[i].key & 0xffff;
-		cX = (int)(clut & 0x3f) * 16;  cY = (int)((clut >> 6) & 0x1ff);
-		if (x < cX + 256 && x2 > cX && y <= cY && y2 > cY)
-			g_palc[i].valid = 0;
+		clut = g_palc[i].key;
+		dy = (((clut >> 6) & 511u) - (unsigned)y) & 511u;
+		if (dy >= (unsigned)h) continue;
+		dx = ((unsigned)x - (clut & 63u) * 16u) & 1023u;
+		if (dx < (unsigned)g_palc[i].fill || (unsigned)w > 1024u - dx) {
+			g_palc[i].valid = 0; XP_INC(pal_invalid);
+		}
 	}
 }
 void renderer_flush_queues(void) { }
@@ -941,10 +1827,12 @@ static void tri(uint32_t c0, uint32_t v0, uint32_t c1, uint32_t v1, uint32_t c2,
 {
 	dx8_vert t[3];
 	if (prim_too_big_3(v0, v1, v2)) return;   /* GPU drops oversized prims */
-	g_prim_count++;
-	fvert(&t[0], v0, col(c0));
-	fvert(&t[1], v1, col(c1));
-	fvert(&t[2], v2, col(c2));
+	g_prim_count++; XP_INC(prims);
+	const pgxp_screen *hit[3];
+	pgxp_lookup_triangle(v0, v1, v2, hit);
+	fvert(&t[0], v0, col(c0), hit[0]);
+	fvert(&t[1], v1, col(c1), hit[1]);
+	fvert(&t[2], v2, col(c2), hit[2]);
 	xbox_dx8_draw_tris(t, 1, g_cur_blend);
 }
 
@@ -954,12 +1842,90 @@ static void quad_rect(int x, int y, int w, int h, unsigned long argb)
 	float x0 = tx(x), y0 = ty(y), x1 = tx(x + w), y1 = ty(y + h);
 	float nx0 = (float)(x + g_off_x), ny0 = (float)(y + g_off_y);       /* native VRAM corners */
 	float nx1 = (float)(x + w + g_off_x), ny1 = (float)(y + h + g_off_y);
-	g_prim_count++;
+	g_prim_count++; XP_INC(prims);
 	q[0].x = x0; q[0].y = y0; q[0].color = argb; q[0].nx = nx0; q[0].ny = ny0;
 	q[1].x = x1; q[1].y = y0; q[1].color = argb; q[1].nx = nx1; q[1].ny = ny0;
 	q[2].x = x1; q[2].y = y1; q[2].color = argb; q[2].nx = nx1; q[2].ny = ny1;
 	q[3] = q[0]; q[4] = q[2];
 	q[5].x = x0; q[5].y = y1; q[5].color = argb; q[5].nx = nx0; q[5].ny = ny1;
+	xbox_dx8_draw_tris(q, 2, g_cur_blend);
+}
+
+/* GP0 E3/E4 are inclusive VRAM coordinates. Project the two edges
+ * once for a run of primitives, after E5 selected its actual band.
+ * Copy, fill, present and overlay commands do not use the drawing area. */
+static int clip_edge(int p, int extent, int units)
+{
+	if (p <= 0) return 0;
+	if (p >= units) return extent;
+	return (p * extent + units - 1) / units;
+}
+
+static int draw_area_valid;
+static void update_draw_area(const uint32_t *regs)
+{
+	static uint32_t last_start, last_end;
+	static int last_ox, last_oy;
+	int ox = geo_base_x(), oy = geo_base_y() + g_crop;
+	/* A DMA chain often has hundreds of one-primitive lists with
+	 * unchanged registers. refresh_scale invalidates the projection. */
+	if (draw_area_valid && last_start == regs[3] && last_end == regs[4] &&
+	    ox == last_ox && oy == last_oy) return;
+	last_start = regs[3]; last_end = regs[4];
+	last_ox = ox; last_oy = oy; draw_area_valid = 1;
+	int left = regs[3] & 1023, top = (regs[3] >> 10) & 511;
+	int right = (regs[4] & 1023) + 1, bottom = ((regs[4] >> 10) & 511) + 1;
+	int x0 = clip_edge(left - ox, g_img_w_px, g_scr_w);
+	int y0 = clip_edge(top - oy, g_img_h_px, g_scr_h);
+	int x1 = clip_edge(right - ox, g_img_w_px, g_scr_w);
+	int y1 = clip_edge(bottom - oy, g_img_h_px, g_scr_h);
+	dx8_area screen = { x0 + g_px_off, y0 + g_py_off, x1 + g_px_off, y1 + g_py_off };
+	dx8_area native = { left, top, right, bottom };
+	xbox_dx8_draw_area(&screen, &native);
+}
+
+/* Expand a one-pixel PS1 line in native space, before scaling. A
+ * connected segment omits its last pixel to avoid blending a joint
+ * twice. Work stays bounded at two triangles even for long lines. */
+static void line_vertex(dx8_vert *v, float x, float y, unsigned long rgb)
+{
+	v->nx = x + g_off_x; v->ny = y + g_off_y;
+	v->x = precise_x(x); v->y = precise_y(y);
+	v->color = rgb;
+}
+
+static void draw_line(uint32_t a, uint32_t b, uint32_t ca, uint32_t cb, int last)
+{
+	int x = sext11(a), y = sext11(a >> 16);
+	int dx = sext11(b) - x, dy = sext11(b >> 16) - y;
+	int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+	int horizontal = ax >= ay;
+	int length = horizontal ? ax : ay;
+	int count = length + last;
+	float x0, y0, x1, y1, wx, wy;
+	unsigned long c0 = col(ca), c1 = col(cb);
+	dx8_vert q[6];
+	if (!count || ax > 1023 || ay > 511) return;
+	if (!length || ((!dx || !dy) && c0 == c1)) {
+		quad_rect(dx < 0 ? x - count + 1 : x, dy < 0 ? y - count + 1 : y,
+		          horizontal ? count : 1, horizontal ? 1 : count, c0);
+		return;
+	}
+	{
+		float stepx = (float)dx / length, stepy = (float)dy / length;
+		wx = horizontal ? 0.0f : 1.0f;
+		wy = horizontal ? 1.0f : 0.0f;
+		x0 = x + 0.5f - (stepx + wx) * 0.5f;
+		y0 = y + 0.5f - (stepy + wy) * 0.5f;
+		x1 = x0 + stepx * count;
+		y1 = y0 + stepy * count;
+	}
+	line_vertex(&q[0], x0, y0, c0);
+	line_vertex(&q[1], x1, y1, c1);
+	line_vertex(&q[2], x1 + wx, y1 + wy, c1);
+	q[3] = q[0]; q[4] = q[2];
+	line_vertex(&q[5], x0 + wx, y0 + wy, c0);
+	g_prim_count++; XP_INC(prims);
 	xbox_dx8_draw_tris(q, 2, g_cur_blend);
 }
 
@@ -972,16 +1938,13 @@ static void quad_rect(int x, int y, int w, int h, unsigned long argb)
  * globals; the display ORIGIN (g_ox/g_oy/g_disp_*) stays owned by the flip. Returns held h. */
 static int refresh_scale(int w, int h)
 {
-	static int stable_h;   /* shared by the cmd-list refresh and the flip */
-	int crop;
+	int crop, inset;
 	if (w <= 0 || h <= 0) return h;
-	/* hold h steady across small 480i/loader jitter (<=32px) so alternate frames fuse; a real
-	 * resolution change (>32px) re-baselines. (Same rule the flip used inline before.) */
-	{ int dh = h - stable_h; if (dh < 0) dh = -dh;
-	  if (stable_h == 0 || dh > 32) stable_h = h;
-	  h = stable_h; }
-	crop = h / OVERSCAN_CROP_DIV; if (crop * 2 >= h) crop = 0;
+	inset = inset_window(h, gpu.screen.y, gpu.screen.vres);
+	h = mode_height(h, inset);
+	crop = overscan_crop(h, inset);
 	if (h - 2 * crop <= 0) return h;   /* degenerate mode: leave scale as-is */
+	draw_area_valid = 0;
 	g_crop = crop;
 	g_img_w_px = xbox_dx8_img_w(); g_img_h_px = xbox_dx8_img_h();
 	g_px_off = xbox_dx8_img_x();   g_py_off = xbox_dx8_img_y();
@@ -990,14 +1953,65 @@ static int refresh_scale(int w, int h)
 	return h;
 }
 
-int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
-                         int *cycles_sum, int *cycles_last, int *last_cmd)
+/* The movie path unpacks CPU VRAM. During display blanking and RGB24
+ * playback, keep GP0(02) clears there too, including letterbox rows
+ * that will never receive a decoded slice. Leave ordinary 3D frame
+ * clears on the GPU. The transfer ignores the polygon drawing area. */
+static void video_fill(int x, int y, int w, int h, uint32_t color)
+{
+	int row, col;
+	unsigned short value = (unsigned short)(((color >> 3) & 31) |
+	                       ((color >> 6) & 0x3e0) | ((color >> 9) & 0x7c00));
+	x &= 0x3f0;
+	y &= 511;
+	w = ((w & 1023) + 15) & ~15;
+	h &= 511;
+	if (!gpu.vram || !w || !h) return;
+	for (row = 0; row < h; row++) {
+		unsigned short *line = gpu.vram + ((y + row) & 511) * 1024;
+		if (!value && x + w <= 1024) memset(line + x, 0, w * 2);
+		else for (col = 0; col < w; col++) line[(x + col) & 1023] = value;
+	}
+	/* A wrapped axis spans both edges. Conservatively invalidate that
+	 * axis in full without queuing a second GPU upload. */
+	if (x + w > 1024) { x = 0; w = 1024; }
+	if (y + h > 512) { y = 0; h = 512; }
+	invalidate_saved_rect(x, y, w, h);
+	invalidate_texture_pages(x, y, w, h);
+}
+
+/* GP0(02) rounds X down, rounds width up and masks height to
+ * nine bits. Require an actual erase of every displayed row. */
+static int covers_scanout(int x, int y, int w, int h)
+{
+	x &= 0x3f0;
+	y &= 511;
+	w = ((w & 1023) + 15) & ~15;
+	h &= 511;
+	return x <= g_disp_x && y <= g_disp_y && x + w >= g_disp_x + g_disp_w &&
+	       y + h >= g_disp_y + g_disp_h;
+}
+
+static int render_packets(uint32_t *list, int list_len, uint32_t *ex_regs,
+                          int *last_cmd, uint32_t *const *more, int remaining)
 {
 	uint32_t *p = list, *end = list + list_len;
+	int area_dirty = 1;
 	uint32_t cmd = 0, len, c;
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+	unsigned __int64 gp0_start;
+	int measure_gp0 = xp_recording;
+#else
 	LARGE_INTEGER _t0, _t1;
-	(void)cycles_sum; (void)cycles_last;
+#endif
+	XP_ADD(lists, remaining + 1);
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+	if (measure_gp0) XP_BEGIN(gp0);
+	gp0_start = gp0_stamp();
+#else
+	XP_BEGIN(gp0);
 	QueryPerformanceCounter(&_t0);
+#endif
 
 	/* Refresh the scale from THIS frame's live mode BEFORE any draw, so geometry/fills/blit on
 	 * a mode-change frame don't use the previous mode's scale (Test Drive loader 640->320).
@@ -1013,10 +2027,14 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #endif
 		int dh = (int)gpu.screen.h - g_flip_mode_h; if (dh < 0) dh = -dh;
 		int mode_changed = (g_flip_mode_w < 0) || (gpu.screen.w != g_flip_mode_w) || (dh > 32);
+		if (dh && !mode_changed)
+			mode_changed = g_flip_inset || inset_window(gpu.screen.h, gpu.screen.y, gpu.screen.vres);
 		g_scale_refreshed = (on && mode_changed) ? 1 : 0;   /* also selects the blit's origin below */
 		if (g_scale_refreshed) refresh_scale(gpu.screen.w, gpu.screen.h);
+		refresh_geo_base(ex_regs);
 	}
 
+next_packet:
 	for (; p < end; p += 1 + len) {
 		c = p[0];
 		cmd = c >> 24;
@@ -1025,7 +2043,28 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 
 		/* default semi-transparency from ABE bit + current texpage ST mode;
 		 * textured polys override below with their own texpage word. */
-		g_cur_blend = blend_of(c, g_texpage);
+		g_cur_blend = blend_of(c, ex_regs[1]);
+		if (xbox_gpu_mask_mode || (ex_regs[6] & 3))
+			xbox_gpu_mask_mode = DX8_MASK_ACTIVE | (ex_regs[6] & 3);
+		if ((row_copy.valid || page_upload.rows) && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80))) {
+			row_copy.valid = 0;
+			page_upload.rows = 0;
+		}
+		if (pending_count && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80)))
+			present_uploads(gpu.screen.src_x, gpu.screen.src_y, gpu.screen.w, gpu.screen.h);
+		if (area_dirty && cmd >= 0x20 && cmd < 0x80) {
+			/* E3/E4 may change without a new E5. List entry and E5
+			 * have already resolved the base for other runs. */
+			if (area_dirty == 2) refresh_geo_base(ex_regs);
+			if (g_clip_page >= 0) {
+				extern void xbox_dx8_set_draw_band(int);
+				xbox_dx8_set_draw_band(g_clip_page >= 128);
+			}
+			update_draw_area(ex_regs);
+			area_dirty = 0;
+		}
+		if (cmd == 0xe3 || cmd == 0xe4) area_dirty = 2;
+		if (cmd == 0xe5) area_dirty = 1;
 
 		switch (cmd) {
 		case 0x02: {  /* fill rect: color, xy, wh (raw VRAM coords) -> screen */
@@ -1035,6 +2074,12 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			if (g_feedlog) { printf("[feed] FILL raw=(%d,%d %dx%d) color=%06x disp=(%d,%d %dx%d)\n",
 			                        fx, fy, fw, fh, c & 0xffffff, g_disp_x, g_disp_y, g_disp_w, g_disp_h); fflush(stdout); }
 #endif
+			/* The erase may precede both the display disable and the
+			 * next mode change. Only pay for one CPU clear per upload. */
+			int erase = uploaded_display && covers_scanout(fx, fy, fw, fh);
+			if (erase || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
+				video_fill(fx, fy, fw, fh, c);
+			if (erase) uploaded_display = 0;
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
 			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
 			/* Route the clear to the band the FILL itself targets (from fy), not a stale
@@ -1047,7 +2092,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			  xbox_dx8_set_draw_band(fdby >= 128 ? 1 : 0);
 			  xbox_dx8_clear_rect((fx - fdbx) * g_img_w_px / g_scr_w + g_px_off,
 			                      (fy - fdby - g_crop) * g_img_h_px / g_scr_h + g_py_off,
-			                      fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c)); }
+			                      fw * g_img_w_px / g_scr_w, fh * g_img_h_px / g_scr_h, col(c) & 0xffffffu); }
 		} break;
 
 		/* flat poly (3pt). textured (0x24-0x27) drawn flat for now. */
@@ -1057,8 +2102,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x24: case 0x25: case 0x26: case 0x27: {  /* textured 3pt */
 			int tex = get_texture(p[4] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[4] >> 16);
-			g_texpage = (p[4] >> 16) & 0xffff;   /* HW: textured-poly texpage attr updates the GP0 texpage reg -> following sprites inherit it (Driver 2 sets tile pages via off-screen tex tris) */
-			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]),
+			polygon_page(ex_regs, p[4] >> 16);
+			tri_tex(tex, cmd, c, p[1], UVU(p[2]), UVV(p[2]),
 			             c, p[3], UVU(p[4]), UVV(p[4]),
 			             c, p[5], UVU(p[6]), UVV(p[6]),
 			             pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
@@ -1070,11 +2115,12 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 		case 0x2c: case 0x2d: case 0x2e: case 0x2f: {  /* textured quad */
 			int tex = get_texture(p[4] >> 16, p[2] >> 16);
+			int inset = palette_edge(p);
 			g_cur_blend = blend_of(c, p[4] >> 16);
-			g_texpage = (p[4] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
-			tri_tex(tex, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]),
+			polygon_page(ex_regs, p[4] >> 16);
+			tri_tex(tex, cmd, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset,
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
-			tri_tex(tex, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]), c, p[7], UVU(p[8]), UVV(p[8]),
+			tri_tex(tex, cmd, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset, c, p[7], UVU(p[8]), UVV(p[8]) - inset,
 			        pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]), pgxp_addr_of(&p[7]));
 		} break;
 
@@ -1085,8 +2131,8 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x34: case 0x35: case 0x36: case 0x37: {  /* gouraud-textured 3pt */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
-			g_texpage = (p[5] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
-			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+			polygon_page(ex_regs, p[5] >> 16);
+			tri_tex(tex, cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
 		} break;
 		/* gouraud quad (4pt): c0,v0,c1,v1,c2,v2,c3,v3 */
@@ -1097,34 +2143,44 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		case 0x3c: case 0x3d: case 0x3e: case 0x3f: {  /* gouraud-textured quad */
 			int tex = get_texture(p[5] >> 16, p[2] >> 16);
 			g_cur_blend = blend_of(c, p[5] >> 16);
-			g_texpage = (p[5] >> 16) & 0xffff;   /* HW: texpage attr updates GP0 texpage reg */
-			tri_tex(tex, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+			polygon_page(ex_regs, p[5] >> 16);
+			tri_tex(tex, cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
 			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
-			tri_tex(tex, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
+			tri_tex(tex, cmd, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
 			        pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]), pgxp_addr_of(&p[10]));
 		} break;
 
-		/* polylines (0x48-0x4f mono, 0x58-0x5f gouraud): VARIABLE length, ended by
-		 * a 0x50005000 vertex. We don't draw lines, but we MUST advance the correct
-		 * length or the rest of the GP0 stream desyncs -> garbage coords (exploding
-		 * meshes). Ape Escape uses these; Spyro doesn't, which is why only it broke. */
+		/* Lines and polylines. Verify a whole variable-length packet
+		 * before submitting any segment, including across DMA splits. */
+		case 0x40: case 0x41: case 0x42: case 0x43:
+		case 0x44: case 0x45: case 0x46: case 0x47:
+			draw_line(p[1], p[2], c, c, 1);
+			break;
+		case 0x50: case 0x51: case 0x52: case 0x53:
+		case 0x54: case 0x55: case 0x56: case 0x57:
+			draw_line(p[1], p[3], c, p[2], 1);
+			break;
 		case 0x48: case 0x49: case 0x4a: case 0x4b:
 		case 0x4c: case 0x4d: case 0x4e: case 0x4f: {
 			int nv;
 			for (nv = 2; ; nv++) {
-				if (p + nv + 1 >= end) { cmd = -1; goto done; }
+				if (nv + 1 >= end - p) { cmd = -1; goto done; }
 				if ((p[nv + 1] & 0xf000f000) == 0x50005000) break;
 			}
 			len += (nv - 2);
+			for (int j = 1; j < nv; j++)
+				draw_line(p[j], p[j + 1], c, c, j + 1 == nv);
 		} break;
 		case 0x58: case 0x59: case 0x5a: case 0x5b:
 		case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
 			int nv;
 			for (nv = 2; ; nv++) {
-				if (p + nv * 2 >= end) { cmd = -1; goto done; }
+				if (nv * 2 >= end - p) { cmd = -1; goto done; }
 				if ((p[nv * 2] & 0xf000f000) == 0x50005000) break;
 			}
 			len += (nv - 2) * 2;
+			for (int j = 1; j < nv; j++)
+				draw_line(p[2*j - 1], p[2*j + 1], p[2*j - 2], p[2*j], j + 1 == nv);
 		} break;
 
 		/* mono rectangles (flat color) */
@@ -1142,34 +2198,35 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 			break;
 		/* textured rectangles: pos p[1], clut+uv p[2], (size p[3] if variable) */
 		case 0x64: case 0x65: case 0x66: case 0x67:  /* variable */
-			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			sprite_packet(ex_regs[1] & 0x1ffu, p[2] >> 16, c, sext11(p[1]), sext11(p[1] >> 16),
 			           p[3] & 0xffff, (p[3] >> 16) & 0xffff, UVU(p[2]), UVV(p[2]));
 			break;
 		case 0x6c: case 0x6d: case 0x6e: case 0x6f:  /* 1x1 */
-			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			sprite_packet(ex_regs[1] & 0x1ffu, p[2] >> 16, c, sext11(p[1]), sext11(p[1] >> 16),
 			           1, 1, UVU(p[2]), UVV(p[2]));
 			break;
 		case 0x74: case 0x75: case 0x76: case 0x77:  /* 8x8 */
-			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			sprite_packet(ex_regs[1] & 0x1ffu, p[2] >> 16, c, sext11(p[1]), sext11(p[1] >> 16),
 			           8, 8, UVU(p[2]), UVV(p[2]));
 			break;
 		case 0x7c: case 0x7d: case 0x7e: case 0x7f:  /* 16x16 */
-			sprite_tex(get_texture(g_texpage, p[2] >> 16), c, sext11(p[1]), sext11(p[1] >> 16),
+			sprite_packet(ex_regs[1] & 0x1ffu, p[2] >> 16, c, sext11(p[1]), sext11(p[1] >> 16),
 			           16, 16, UVU(p[2]), UVV(p[2]));
 			break;
 
 		case 0xe5:  /* drawing offset (signed 11-bit x, y) */
 			g_off_x = sext11(c);
 			g_off_y = sext11(c >> 11);
+			refresh_geo_base(ex_regs);
 			ex_regs[5] = c;
 			/* route subsequent draws to the RT for the VRAM buffer they target (the draw
 			 * band = the buffer base vy() uses) so the back buffer builds independently of
 			 * the displayed front -> double-buffered games stop strobing. (Shared PC + NV2A.) */
 			{ extern void xbox_dx8_set_draw_band(int);
-			  xbox_dx8_set_draw_band(disp_base_of(g_base_y, g_nbase_y, g_off_y) >= 128 ? 1 : 0); }
+			  int by = g_clip_page >= 0 ? g_clip_page : disp_base_of(g_base_y, g_nbase_y, g_off_y);
+			  xbox_dx8_set_draw_band(by >= 128); }
 			break;
 		case 0xe1:  /* texpage (used by textured sprites) */
-			g_texpage = c & 0xffff;
 			ex_regs[1] = c;
 			break;
 		case 0xe3:  /* drawing-area top-left: X bits 0-9, Y bits 10-18. This is the
@@ -1190,7 +2247,7 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 #endif
 			break;
 		case 0xe4: case 0xe6:
-			ex_regs[(c >> 24) & 7] = c;   /* draw-area clip / mask-bit = later phases */
+			ex_regs[(c >> 24) & 7] = c;   /* E4 ends the drawing area. E6 is mask state. */
 			break;
 
 		default:
@@ -1211,10 +2268,50 @@ int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
 		}
 	}
 done:
+	XP_ADD(words, p - list);
+	/* Only GPUdmaChain supplies more packets. They are complete polygons
+	 * with stable screen mode, area and offset. The loop still processes
+	 * each texture page, blend mode, mask and vertex in submission order. */
+	if (remaining) {
+		--remaining;
+		list = p = *more++;
+		end = list + 1 + cmd_lengths[*list >> 24];
+		/* A mode switch before the next flip reapplies scale and
+		 * clipping at every list boundary, even for identical polygons. */
+		if (g_scale_refreshed) {
+			refresh_scale(gpu.screen.w, gpu.screen.h);
+			refresh_geo_base(ex_regs);
+			area_dirty = 1;
+		}
+		goto next_packet;
+	}
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+	gp0_cycles += gp0_stamp() - gp0_start;
+#else
 	QueryPerformanceCounter(&_t1);
 	g_rtime += _t1.QuadPart - _t0.QuadPart;   /* accumulate renderer CPU ticks this frame */
+#endif
 	*last_cmd = cmd;
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+	if (measure_gp0) XP_END(gp0);
+#else
+	XP_END(gp0);
+#endif
 	return p - list;
+}
+
+int renderer_do_cmd_list(uint32_t *list, int list_len, uint32_t *ex_regs,
+                         int *cycles_sum, int *cycles_last, int *last_cmd)
+{
+	(void)cycles_sum; (void)cycles_last;
+	return render_packets(list, list_len, ex_regs, last_cmd, NULL, 0);
+}
+
+void renderer_do_polygons(uint32_t *const *packets, int count, uint32_t *ex_regs)
+{
+	int last_cmd;
+	render_packets(packets[0], 1 + cmd_lengths[*packets[0] >> 24], ex_regs,
+	               &last_cmd, packets + 1, count - 1);
 }
 
 /* --------------------------------- vout --------------------------------- */
@@ -1243,21 +2340,11 @@ void vout_set_config(const struct rearmed_cbs *cbs) { (void)cbs; }
  * 16-bit BGR555 words (the whole renderer is 16bpp) -- that was why RGB24 frames were skipped (black
  * FMVs). Here we unpack the displayed region byte-wise into A1R5G5B5 so the existing 2D blit can show
  * it. src_x is a VRAM word coord -> byte start = src_x*2; each VRAM row is 1024 words = 2048 bytes. */
-static unsigned short g_fmv24[1024 * 512];   /* one FMV frame, A1R5G5B5 */
-static void fmv24_unpack(const struct psx_gpu *g, int src_x, int src_y, int w, int h)
-{
-	const unsigned char *vram8 = (const unsigned char *)g->vram;
-	int px, py;
-	if (!vram8) return;
-	for (py = 0; py < h; py++) {
-		const unsigned char *s = vram8 + ((src_y + py) & 511) * 2048 + src_x * 2;
-		unsigned short *d = g_fmv24 + py * w;
-		for (px = 0; px < w; px++) {
-			unsigned R = s[px * 3 + 0], G = s[px * 3 + 1], B = s[px * 3 + 2];   /* PS1 24-bit: R,G,B bytes */
-			d[px] = (unsigned short)(0x8000 | ((R >> 3) << 10) | ((G >> 3) << 5) | (B >> 3));   /* -> A1R5G5B5 */
-		}
-	}
-}
+#ifdef PC_DX8
+#include "xbox_fmv24.h"
+/* The desktop backend still accepts a linear, preconverted image. */
+static unsigned short g_fmv24[1024 * 512];
+#endif
 
 int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 {
@@ -1272,7 +2359,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	 *     screen 354 (h=256) vs 379 (h=240).
 	 * Hold h steady across small jitter (<=32px) so alternate frames map to the same
 	 * screen position and fuse into one image. A real resolution change (>32px) re-
-	 * baselines. Applies to ALL modes (a genuinely stable h is a no-op). Shared PC+Xbox.
+	 * baselines. Centered progressive windows that already omit overscan also re-baseline.
 	 * (The hold now lives in refresh_scale, called below + at cmd-list start, one shared state.) */
 #ifdef PC_DX8
 	/* DIAG: confirm the F-key poll runs (vout_update reached) and whether GetAsyncKeyState sees
@@ -1333,6 +2420,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 
 	/* present every call: the persistent framebuffer (CopyRects save/restore in the
 	 * backend) keeps stale double-buffer flips from showing black. */
+	row_copy.valid = 0;
 	prims = g_prim_count; g_prim_count = 0;   /* poly load for the frame being presented */
 	/* scale globals + stable_h hold (shared with the cmd-list refresh so both agree). */
 	h = refresh_scale(w, h);
@@ -1344,7 +2432,10 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	g_flip_scr_w = g_scr_w; g_flip_scr_h = g_scr_h; g_flip_crop = crop;
 	/* record the raw mode this flip committed -> the cmd-list refresh compares against it. */
 	g_flip_mode_w = w; g_flip_mode_h = gpu->screen.h;
+	g_flip_inset = inset_window(gpu->screen.h, gpu->screen.y, gpu->screen.vres);
 	/* publish the display area (renderer_update_caches uses it to detect 2D writes) */
+	if (pending_count) present_uploads(src_x, src_y, w, h);
+	observe_page(src_x, src_y, w, h, is_fmv);
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
 	disp_base_add(g_base_y, &g_nbase_y, src_y);
@@ -1381,6 +2472,18 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		int gpu_pct = 0;
 		if (g_qpf == 0) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpf = f.QuadPart; }
 		QueryPerformanceCounter(&now);
+#if defined(PSX_PROFILE) && !defined(PC_DX8)
+		{
+			unsigned __int64 stop = gp0_stamp();
+			if (gp0_last && stop > gp0_last && now.QuadPart > g_frame_t0) {
+				unsigned __int64 span = stop - gp0_last;
+				double share = gp0_cycles < span ? (double)gp0_cycles / (double)span : 1.0;
+				g_rtime = (LONGLONG)(share * (now.QuadPart - g_frame_t0));
+			}
+			gp0_last = stop;
+			gp0_cycles = 0;
+		}
+#endif
 		if (g_frame_t0 != 0) {
 			LONGLONG frame = now.QuadPart - g_frame_t0;
 			if (frame > 0) gpu_pct = (int)((g_rtime * 100) / frame);
@@ -1436,22 +2539,26 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 #endif
 	g_tex_draws = g_tc_hit = g_tc_miss = g_upl_count = g_pal_miss = g_pal_binds = 0;
 	g_frame_lru0 = g_lru_clock;   /* next frame's palettes get lru > this -> in-frame eviction guard */
+#ifdef PC_DX8
 	/* 24-bit FMV: unpack the displayed RGB24 region and hand it to the backend to present as a
 	 * fullscreen image, BYPASSING the band double-buffer (FMVs are pure framebuffer; the band
 	 * present would show the wrong/empty band -> black). Registered before present; present draws
 	 * it straight to the backbuffer. w is the pixel width; 24-bit data is w*3 bytes/line. */
 	if (is_fmv) {
-		/* 24-bit displays 2/3 as many pixels as gpulib's 15-bit width (each pixel is 1.5 VRAM
-		 * words), so the true pixel width = w*2/3. Reading the full w over-reads into the live
-		 * MDEC-decode region -> flickering garbage strip on the right. */
-		int fw = w * 2 / 3, fh = h;
+		/* gpulib derives screen.w from display clocks and the dot divisor.
+		 * It is already a pixel count. Only src_x is measured in words. */
+		int fw = w, fh = h;
 		if (fw > 1024) fw = 1024;
 		if (fh > 512)  fh = 512;
-		fmv24_unpack(gpu, src_x, src_y, fw, fh);
+		fmv24_unpack(gpu->vram, src_x, src_y, fw, fh, g_fmv24, fw * 2);
 		{ extern void xbox_dx8_set_fmv(const unsigned short *, int, int);
 		  xbox_dx8_set_fmv(g_fmv24, fw, fh); }
 	}
 	xbox_dx8_present(src_x, src_y, w, h);   /* present this frame, open the next */
+#else
+	/* CPU VRAM stays stable through the synchronous presentation call. */
+	xbox_dx8_present_vram(src_x, src_y, w, h, is_fmv ? gpu->vram : NULL);
+#endif
 	return 1;
 }
 
@@ -1465,3 +2572,5 @@ long GPUopen(unsigned long *disp, char *cap, char *cfg)
 	return 0;
 }
 long GPUclose(void) { return 0; }
+
+int xbox_single_scanout(void) { return sole_scanout(); }

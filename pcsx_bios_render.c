@@ -13,6 +13,7 @@
  * psxReset()'s non-HLE tail by hand (psxMemReset does the essential RAM/LUT
  * setup; we just skip its broken fopen path and force Config.HLE = 0).
  */
+#include "xbox/xbox_profile.h"
 #include <xtl.h>
 #include <string.h>
 #include <stddef.h>
@@ -24,6 +25,7 @@
 #include "psxbios.h"
 #include "plugins.h"     /* padReset */
 #include "misc.h"        /* CheckCdrom, LoadCdrom (HLE fast-boot) */
+#include "xbox_pace.h"
 #include "xbox_gui_settings.h"  /* g_gui_settings (front-end choices) */
 #include "xbox_paths.h"         /* g_path_bios */
 #include "xbox_pgxp.h"          /* pgxp_set_mode (anti-wobble) */
@@ -153,6 +155,10 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 	/* front-end overrides (System category): CPU core, region, fast-boot */
 	if (g_gui_settings.valid) {
 		Config.Cpu = g_gui_settings.cpu_interp ? CPU_INTERPRETER : CPU_DYNAREC;
+		Config.cycle_multiplier = xbox_cycle_cost(g_gui_settings.cpu_interp, g_gui_settings.cpu_speed);
+#ifdef XP_GENERAL
+		if (Config.cycle_multiplier != 100 && xp_run_mode == 2) xp_run_mode = 1;
+#endif
 		if (g_gui_settings.region == 2) {            /* PAL */
 			Config.PsxType = PSX_TYPE_PAL; Config.PsxRegion = PSX_REGION_EU;
 		} else if (g_gui_settings.region == 1) {     /* NTSC-J */
@@ -166,11 +172,11 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 		/* audio enables (Config.Xa / Config.Cdda are "disable" flags -> invert) */
 		Config.Xa   = g_gui_settings.xa_audio ? 0 : 1;
 		Config.Cdda = g_gui_settings.cd_audio ? 0 : 1;
-		/* Xbox category: master clock + diag overlay */
+		/* Xbox master clock and Video debug display */
 		xbox_frametime_set_enabled(g_gui_settings.master_clock == 0);  /* 0 = wall-clock on */
-		xbox_dx8_overlay(g_gui_settings.diag_overlay);
+		xbox_dx8_overlay(xbox_debug_overlay_enabled());
 		/* Video category: PGXP anti-wobble. Set before the CPU runs (fresh JIT, no
-		 * blocks to flush yet). Memory/Full need the ~8MB address-keyed RAM shadow,
+		 * blocks to flush yet). Memory/Full need the 10 MiB address-keyed RAM shadow,
 		 * which a stock 64MB console has no headroom for -> downgrade to Geometry
 		 * there (128MB consoles keep the full address-matched depth). */
 		{
@@ -264,6 +270,24 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 		SysPrintf("real BIOS booting disc...\n");
 	}
 
+#ifdef PSX_PROFILE
+	/* Do not arm automatic boot capture or keep a hidden recorder running
+	 * when the debug controls are disabled. CPU shortcuts are independent. */
+	if (xbox_debug_overlay_enabled()) {
+		extern char CdromId[];
+		xp_cpu_percent = Config.cycle_multiplier == 80 ? 125 :
+		                 Config.cycle_multiplier == 67 ? 150 :
+		                 Config.cycle_multiplier == 60 ? 167 : 100;
+#ifdef XP_PROBE
+		xp_pgxp_requested = g_gui_settings.pgxp;
+		xp_pgxp_bytes = xbox_pgxp_bytes();
+#endif
+		xp_init(CdromId, Config.PsxType == PSX_TYPE_PAL, Config.Cpu == CPU_INTERPRETER,
+		        Config.HLE, g_gui_settings.master_clock, g_pgxp_mode,
+		        g_gui_settings.video_mode, g_gui_settings.aspect,
+		        g_gui_settings.hw_spu, xbox_dx8_ram_mb());
+	}
+#endif
 	psxRegs.stop = 0;
 	psxCpu->Execute(&psxRegs);
 	return 1;

@@ -10,6 +10,7 @@
  *
  * Also provides the frontend Set/GetIsoFile pair (the path to the .bin/.cue).
  */
+#include "xbox_profile.h"
 #include <string.h>
 
 #include "psxcommon.h"
@@ -82,12 +83,24 @@ int cdra_getStatus(struct CdrStat *stat)
 
 int cdra_readTrack(const unsigned char *time)
 {
-	return s_disc_open ? ISOreadTrack(time, NULL) : -1;
+	int result;
+	XP_INC(sectors);
+	XP_BEGIN(cd);
+	result = s_disc_open ? ISOreadTrack(time, NULL) : -1;
+	XP_END(cd);
+	if (result < 0) XP_INC(cd_errors);
+	return result;
 }
 
 int cdra_readCDDA(const unsigned char *time, void *buffer)
 {
-	return s_disc_open ? ISOreadCDDA(time, buffer) : -1;
+	int result;
+	XP_INC(cdda_reads);
+	XP_BEGIN(cd);
+	result = s_disc_open ? ISOreadCDDA(time, buffer) : -1;
+	XP_END(cd);
+	if (result < 0) XP_INC(cd_errors);
+	return result;
 }
 
 int cdra_readSub(const unsigned char *time, void *buffer)

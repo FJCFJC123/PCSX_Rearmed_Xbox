@@ -29,6 +29,8 @@
 
 #include <windows.h>
 #include <d3d9.h>
+#include <d3dcompiler.h>
+#pragma comment(lib, "d3dcompiler.lib")
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +138,8 @@ static void clear_pillarbox_bars(void)
 #define TEX_POOL_N 256
 static IDirect3DTexture9 *g_texpool[TEX_POOL_N];
 static int g_texpool_n;
+static IDirect3DTexture9 *g_strip_tex;
+static IDirect3DSurface9 *g_row_stage;
 static IDirect3DTexture9 *g_vram_tex;   /* 1024x512 X1R5G5B5 = 1MB, VRAM background */
 
 /* ---- hybrid VRAM-RT (Phase 1) ---------------------------------------------
@@ -218,14 +222,18 @@ static int g_rtcmdn;
 static unsigned short g_rt_upbuf[RT_UPBUF];
 static int g_rt_upn;
 
+#include "xbox_draw_area.h"
+#include "xbox_feedback.h"
+
 static void rt_push_cmd(int tex, int blend, int start, int count)
 {
 	if (g_rtcmdn > 0) {   /* merge contiguous same-state geometry runs */
 		int k = g_rtcmdn - 1;
 		if (g_rtcmd[k].type == 0 && g_rtcmd[k].tex == tex && g_rtcmd[k].blend == blend &&
-		    g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
+		    same_area(k) && g_rtcmd[k].start + g_rtcmd[k].count == start) { g_rtcmd[k].count += count; return; }
 	}
 	if (g_rtcmdn < RT_CMD) {
+		remember_area(g_rtcmdn);
 		g_rtcmd[g_rtcmdn].type = 0;
 		g_rtcmd[g_rtcmdn].start = start; g_rtcmd[g_rtcmdn].count = count;
 		g_rtcmd[g_rtcmdn].tex = tex; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
@@ -344,6 +352,11 @@ static void apply_blend(int b)
 		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
 		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
 		break;
+	case DX8_MASK_ADD:  /* B + (1 - mask) * F. A successful write sets the mask. */
+		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_INVDESTALPHA);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		break;
 	case 2:  /* B + F (additive) */
 		g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 		g_dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
@@ -363,14 +376,41 @@ static void apply_blend(int b)
 	}
 }
 
+/* PC equivalent of the NV2A zero-texel kill for opaque and averaged feedback.
+ * The persistent X1R5G5B5 target stores RGB without a coverage bit. */
+static IDirect3DPixelShader9 *feedback_key;
+static void create_feedback_key(void)
+{
+	static const char source[] =
+		"sampler2D s:register(s0);"
+		"float4 main(float2 uv:TEXCOORD0,float4 color:COLOR0):COLOR0 {"
+		" float3 rgb=tex2D(s,uv).rgb;"
+		" clip(dot(rgb,float3(1,1,1)) - 0.001);"
+		" return float4(2*rgb*color.rgb,1); }";
+	ID3DBlob *code = NULL;
+	if (feedback_key) return;
+	if (SUCCEEDED(D3DCompile(source, sizeof(source)-1, NULL, NULL, NULL,
+	                         "main", "ps_2_0", 0, 0, &code, NULL))) {
+		g_dev->CreatePixelShader((const DWORD *)code->GetBufferPointer(), &feedback_key);
+		code->Release();
+	}
+}
+
 /* emit the queued batch as ONE DrawPrimitiveUP, applying the mode states once */
 static void flush_batch(void)
 {
 	int mode = g_bmode;
 	int base = g_batch_start, n = g_bn - g_batch_start;
 	if (n <= 0) { g_bmode = -1; return; }
+	/* An offscreen draw can still be needed by the native replay. */
+	if (area_empty(screen_area)) { g_batch_start = g_bn; g_bmode = -1; return; }
+	AreaState clip;
+	/* Presentation already clears the bars around the entire image. */
+	if (screen_area.left > g_img_x || screen_area.top > g_img_y ||
+	    screen_area.right < g_img_x + g_img_w || screen_area.bottom < g_img_y + g_img_h)
+		clip.set(screen_area, g_fb_w, g_fb_h);
 	g_flush_count++;
-	apply_blend(g_bblend);
+	apply_blend(g_bblend == DX8_MASK_CLEAR ? 0 : g_bblend);
 	if (mode != g_applied_mode) {
 		if (mode == 0) {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);   /* -> diffuse */
@@ -379,19 +419,32 @@ static void flush_batch(void)
 		} else {
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X); /* texel*diffuse*2 */
 			/* mode 1 = uploaded texture (skip transparent texel 0); mode 2 = framebuffer
-			 * feedback from the VRAM-RT -> copy the whole region (no alpha test). */
+			 * feedback uses the zero-texel shader instead of texture alpha. */
 			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, mode == 2 ? FALSE : TRUE);
 			g_dev->SetFVF(FVF_TEX);
 		}
 		g_applied_mode = mode;
+	}
+	/* Keep the usual zero-texel discard, but leave mask=0 in the target
+	 * for visible solid texels. Both the P8 and expanded paths use 0/1 alpha. */
+	if (g_bblend == DX8_MASK_CLEAR) {
+		g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE | D3DTA_COMPLEMENT);
+		g_dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_EQUAL);
 	}
 	if (mode == 0) {
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_bflat + base, sizeof(DXV));
 	} else {                                     /* 1 = 16bpp cache texture, 2 = VRAM-RT feedback */
 		IDirect3DTexture9 *t = (mode == 2) ? g_vram_rt : g_texpool[g_bslot];
 		if (t != g_applied_tex) { g_dev->SetTexture(0, t); g_applied_tex = t; }
+		if (mode == 2 && g_bblend <= 1 && feedback_key) g_dev->SetPixelShader(feedback_key);
 		g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, n / 3, g_btex + base, sizeof(DXVT));
+		if (mode == 2 && g_bblend <= 1 && feedback_key) g_dev->SetPixelShader(NULL);
 	}
+	if (g_bblend == DX8_MASK_CLEAR) {
+		g_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+		g_dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+	}
+	clip.reset();
 	g_batch_start = g_bn; g_bmode = -1;
 }
 
@@ -477,9 +530,9 @@ static void ensure_dbuf(void)
 	for (i = 0; i < 2; i++) {
 		if (g_dbuf_surf[i]) { g_dbuf_surf[i]->Release(); g_dbuf_surf[i] = 0; }
 		if (g_dbuf[i])      { g_dbuf[i]->Release();      g_dbuf[i] = 0; }
-		if (FAILED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
+		if (FAILED(g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
 		                                D3DPOOL_DEFAULT, &g_dbuf[i], NULL)))
-			g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+			g_dev->CreateTexture(g_fb_w, g_fb_h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
 			                     D3DPOOL_DEFAULT, &g_dbuf[i], NULL);
 		if (g_dbuf[i]) g_dbuf[i]->GetSurfaceLevel(0, &g_dbuf_surf[i]);
 	}
@@ -582,8 +635,11 @@ extern "C" void xbox_dx8_shutdown(void)
 	flush_batch();
 	for (i = 0; i < g_texpool_n; i++) if (g_texpool[i]) { g_texpool[i]->Release(); g_texpool[i] = 0; }
 	g_texpool_n = 0;
+	if (g_strip_tex) { g_strip_tex->Release(); g_strip_tex = 0; }
+	if (g_row_stage) { g_row_stage->Release(); g_row_stage = 0; }
 	if (g_vram_tex) { g_vram_tex->Release(); g_vram_tex = 0; }
 	if (g_vram_rt_surf) { g_vram_rt_surf->Release(); g_vram_rt_surf = 0; }
+	if (feedback_key) { feedback_key->Release(); feedback_key = 0; }
 	if (g_vram_rt) { g_vram_rt->Release(); g_vram_rt = 0; }
 	if (g_copy_surf) { g_copy_surf->Release(); g_copy_surf = 0; }
 	if (g_copy_rt) { g_copy_rt->Release(); g_copy_rt = 0; }
@@ -598,18 +654,19 @@ extern "C" void xbox_dx8_shutdown(void)
 
 extern "C" void xbox_dx8_draw_tris(const dx8_vert *v, int ntris, int blend)
 {
+	int batch = dx8_flat_batch(blend);
 	int i, nv = ntris * 3, start;
 	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 	if (!g_dev || !g_scene || ntris <= 0) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
-	if (g_bmode != 0 || g_bblend != blend) flush_batch();
+	if (g_bmode != 0 || g_bblend != batch) flush_batch();
 	if (g_bn + nv > BATCH_VTX) return;   /* whole-frame buffer full (never in practice) */
-	g_bmode = 0; g_bblend = blend;
+	g_bmode = 0; g_bblend = batch;
 	start = g_bn;
 	for (i = 0; i < nv; i++) {
 		DXV *o = &g_bflat[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->color = v[i].color;
+		o->color = (xbox_gpu_mask_mode & 1) ? v[i].color : (v[i].color & 0xffffffu);
 		o->nx = v[i].nx; o->ny = v[i].ny; o->nz = 0.0f;   /* native VRAM pos for the RT replay */
 		if (v[i].nx < minx) minx = v[i].nx; if (v[i].nx > maxx) maxx = v[i].nx;
 		if (v[i].ny < miny) miny = v[i].ny; if (v[i].ny > maxy) maxy = v[i].ny;
@@ -644,6 +701,7 @@ static void create_tex_pool(void)
 		g_dev->CreateTexture(1024, 512, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
 		                     D3DPOOL_DEFAULT, &g_vram_rt, NULL);
 	if (g_vram_rt) g_vram_rt->GetSurfaceLevel(0, &g_vram_rt_surf);
+	create_feedback_key();
 	if (g_vram_rt_surf) {   /* init the persistent RT to black (it is never blanket-cleared after this) */
 		IDirect3DSurface9 *bb = NULL;
 		if (SUCCEEDED(g_dev->GetRenderTarget(0, &bb))) {
@@ -697,45 +755,66 @@ extern "C" void xbox_dx8_rt_copy(int sx, int sy, int dx, int dy, int w, int h)
 
 /* upload a VRAM sub-rect (already A1R5G5B5) and draw it onto the backbuffer at
  * screen rect [dx,dy,dw,dh]. Used by the glue's unified-feed path for 2D images. */
-extern "C" void xbox_dx8_blit_vram_rect(const unsigned short *src, int sw, int sh,
-                                        int dx, int dy, int dw, int dh)
+static int blit_pixels(IDirect3DTexture9 *tex, const void *src, int bytes, int sw, int sh,
+                       int dx, int dy, int dw, int dh)
 {
 	D3DLOCKED_RECT lr;
 	int y, i;
 	DXVT q[6];
 	float fx0, fy0, fx1, fy1;
-	if (!g_dev || !g_scene || !g_vram_tex) return;
-	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+	if (!g_dev || !g_scene || !tex) return 0;
+	if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return 0;
 	if (sw > 1024) sw = 1024;
 	if (sh > 512)  sh = 512;
 	flush_batch();   /* preserve ordering: pending geometry draws before this blit */
-	if (SUCCEEDED(g_vram_tex->LockRect(0, &lr, NULL, 0))) {
-		for (y = 0; y < sh; y++)
-			memcpy((char *)lr.pBits + y * lr.Pitch, src + y * sw, sw * 2);
-		g_vram_tex->UnlockRect(0);
-	}
+	if (FAILED(tex->LockRect(0, &lr, NULL, 0))) return 0;
+	for (y = 0; y < sh; y++)
+		memcpy((char *)lr.pBits + y * lr.Pitch, (const char *)src + y * sw * bytes, sw * bytes);
+	tex->UnlockRect(0);
 	fx0 = (float)dx; fy0 = (float)dy; fx1 = (float)(dx + dw); fy1 = (float)(dy + dh);
+	/* D3D9 pixel centers are at integer positions. A 1:1 restore
+	 * must sample inside the texels, never on their shared boundaries. */
+	if (sw == dw && sh == dh) {
+		fx0 -= 0.5f; fy0 -= 0.5f; fx1 -= 0.5f; fy1 -= 0.5f;
+	}
 	/* normalized UVs (plain non-tiled texture on D3D9) */
 	q[0].x = fx0; q[0].y = fy0; q[0].u = 0;                  q[0].v = 0;
 	q[1].x = fx1; q[1].y = fy0; q[1].u = (float)sw / 1024.f; q[1].v = 0;
-	q[2].x = fx1; q[2].y = fy1; q[2].u = (float)sw / 1024.f; q[2].v = (float)sh / 512.f;
+	q[2].x = fx1; q[2].y = fy1; q[2].u = (float)sw / 1024.f; q[2].v = (float)sh / (bytes == 4 ? (float)DX8_STRIP_ROWS : 512.f);
 	q[3] = q[0];  q[4] = q[2];
-	q[5].x = fx0; q[5].y = fy1; q[5].u = 0;                  q[5].v = (float)sh / 512.f;
+	q[5].x = fx0; q[5].y = fy1; q[5].u = 0;                  q[5].v = (float)sh / (bytes == 4 ? (float)DX8_STRIP_ROWS : 512.f);
 	for (i = 0; i < 6; i++) { q[i].z = 0.0f; q[i].rhw = 1.0f; q[i].color = 0xffffffff; }
 	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
 	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
 	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-	g_dev->SetTexture(0, g_vram_tex);
+	g_dev->SetTexture(0, tex);
 	g_dev->SetFVF(FVF_TEX);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, q, sizeof(DXVT));
 	g_bmode = -1; g_bslot = -1; g_bblend = 0;
 	invalidate_state_cache();
+	return 1;
+}
+
+extern "C" void xbox_dx8_blit_vram_rect(const unsigned short *src, int sw, int sh,
+                                        int dx, int dy, int dw, int dh)
+{
+	blit_pixels(g_vram_tex, src, 2, sw, sh, dx, dy, dw, dh);
 }
 
 extern "C" void xbox_dx8_blit_vram_bg(const unsigned short *src, int w, int h)
 {
 	if (w <= 0 || h <= 0) return;
 	xbox_dx8_blit_vram_rect(src, w, h, g_img_x, g_img_y, g_img_w, g_img_h);
+}
+
+/* Optional 32 KiB strip, created only on the first matching restore. */
+extern "C" int xbox_dx8_restore_strip(const void *pixels, int w, int h, int x, int y)
+{
+	if (!g_dev || !g_scene || !pixels || w <= 0 || w > 1024 || h <= 0 || h > DX8_STRIP_ROWS)
+		return 0;
+	if (!g_strip_tex && FAILED(g_dev->CreateTexture(1024, DX8_STRIP_ROWS, 1, 0,
+	                          D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &g_strip_tex, NULL))) return 0;
+	return blit_pixels(g_strip_tex, pixels, 4, w, h, x, y, w, h);
 }
 
 /* DIAG: dump every populated 16bpp texture-pool slot (A1R5G5B5) to tex_NN.bmp so we
@@ -801,18 +880,19 @@ extern "C" void xbox_dx8_tex_update(int slot, const unsigned short *texels)
 
 extern "C" void xbox_dx8_draw_tris_tex(const dx8_tvert *v, int ntris, int slot, int blend)
 {
+	int batch = dx8_texture_batch(blend);
 	int i, nv = ntris * 3, start;
 	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 	if (!g_dev || !g_scene || ntris <= 0 || slot < 0 || slot >= g_texpool_n) return;
 	if (nv > BATCH_VTX) nv = BATCH_VTX;
-	if (g_bmode != 1 || g_bslot != slot || g_bblend != blend) flush_batch();
+	if (g_bmode != 1 || g_bslot != slot || g_bblend != batch) flush_batch();
 	if (g_bn + nv > BATCH_VTX) return;   /* whole-frame buffer full (never in practice) */
-	g_bmode = 1; g_bslot = slot; g_bblend = blend;
+	g_bmode = 1; g_bslot = slot; g_bblend = batch;
 	start = g_bn;
 	for (i = 0; i < nv; i++) {
 		DXVT *o = &g_btex[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
+		o->rhw = (v[i].w != 1.0f && v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;   /* PGXP depth -> perspective */
 		o->color = v[i].color;
 		/* The shared glue feeds the 16bpp path TEXEL UVs (0..255), correct for the
 		 * Xbox LIN_A1R5G5B5 format. Plain D3D9 textures sample NORMALIZED (0..1), so
@@ -845,7 +925,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 	for (i = 0; i < nv; i++) {
 		DXVT *o = &g_btex[g_bn++];
 		o->x = v[i].x; o->y = v[i].y; o->z = 0.0f;
-		o->rhw = (v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
+		o->rhw = (v[i].w != 1.0f && v[i].w > 0.0f) ? (1.0f / v[i].w) : 1.0f;
 		o->color = v[i].color;
 		o->u = v[i].u; o->v = v[i].v;   /* already RT-normalized -- do NOT divide by 256 */
 		o->nx = v[i].nx; o->ny = v[i].ny; o->nz = 0.0f;   /* native VRAM pos for the RT replay */
@@ -856,6 +936,7 @@ extern "C" void xbox_dx8_draw_tris_fb(const dx8_tvert *v, int ntris, int blend)
 	 * at the dest native coords (RT->RT via the rt_flush snapshot) so a later feedback
 	 * read of this region sees the composited result -- fixes loader feedback chains. */
 	if (g_rtcmdn < RT_CMD) {   /* g_btex[start..] IS the RT geometry (dest=native pos, UV=RT source) */
+		remember_area(g_rtcmdn);
 		g_rtcmd[g_rtcmdn].type = 4; g_rtcmd[g_rtcmdn].start = start;
 		g_rtcmd[g_rtcmdn].count = nv; g_rtcmd[g_rtcmdn].blend = blend; g_rtcmdn++;
 		rt_mark_dirty((int)minx, (int)miny, (int)maxx + 1, (int)maxy + 1);
@@ -1018,7 +1099,7 @@ static void set_rt_ortho(void)
 static void rt_flush(int replay_geom)
 {
 	IDirect3DSurface9 *bb = NULL;
-	int i, have_fb = 0;
+	int i;
 	if (!g_vram_rt_surf || g_rtcmdn == 0) { g_rtcmdn = 0; g_rt_upn = 0; return; }  /* nothing to mirror */
 	/* RTF gate: a frame with no VRAM read-back doesn't need the geometry replay (the expensive
 	 * 2nd full render). Still apply persistent fills/uploads (a later frame may read them); if
@@ -1031,15 +1112,33 @@ static void rt_flush(int replay_geom)
 	if (FAILED(g_dev->GetRenderTarget(0, &bb))) { g_rtcmdn = 0; g_rt_upn = 0; return; }
 	/* feedback write-back samples a SNAPSHOT of the RT (can't sample + render the same
 	 * surface). Take it now, while the RT isn't the active target. */
-	for (i = 0; i < g_rtcmdn; i++) if (g_rtcmd[i].type == 4) { have_fb = 1; break; }
-	if (have_fb && g_copy_surf) g_dev->StretchRect(g_vram_rt_surf, NULL, g_copy_surf, NULL, D3DTEXF_NONE);
+	if (g_copy_surf) {
+		FeedbackBounds fb;
+		for (i = 0; i < g_rtcmdn && !fb.full; ++i) if (g_rtcmd[i].type == 4) {
+			const DXVT *src = g_btex + g_rtcmd[i].start;
+			for (int j = 0; j < g_rtcmd[i].count; ++j)
+				fb.include(src[j].u * 1024.0f, src[j].v * 512.0f);
+		}
+		/* Only type 4 samples the snapshot. Keep its UVs unchanged, even
+		 * for disjoint sources. A failed region copy retries the full RT. */
+		if (fb.any) {
+			bool copied = false;
+			if (fb.partial()) {
+				RECT r = { fb.left, fb.top, fb.right, fb.bottom };
+				copied = SUCCEEDED(g_dev->StretchRect(g_vram_rt_surf, &r, g_copy_surf, &r, D3DTEXF_NONE));
+			}
+			if (!copied) g_dev->StretchRect(g_vram_rt_surf, NULL, g_copy_surf, NULL, D3DTEXF_NONE);
+		}
+	}
 	g_dev->SetRenderTarget(0, g_vram_rt_surf);
 	/* M3: NO per-frame clear -- the RT persists like real VRAM; the game's own
 	 * fill-rects (type 1 below) clear regions in command order. */
 	set_rt_ortho();
 	/* per-command vertex format: RT_FVF for the upload quads (type 2); g_rtdecl_* for the
 	 * UNIFIED geometry/feedback replay -- nx,ny,nz -> POSITION transformed by the RT ortho. */
+	AreaState clip;
 	for (i = 0; i < g_rtcmdn; i++) {
+		if (!clip.replay(i)) continue;
 		if (g_rtcmd[i].type == 1) {   /* fill: clear the VRAM rect (RT pixels == VRAM pixels) */
 			D3DRECT r;
 			int x0 = g_rtcmd[i].fx, y0 = g_rtcmd[i].fy;
@@ -1078,12 +1177,16 @@ static void rt_flush(int replay_geom)
 			g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
 			g_dev->SetTexture(0, g_copy_rt);
 			g_dev->SetVertexDeclaration(g_rtdecl_tex);   /* unified: g_btex native pos -> POSITION */
+			if (g_rtcmd[i].blend <= 1 && feedback_key) g_dev->SetPixelShader(feedback_key);
 			g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_rtcmd[i].count / 3, g_btex + g_rtcmd[i].start, sizeof(DXVT));
+			if (g_rtcmd[i].blend <= 1 && feedback_key) g_dev->SetPixelShader(NULL);
 		} else {                      /* geometry */
 			int tex = g_rtcmd[i].tex;
 			if (!replay_geom) continue;   /* RTF gate: skip the geometry replay on non-feedback frames */
 			apply_blend(g_rtcmd[i].blend);
-			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);   /* skip transparent texels */
+			/* Flat vertex alpha carries a display mask, never texel coverage.
+			 * Replay flat geometry unconditionally, just like the Xbox backend. */
+			g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, tex < 0 ? FALSE : TRUE);
 			if (tex < 0) {   /* flat: g_bflat native pos -> POSITION */
 				g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE); g_dev->SetTexture(0, NULL);
 				g_dev->SetVertexDeclaration(g_rtdecl_flat);
@@ -1095,6 +1198,7 @@ static void rt_flush(int replay_geom)
 			}
 		}
 	}
+	clip.reset();
 	g_dev->SetRenderTarget(0, bb);   /* restore backbuffer (resets viewport to full bb) */
 	bb->Release();
 	set_ortho();                     /* restore backbuffer projection */
@@ -1151,7 +1255,8 @@ extern "C" void xbox_dx8_vram_blit_band(const unsigned short *vram, int sx, int 
 	g_dev->SetRenderTarget(0, g_dbuf_surf[band]);
 	set_ortho();
 	{
-		float x0 = (float)dx, y0 = (float)dy, x1 = (float)(dx + dw), y1 = (float)(dy + dh);
+		/* Align the locked subrectangle with D3D9 pixel centers. */
+		float x0 = dx - 0.5f, y0 = dy - 0.5f, x1 = dx + dw - 0.5f, y1 = dy + dh - 0.5f;
 		float u0 = sx / 1024.0f, v0 = sy / 512.0f, u1 = (sx + srcw) / 1024.0f, v1 = (sy + srch) / 512.0f;
 		q[0].x = x0; q[0].y = y0; q[0].u = u0; q[0].v = v0;
 		q[1].x = x1; q[1].y = y0; q[1].u = u1; q[1].v = v0;
@@ -1180,26 +1285,72 @@ static int g_bb_snap_w, g_bb_snap_h;
 /* Shared contract with the NV2A backend: returns the composited frame + its byte pitch; the glue
  * reads directly and then calls xbox_dx8_bb_snapshot_end(). PC packs into a sysmem buffer (pitch =
  * width*4) so _end is a no-op; NV2A holds a lock that _end releases. */
-extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
+extern "C" const unsigned int *xbox_dx8_snapshot_band(int band, int *w, int *h, int *pitch)
 {
 	IDirect3DSurface9 *bb = 0, *sys = 0; D3DSURFACE_DESC d; D3DLOCKED_RECT lr;
 	if (w) *w = 0; if (h) *h = 0; if (pitch) *pitch = 0;
-	if (!g_dev || FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return 0;
+	int copied = 0;
+	if (!g_dev) return 0;
+	band = dx8_snapshot_source(band, g_dbuf_surf[1] != NULL);
+	if (band < 0 && xbox_single_scanout() && g_dbuf_surf[g_draw_band]) band = g_draw_band;
+	if (band >= 0) {
+		if (band > 1 || !g_dbuf_surf[band]) return 0;
+		flush_batch();
+		bb = g_dbuf_surf[band];
+		bb->AddRef();
+	} else if (FAILED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return 0;
 	bb->GetDesc(&d);
 	if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { bb->Release(); return 0; }
 	if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL))) { bb->Release(); return 0; }
-	if (SUCCEEDED(g_dev->GetRenderTargetData(bb, sys)) && SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
+	int resume = g_scene;
+	if (resume) { g_dev->EndScene(); g_scene = 0; }
+	HRESULT hr = g_dev->GetRenderTargetData(bb, sys);
+	if (resume && SUCCEEDED(g_dev->BeginScene())) g_scene = 1;
+	if (SUCCEEDED(hr) && SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
 		if (!g_bb_snap || g_bb_snap_w != (int)d.Width || g_bb_snap_h != (int)d.Height) {
 			free(g_bb_snap); g_bb_snap = (unsigned int *)malloc(d.Width * d.Height * 4);
 			g_bb_snap_w = (int)d.Width; g_bb_snap_h = (int)d.Height;
 		}
-		if (g_bb_snap) { int r; for (r = 0; r < (int)d.Height; r++) memcpy(g_bb_snap + r * d.Width, (const char *)lr.pBits + r * lr.Pitch, d.Width * 4); }
+		if (g_bb_snap) { int r; copied = 1; for (r = 0; r < (int)d.Height; r++) memcpy(g_bb_snap + r * d.Width, (const char *)lr.pBits + r * lr.Pitch, d.Width * 4); }
 		sys->UnlockRect();
 	}
 	sys->Release(); bb->Release();
+	if (!copied) return 0;
 	if (w) *w = g_bb_snap_w; if (h) *h = g_bb_snap_h; if (pitch) *pitch = g_bb_snap_w * 4;
 	return g_bb_snap;
 }
+extern "C" const unsigned int *xbox_dx8_bb_snapshot(int *w, int *h, int *pitch)
+{
+	return xbox_dx8_snapshot_band(-1, w, h, pitch);
+}
+/* Use a separate scratch surface because the two spans overlap. */
+extern "C" int xbox_dx8_move_row(int band, int sx, int dx, int y, int w, int h)
+{
+	if (!g_dev || !g_scene || band < 0 || band > 1 || !g_dbuf_surf[band] ||
+	    sx < 0 || dx < 0 || y < 0 || w <= 0 || h <= 0 || h > DX8_STRIP_ROWS ||
+	    sx + w > g_fb_w || dx + w > g_fb_w || y + h > g_fb_h) return 0;
+	if (!g_row_stage && FAILED(g_dev->CreateRenderTarget(g_fb_w, DX8_STRIP_ROWS, D3DFMT_A8R8G8B8,
+	                            D3DMULTISAMPLE_NONE, 0, FALSE, &g_row_stage, NULL))) return 0;
+	RECT a = { sx, y, sx+w, y+h }, b = { 0, 0, w, h }, c = { dx, y, dx+w, y+h };
+	flush_batch();
+	g_dev->EndScene(); g_scene = 0;
+	HRESULT hr = g_dev->StretchRect(g_dbuf_surf[band], &a, g_row_stage, &b, D3DTEXF_NONE);
+	if (SUCCEEDED(hr)) hr = g_dev->StretchRect(g_row_stage, &b, g_dbuf_surf[band], &c, D3DTEXF_NONE);
+	if (SUCCEEDED(g_dev->BeginScene())) g_scene = 1;
+	return SUCCEEDED(hr);
+}
+
+extern "C" int xbox_dx8_copy_band(int from, int to)
+{
+	if (!g_dev || !g_dbuf_surf[0] || !g_dbuf_surf[1] || from == to) return 0;
+	flush_batch();
+	int resume = g_scene;
+	if (resume) { g_dev->EndScene(); g_scene = 0; }
+	HRESULT hr = g_dev->StretchRect(g_dbuf_surf[from], NULL, g_dbuf_surf[to], NULL, D3DTEXF_NONE);
+	if (resume && SUCCEEDED(g_dev->BeginScene())) g_scene = 1;
+	return SUCCEEDED(hr);
+}
+
 extern "C" void xbox_dx8_bb_snapshot_end(void) { }   /* PC: sysmem snapshot already released */
 
 extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
@@ -1275,7 +1426,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 		static int last_sy = -0x7fffffff, srun;
 		if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
 		last_sy = src_y;
-		int pb = (srun >= 2) ? g_draw_band : g_present_band;   /* stable src -> single buffer -> draw band */
+		int pb = xbox_dx8_show_draw_band(srun) ? g_draw_band : g_present_band;
 		if (g_dbuf[pb]) draw_fullscreen_tex(g_dbuf[pb]);
 	}
 

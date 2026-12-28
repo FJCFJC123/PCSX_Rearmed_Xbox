@@ -603,6 +603,10 @@ static noinline void start_vram_transfer(struct psx_gpu *gpu, uint32_t pos_word,
   //sync_renderer(gpu);
 
   if (is_read) {
+    /* Make a rendered display capture visible to both the first GP0
+     * word and subsequent partial DMA reads of this transfer. */
+    extern void renderer_read_display(int, int, int, int);
+    renderer_read_display(gpu->dma.x, gpu->dma.y, gpu->dma.w, gpu->dma.h);
     const uint16_t *mem = VRAM_MEM_XY(gpu->vram, gpu->dma.x, gpu->dma.y);
 #ifdef PC_DX8
     printf("[vramread] VRAM->CPU (%d,%d %dx%d)\n", gpu->dma.x, gpu->dma.y, gpu->dma.w, gpu->dma.h); fflush(stdout);
@@ -704,8 +708,9 @@ int do_vram_copy(uint16_t *vram, const uint32_t *ex_regs, const uint32_t *params
     }
   }
 
-  renderer_update_caches(dx, dy, w, h, 0);
-  { extern void renderer_vram_copy(int, int, int, int, int, int);   /* Approach B save/restore */
+  /* The renderer also performs the destination cache update here.
+   * Preserve both coordinates so it can recognize exact reverse copies. */
+  { extern void renderer_vram_copy(int, int, int, int, int, int);
     renderer_vram_copy(sx, sy, dx, dy, w, h); }
   return 4;
 }
@@ -975,11 +980,32 @@ void GPUwriteData(uint32_t data)
   }
 }
 
+#if defined(PC_DX8) || defined(_XBOX)
+/* Walk the original chain once. Gather pointers, never copy packet
+ * words, because PGXP Memory uses their RAM addresses. Only complete
+ * polygon packets can share setup. They may update E1 but never E3,
+ * access the DMA buffer or change how the next link is decoded. */
+extern void renderer_do_polygons(uint32_t *const *packets, int count,
+    uint32_t *ex_regs);
+
+static inline void submit_polygons(uint32_t **packets, int count)
+{
+  renderer_do_polygons(packets, count, gpu.ex_regs);
+  gpu.state.fb_dirty_display_area |= gpu.state.draw_display_intersect;
+  gpu.state.fb_dirty = 1;
+}
+#endif
+
 long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
   uint32_t *progress_addr, int32_t *cycles_last_cmd)
 {
   uint32_t addr, *list, ld_addr;
   int len, left, count, ld_count = 32;
+#if defined(PC_DX8) || defined(_XBOX)
+  uint32_t *packets[32];
+  int queued = 0;
+  const int gather = !gpu_async_enabled(&gpu) && !gpu.frameskip.active;
+#endif
   int cpu_cycles_sum = 0;
   int cpu_cycles_last = 0;
 
@@ -1003,6 +1029,23 @@ long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
 
     log_io(&gpu, ".chain %08lx #%d+%d %u+%u\n",
       (long)(list - rambase) * 4, len, gpu.cmd_len, cpu_cycles_sum, cpu_cycles_last);
+#if defined(PC_DX8) || defined(_XBOX)
+    /* Keep all link accounting, cycle limits and loop detection below.
+     * Empty links have no effect on pending draws. */
+    if (len && gather && !gpu.cmd_len && !gpu.dma.h &&
+        (LE32TOH(list[1]) >> 29) == 1 &&
+        len == 1 + cmd_lengths[LE32TOH(list[1]) >> 24]) {
+      packets[queued++] = list + 1;
+      if (queued == ARRAY_SIZE(packets)) {
+        submit_polygons(packets, queued);
+        queued = 0;
+      }
+      len = 0;
+    } else if (queued && len) {
+      submit_polygons(packets, queued);
+      queued = 0;
+    }
+#endif
     if (unlikely(gpu.cmd_len > 0)) {
       if (gpu.cmd_len + len > ARRAY_SIZE(gpu.cmd_buffer)) {
         log_anomaly(&gpu, "cmd_buffer overflow, likely garbage commands\n");
@@ -1040,6 +1083,10 @@ long GPUdmaChain(uint32_t *rambase, uint32_t start_addr,
     }
   }
 
+#if defined(PC_DX8) || defined(_XBOX)
+  if (queued)
+    submit_polygons(packets, queued);
+#endif
   sync_ecmds_status_bits(&gpu);
 
   //printf(" -> %d %d\n", cpu_cycles_sum, cpu_cycles_last);

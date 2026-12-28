@@ -23,12 +23,26 @@ extern "C" {
 
 enum { PGXP_OFF = 0, PGXP_GEOMETRY = 1, PGXP_MEMORY = 2, PGXP_FULL = 3 };
 
+typedef struct {
+	float x, y;
+	unsigned int tag;
+} pgxp_screen;
+/* A hit is borrowed until the next cache write or mode change.
+ * Read x and y immediately. Depth is only reliable in the RAM shadow. */
+const pgxp_screen *pgxp_lookup_screen(unsigned int sxy);
+
+/* Resolve all three tags against one cache snapshot. A missed
+ * corner stays NULL even if another corner has a matching tag. */
+void pgxp_lookup_triangle(unsigned int a, unsigned int b, unsigned int c,
+                          const pgxp_screen *hit[3]);
+
 extern int g_pgxp_mode;          /* current mode (set at boot from the GUI) */
 
 /* (Re)initialise for the active mode: (re)allocates the vertex cache (and the
  * RAM shadow for mode >= MEMORY), or frees everything for OFF. Safe to call when
  * the mode changes; the caller must also flush the JIT (lightrec_invalidate_all). */
 void pgxp_set_mode(int mode);
+unsigned xbox_pgxp_bytes(void);
 
 /* GTE producer: precise projected screen coords (PS1 space, pre-truncation) for
  * the vertex whose integer packed SXY (16:16) the GTE just produced. Called from

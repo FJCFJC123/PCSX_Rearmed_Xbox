@@ -86,9 +86,60 @@ jit_alloc(jit_pointer_t *ptr, jit_word_t size)
     memset(*ptr, 0, size);
 }
 
+#ifdef JIT_LIGHTREC_WORKSPACE
+/* Only objects released by jit_clear_state belong here. Keep the ordinary
+ * allocator for large blocks, nested states and arrays that must grow.
+ * No temporary survives the owner's clear. No per-block heap reservation. */
+static __declspec(align(16)) unsigned char jit_work[32 * 1024];
+static jit_state_t *work_owner;
+static size_t work_used;
+
+void jit_work_begin(jit_state_t *state)
+{
+    if (!work_owner) {
+        work_owner = state;
+        work_used = 0;
+    }
+}
+
+void jit_work_end(jit_state_t *state)
+{
+    if (work_owner == state)
+        work_owner = NULL;
+}
+
+static int in_work(const void *p)
+{
+    return (size_t)p - (size_t)jit_work < sizeof(jit_work);
+}
+
+void jit_work_alloc(jit_state_t *state, jit_pointer_t *ptr, jit_word_t size)
+{
+    size_t offset = (work_used + 15) & ~(size_t)15;
+    if (state != work_owner || size <= 0 || (size_t)size > sizeof(jit_work) - offset) {
+        jit_alloc(ptr, size);
+        return;
+    }
+    *ptr = jit_work + offset;
+    work_used = offset + size;
+    memset(*ptr, 0, size);
+}
+#endif
+
 void
 jit_realloc(jit_pointer_t *ptr, jit_word_t old_size, jit_word_t new_size)
 {
+#ifdef JIT_LIGHTREC_WORKSPACE
+    if (in_work(*ptr)) {
+        void *old = *ptr;
+        if (new_size > old_size) {
+            *ptr = (*jit_alloc_ptr)(new_size);
+            memcpy(*ptr, old, old_size);
+            memset((jit_int8_t*)*ptr + old_size, 0, new_size - old_size);
+        }
+        return;
+    }
+#endif
     *ptr = (*jit_realloc_ptr)(*ptr, new_size);
     if (old_size < new_size)
 	memset((jit_int8_t*)*ptr + old_size, 0, new_size - old_size);
@@ -98,7 +149,10 @@ void
 jit_free(jit_pointer_t *ptr)
 {
     if (*ptr) {
-	(*jit_free_ptr)(*ptr);
+#ifdef JIT_LIGHTREC_WORKSPACE
+        if (!in_work(*ptr))
+#endif
+            (*jit_free_ptr)(*ptr);
 	*ptr = NULL;
     }
 }

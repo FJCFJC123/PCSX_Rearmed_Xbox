@@ -29,7 +29,7 @@ typedef struct {
 	int hw_spu;       /* 0/1 hardware-SPU prototype (-> xbox_hwspu_enabled) */
 	/* xbox */
 	int master_clock; /* 0 = wall-clock, 1 = audio-driven (-> xbox_frametime_set_enabled) */
-	int diag_overlay; /* 0/1 (-> xbox_dx8_overlay) */
+	int diag_overlay; /* Video > Debug Overlay. Serialized as diag. */
 	int chd_live;     /* 0 = preload (extract to X/Y/Z), 1 = live decode via cdriso */
 	int gui_sfx;      /* 0/1 menu sound effects + ambient loop */
 	/* video */
@@ -40,9 +40,18 @@ typedef struct {
 	int video_mode;   /* output resolution: 0 = SD 480, 1 = 720p, 2 = 1080i.
 	                   * Applied at boot (device create) from the saved value; a change
 	                   * in the GUI takes effect via a soft reset. Forced to 0 on 64MB. */
+	int cpu_speed;    /* Launch only. 0 = normal, 1/2/3 = 1.25/1.5/1.67x dynarec. */
+	int ftp_enabled;  /* menu only, off by default */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;
+
+/* The menu setting owns debug input, recording and display together.
+ * Cycling a panel in-game does not change the saved setting. */
+static __inline int xbox_debug_overlay_enabled(void)
+{
+	return g_gui_settings.diag_overlay == 1;
+}
 
 #ifdef __cplusplus
 }

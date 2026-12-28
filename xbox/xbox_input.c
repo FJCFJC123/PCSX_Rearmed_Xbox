@@ -9,8 +9,12 @@
  * Xbox -> PS1: D-pad->D-pad, A->Cross, B->Circle, X->Square, Y->Triangle,
  * White->L1, Black->R1, L-trig->L2, R-trig->R2, L/R-thumb->L3/R3, Start->Start,
  * Back->Select. Devices are init'd + opened lazily (they take a couple frames to
- * enumerate after XInitDevices).
+ * enumerate after XInitDevices). Only reserve the stick clicks when Debug
+ * Overlay is on in a recording build. Stick axes always reach the game.
  */
+#include "xbox_profile.h"
+#include "xbox_gui_settings.h"
+#include "xbox_fan.h"
 #include <xtl.h>
 
 #include "psxcommon.h"
@@ -50,6 +54,113 @@ static unsigned char stick(SHORT v, int invert)
 	return (unsigned char)(b < 0 ? 0 : b > 255 ? 255 : b);
 }
 
+#ifdef PSX_PROFILE
+/* Take ownership of the GUI handle. XInitDevices has already run at launch. */
+void xbox_profile_take_pad(HANDLE pad)
+{
+	g_inited = 1;
+	g_pad = pad;
+}
+
+static int sampled_since_vblank;
+static int left_held;
+
+static void profile_keys(WORD w)
+{
+	int left;
+	if (!xbox_debug_overlay_enabled()) return;
+	left = !!(w & XINPUT_GAMEPAD_LEFT_THUMB);
+	if (left && !left_held) xbox_dx8_overlay_cycle();
+	left_held = left;
+	xp_button(!!(w & XINPUT_GAMEPAD_RIGHT_THUMB));
+}
+#endif
+
+static DWORD combo_t0;
+static int reset_started;
+static int handle_menu(const XINPUT_STATE *st)
+{
+	const BYTE *a = st->Gamepad.bAnalogButtons;
+	WORD w = st->Gamepad.wButtons;
+	unsigned keys = 0;
+	/* soft-reset combo (L-trig + R-trig + White + Black, held ~1s) -> back to GUI */
+	{
+		int combo = a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_WHITE]         > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_BLACK]         > ANALOG_THRESH;
+		if (combo) {
+			DWORD now = GetTickCount();
+			if (!reset_started) { combo_t0 = now; reset_started = 1; }
+			g_reset_hold_ms = (int)(now - combo_t0);   /* DIAG: climbs while held */
+			if (g_reset_hold_ms >= RESET_COMBO_HOLD_MS)
+				xbox_soft_reset();   /* saves config + relaunches; does not return */
+		} else {
+			reset_started = 0;
+			g_reset_hold_ms = 0;
+		}
+	}
+
+	/* Keep IGR available even while the fan controls own the pad. */
+	if ((w & XINPUT_GAMEPAD_BACK) && a[XINPUT_GAMEPAD_WHITE] > ANALOG_THRESH &&
+	    a[XINPUT_GAMEPAD_BLACK] > ANALOG_THRESH && !reset_started) keys |= FAN_OPEN;
+	if (w & XINPUT_GAMEPAD_DPAD_LEFT)  keys |= FAN_LEFT;
+	if (w & XINPUT_GAMEPAD_DPAD_RIGHT) keys |= FAN_RIGHT;
+	if (a[XINPUT_GAMEPAD_A] > ANALOG_THRESH) keys |= FAN_APPLY;
+	if (a[XINPUT_GAMEPAD_B] > ANALOG_THRESH) keys |= FAN_CLOSE;
+	if (a[XINPUT_GAMEPAD_X] > ANALOG_THRESH) keys |= FAN_SYSTEM;
+	if (w || a[XINPUT_GAMEPAD_WHITE] > ANALOG_THRESH ||
+	    a[XINPUT_GAMEPAD_BLACK] > ANALOG_THRESH) keys |= FAN_HELD;
+	return xbox_fan_pad(keys);
+}
+
+static int sample_pad(XINPUT_STATE *st)
+{
+	ensure_open();
+	if (g_pad && XInputGetState(g_pad, st) == ERROR_SUCCESS) {
+		if (handle_menu(st)) {
+#ifdef PSX_PROFILE
+			profile_keys(0);
+#endif
+			return 0;
+		}
+#ifdef PSX_PROFILE
+		profile_keys(st->Gamepad.wButtons);
+#endif
+		return 1;
+	}
+	reset_started = g_reset_hold_ms = 0;
+	xbox_fan_disconnect();
+	if (g_pad) {
+		XInputClose(g_pad);
+		g_pad = NULL;
+	}
+#ifdef PSX_PROFILE
+	profile_keys(0);
+#endif
+	return 0;
+}
+
+#ifdef PSX_PROFILE
+/* Games can go many vblanks without a PS1 pad read. Avoid duplicate I/O
+ * when a normal game poll already serviced the profiler in this interval. */
+void xbox_profile_poll_pad(void)
+{
+	/* When debug is off, only fall back after consecutive missed polls.
+	 * This also keeps IGR and fan controls available in cutscenes. */
+	static unsigned missed;
+	if (sampled_since_vblank) missed = 0;
+	else if (xbox_debug_overlay_enabled() || ++missed >= 3) {
+		XINPUT_STATE st;
+		missed = 0;
+		XP_BEGIN(input);
+		sample_pad(&st);
+		XP_END(input);
+	}
+	sampled_since_vblank = 0;
+}
+#endif
+
 static void read_gamepad(struct PadDataS *pad)
 {
 	XINPUT_STATE st;
@@ -61,47 +172,31 @@ static void read_gamepad(struct PadDataS *pad)
 	pad->leftJoyX = pad->leftJoyY = 0x80; /* centered */
 	pad->rightJoyX = pad->rightJoyY = 0x80;
 
-	ensure_open();
-	if (g_pad == NULL)
-		return;
-	if (XInputGetState(g_pad, &st) != ERROR_SUCCESS) {
-		XInputClose(g_pad);
-		g_pad = NULL;
-		return;
-	}
+#ifdef PSX_PROFILE
+	sampled_since_vblank = 1;
+#endif
+	if (!sample_pad(&st)) return;
 
 	w = st.Gamepad.wButtons;
 	a = st.Gamepad.bAnalogButtons;
+#ifdef PSX_PROFILE
+	if (xbox_debug_overlay_enabled())
+		w &= (WORD)~(XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB);
+#endif
 
-	/* soft-reset combo (L-trig + R-trig + White + Black, held ~1s) -> back to GUI */
-	{
-		static DWORD combo_t0;   /* tick when the combo first went fully down (0 = not held) */
-		int combo = a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH
-		         && a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH
-		         && a[XINPUT_GAMEPAD_WHITE]         > ANALOG_THRESH
-		         && a[XINPUT_GAMEPAD_BLACK]         > ANALOG_THRESH;
-		if (combo) {
-			DWORD now = GetTickCount();
-			if (combo_t0 == 0) combo_t0 = now;
-			g_reset_hold_ms = (int)(now - combo_t0);   /* DIAG: climbs while held */
-			if (g_reset_hold_ms >= RESET_COMBO_HOLD_MS)
-				xbox_soft_reset();   /* saves config + relaunches; does not return */
-		} else {
-			combo_t0 = 0;
-			g_reset_hold_ms = 0;
-		}
-	}
 
+#ifndef PSX_PROFILE
 	/* overlay-cycle combo: L3 + R3 (both stick-clicks) together, EDGE-triggered ->
 	 * cycles off -> perf -> memory. Cosmetic, so a rare 2-button gesture is fine;
 	 * change the mask if a game actually uses L3+R3 simultaneously. */
 	{
 		static int was_down;
 		int down = (w & XINPUT_GAMEPAD_LEFT_THUMB) && (w & XINPUT_GAMEPAD_RIGHT_THUMB);
-		if (down && !was_down) xbox_dx8_overlay_cycle();
+		if (xbox_debug_overlay_enabled() && down && !was_down) xbox_dx8_overlay_cycle();
 		was_down = down;
 	}
 
+#endif
 #define DIG(mask, dkey)  do { if (w & (mask)) b &= ~(1u << (dkey)); } while (0)
 #define ANA(idx, dkey)   do { if (a[idx] > ANALOG_THRESH) b &= ~(1u << (dkey)); } while (0)
 	DIG(XINPUT_GAMEPAD_DPAD_UP,    DKEY_UP);
@@ -133,7 +228,10 @@ void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
 {
 	g_pad_reads++;   /* DIAG: count game pad-reads/frame (each does one XInputGetState) */
 	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;   /* DualShock */
+	XP_INC(pad_reads);
+	XP_BEGIN(input);
 	read_gamepad(pad);
+	XP_END(input);
 	if (is_multitap) *is_multitap = 0;
 }
 

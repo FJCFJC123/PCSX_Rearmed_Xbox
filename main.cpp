@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include "xbox_paths.h"
 #include "xbox_gui_settings.h"
+#include "xbox_fan.h"
+#include "xbox_profile.h"
 
 extern "C" int xbox_chd_extract(const char *chd_path, const char *out_bin, const char *out_cue);
 extern "C" const char *xbox_chd_resolve_slot(const char *chd_path);
@@ -24,6 +26,8 @@ extern "C" int  run_pcsx_bios_render(void);
 extern "C" int  run_pcsx_cd_boot(const char *iso_path);
 extern "C" const char *xbox_gui_run(void *device);
 extern "C" void xbox_gui_release_textures(void);
+extern "C" void xbox_gui_finish_preload(void);
+extern "C" void xbox_dx8_set_flip_count(unsigned count);
 
 /* case-insensitive string equality (RXDK CRT is thin; avoid stricmp dependency) */
 static int ci_eq(const char *a, const char *b)
@@ -103,8 +107,8 @@ void __cdecl main()
     xbox_paths_init();     /* detect F:/G: data root, load ps1emu.cfg (paths+settings) */
 
     /* Output resolution: g_gui_settings.video_mode (0=SD 480, 1=720p, 2=1080i).
-     * HD is locked out on 64MB consoles (only ~3MB free). We don't trust
-     * XGetVideoFlags to gate HD (the dashboard often doesn't advertise a mode the
+     * Stock consoles can request up to 720p. We do not use
+     * XGetVideoFlags to gate HD (the dashboard may not advertise a mode the
      * TV actually supports); instead we TRY the requested mode and step down to the
      * next on CreateDevice failure, so an unsupported mode falls back cleanly to SD.
      * A change in the GUI is saved and applied via the soft reset (relaunch). */
@@ -113,7 +117,7 @@ void __cdecl main()
     int is128 = ms.dwTotalPhys > (80u << 20);      /* same threshold the texcache uses */
 
     int want = g_gui_settings.video_mode;
-    if (!is128 && want > 1) want = 1;              /* 64MB: allow up to 720p (mutually exclusive w/ PGXP); 1080i needs 128MB */
+    if (!is128 && want > 1) want = 1;              /* 1080i needs 128 MB */
 
     /* candidate device modes, highest requested first, always ending at SD 640x480 */
     struct { int w, h; DWORD flags; } cand[3];
@@ -145,11 +149,8 @@ void __cdecl main()
         pp.BackBufferWidth            = cand[ci].w;
         pp.BackBufferHeight           = cand[ci].h;
         pp.BackBufferFormat           = D3DFMT_X8R8G8B8;
-        /* Triple-buffered FLIP chain (2 back + 1 front): lets the GPU render ahead so a
-         * frame that overruns one refresh doesn't stall a whole vblank waiting to swap
-         * (the double-buffered COPY cliff that hurt 1080i). FLIP doesn't preserve buffer
-         * contents, so the renderer now composites into its own persistent RT and copies
-         * that to the back buffer each frame (xbox_gpu_dx8.cpp). */
+        /* One front buffer plus one back on stock, two backs on 128 MB.
+         * Persistent game pages are separate from the physical flip chain. */
         pp.BackBufferCount            = is128 ? 2 : 1;   /* 128MB: triple (HD perf). 64MB: double -- saves a backbuffer we can't spare */
         pp.SwapEffect                 = D3DSWAPEFFECT_FLIP;
         pp.Flags                      = cand[ci].flags;
@@ -157,9 +158,19 @@ void __cdecl main()
         /* Keep INTERVAL_ONE for tear-free output; with triple buffering Present no longer
          * blocks, so the wall-clock limiter (xbox_frametime.c) is the speed pacer. */
         pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
-        if (SUCCEEDED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
-                                        D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)) && dev) {
+        HRESULT result = d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL,
+                                           D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev);
+#ifdef XP_PROBE
+        /* Preserve the initial device result even if a later candidate succeeds. */
+        if (!ci) {
+            xp_boot_video = (unsigned)g_gui_settings.video_mode;
+            xp_mode_attempt = cand[ci].h == 1080 ? 2 : cand[ci].h == 720 ? 1 : 0;
+            xp_mode_result = (unsigned)result;
+        }
+#endif
+        if (SUCCEEDED(result) && dev) {
             fb_w = cand[ci].w; fb_h = cand[ci].h;
+            xbox_dx8_set_flip_count(pp.BackBufferCount + 1);
         } else {
             dev = NULL;
         }
@@ -173,7 +184,11 @@ void __cdecl main()
               | ((vf & XC_VIDEO_FLAGS_HDTV_720p)  ? 2 : 0)
               | ((vf & XC_VIDEO_FLAGS_HDTV_1080i) ? 4 : 0)
               | ((vf & XC_VIDEO_FLAGS_WIDESCREEN) ? 8 : 0);
-      xbox_dx8_set_vf(vfb); }
+      xbox_dx8_set_vf(vfb);
+#ifdef XP_PROBE
+      xp_video_flags = (unsigned)vfb;
+#endif
+    }
     xbox_dx8_set_screen(fb_w, fb_h);  /* output geometry (pillarbox 4:3 in HD); SD == unchanged */
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
@@ -182,12 +197,14 @@ void __cdecl main()
      * scanning D:\ for a disc packed beside the XBE, i.e. ISO-on-DVD testing). */
     {
         const char *sel = xbox_gui_run(dev);
-        xbox_gui_release_textures();   /* reclaim ~2.8MB of GUI frame/button textures (keep the font) */
+        xbox_gui_release_textures();   /* keep the atlas through CHD progress */
         const char *rom = sel ? sel : find_rom();
+        if (rom) rom = resolve_chd(rom);
+        xbox_gui_finish_preload();
         if (rom) {
-            rom = resolve_chd(rom);          /* .chd -> extract to X/Y/Z, boot the .cue */
-            if (rom)
-                run_pcsx_cd_boot(rom);
+            xbox_fan_start(xbox_gui_fan_target());
+            run_pcsx_cd_boot(rom);
+            xbox_fan_stop();
         }
     }
 

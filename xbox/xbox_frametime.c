@@ -24,6 +24,7 @@
  * Caveat: paces to psxGetFps() (NTSC 60 / PAL 50), region-correct and interlace-
  * independent, exactly like upstream.
  */
+#include "xbox_profile.h"
 #include <xtl.h>
 
 #include "psxcounters.h"   /* psxGetFps */
@@ -33,21 +34,18 @@
 static unsigned int g_interval_us;   /* wall-time microseconds per emulated frame */
 static ULONGLONG    g_expect_us;     /* accumulated wall-time deadline (us) */
 static int          g_primed;        /* g_expect_us seeded yet? */
-static int          g_enabled = 1;   /* wall-clock master clock (the "real clock"): paces
-                                      * one emulated vsync per real frame so emulation and
-                                      * present stay in lockstep. Audio (xbox_sound.c) is a
-                                      * pure jitter buffer under this. NOTE: this regresses
-                                      * Ape Escape gameplay to ~8fps (lightrec counter idiom)
-                                      * but keeps Spyro/Crash correct + the paletted texture
-                                      * cache in lockstep (sound-clock burst-rendering floods
-                                      * the NV2A palette ceiling -> extra misses). */
+static int          g_enabled = 1;   /* 1 = wall-clock master, 0 = audio-driven */
 
 /* DIAG: rate instrumentation, read by the present path for on-screen bars */
 unsigned int xbox_fl_calls;     /* xbox_frame_limit invocations */
 unsigned int xbox_fl_spin_ms;   /* ms spent busy-spinning */
 unsigned int xbox_fl_resets;    /* MAX_LAG drift resets */
 
-void xbox_frametime_set_enabled(int on) { g_enabled = on; }
+void xbox_frametime_set_enabled(int on)
+{
+	if (!!on != !!g_enabled) g_primed = 0;
+	g_enabled = on;
+}
 
 /* Call once at boot AFTER Config.PsxType is set (region sets the rate). */
 void xbox_frametime_prepare(void)
@@ -58,51 +56,51 @@ void xbox_frametime_prepare(void)
 	g_primed = 0;
 }
 
-/* "now" in microseconds, from the cheap 1ms tick (so 1000us granularity). */
-static ULONGLONG now_us(void) { return (ULONGLONG)GetTickCount() * 1000u; }
-
-/* Called once per emulated vsync from EmuUpdate(). */
+/* Called once per emulated vsync from EmuUpdate(). g_expect_us is the
+ * deadline of the CURRENT refresh. Advance it only once per call. */
 void xbox_frame_limit(void)
 {
 	ULONGLONG now;
-	LONGLONG  diff;
-	DWORD     spin_t0;
+	LONGLONG diff;
+	DWORD tick, elapsed;
 
 	if (!g_enabled)
 		return;
-	xbox_fl_calls++;                 /* DIAG */
-	if (g_interval_us == 0)
+	xbox_fl_calls++;
+	if (!g_interval_us)
 		xbox_frametime_prepare();
 
-	now = now_us();
-
+	tick = GetTickCount();
+	now = (ULONGLONG)tick * 1000u;
 	if (!g_primed) {
-		g_expect_us = now + g_interval_us;
+		g_expect_us = now;
 		g_primed = 1;
 		return;
 	}
 
 	g_expect_us += g_interval_us;
 	diff = (LONGLONG)(g_expect_us - now);
-
-	/* Way ahead or way behind (load spike, pause, disc seek, tick wrap) -> resync
-	 * so we don't bank debt in either direction. Mirrors upstream's MAX_LAG reset
-	 * and bounds the spin below to <= MAX_LAG_FRAMES frames. */
-	if (diff >  (LONGLONG)MAX_LAG_FRAMES * g_interval_us ||
-	    diff < -(LONGLONG)MAX_LAG_FRAMES * g_interval_us) {
-		g_expect_us = now + g_interval_us;
-		xbox_fl_resets++;            /* DIAG */
+	if (diff < -(LONGLONG)MAX_LAG_FRAMES * g_interval_us ||
+	    diff >  (LONGLONG)MAX_LAG_FRAMES * g_interval_us) {
+		/* After a late draw, its cheap partner must not wait for two
+		 * periods. Keep at most one period of catch-up on a late reset,
+		 * none on a forward reset (e.g. millisecond counter rollover).
+		 * The next call will add its own period in either case. */
+		g_expect_us = now;
+		if (diff < 0 && now >= g_interval_us)
+			g_expect_us -= g_interval_us;
+		XP_INC(resyncs);
+		xbox_fl_resets++;
 		return;
 	}
 
-	/* Ahead of schedule -> busy-spin on the cheap ms tick until the deadline.
-	 * Each GetTickCount is a memory read (no port trap, no Sleep quantum), so the
-	 * spin burns no real time of its own. The accumulator carries the sub-ms
-	 * remainder, so the average rate stays exact despite 1ms tick granularity. */
 	if (diff > 0) {
-		spin_t0 = GetTickCount();    /* DIAG */
-		while ((LONGLONG)(now_us() - g_expect_us) < 0)
-			;   /* spin */
-		xbox_fl_spin_ms += GetTickCount() - spin_t0;   /* DIAG */
+		/* Compare elapsed DWORD ticks so rollover during a spin is safe.
+		 * Round only this wait, preserving the fractional deadline. */
+		DWORD wait_ms = ((DWORD)diff + 999u) / 1000u;
+		do {
+			elapsed = GetTickCount() - tick;
+		} while (elapsed < wait_ms);
+		xbox_fl_spin_ms += elapsed;
 	}
 }

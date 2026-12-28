@@ -130,6 +130,7 @@ struct block {
 	_Atomic u8 flags;
 #else
 	u8 flags;
+	u8 retag_left; /* bounded reuse of generic memory callbacks */
 #endif
 };
 
@@ -150,7 +151,10 @@ enum c_wrappers {
 	C_WRAPPER_MTC,
 	C_WRAPPER_CP,
 	C_WRAPPER_PGXP,      /* PGXP load/store value tracking (Memory/Full mode) */
-	C_WRAPPERS_COUNT,
+#ifdef XP_GENERAL
+    C_WRAPPER_POLL,
+#endif
+    C_WRAPPERS_COUNT,
 };
 
 struct lightrec_cstate {
@@ -189,6 +193,10 @@ struct lightrec_state {
 	struct reaper *reaper;
 	void *tlsf;
 	void (*eob_wrapper_func)(void);
+#ifdef _M_IX86
+	void (*known_eob)(void);
+	u32 cop2_saved_cycles;
+#endif
 	void (*interpreter_func)(void);
 	void (*ds_check_func)(void);
 	void (*memset_func)(void);

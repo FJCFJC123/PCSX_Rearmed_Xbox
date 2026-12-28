@@ -22,6 +22,8 @@
 #ifdef FLAGLESS
 
 #define gteRTPS gteRTPS_nf
+#define gteRTPS_with_rotation gteRTPS_with_rotation_nf
+#define gteRTPT_with_rotation gteRTPT_with_rotation_nf
 #define gteOP gteOP_nf
 #define gteNCLIP gteNCLIP_nf
 #define gteDPCS gteDPCS_nf
@@ -82,6 +84,18 @@ void gteCheckStall(u32 op);
 u32  MFC2(struct psxCP2Regs *regs, int reg);
 void MTC2(struct psxCP2Regs *regs, u32 value, int reg);
 void CTC2(struct psxCP2Regs *regs, u32 value, int reg);
+
+#ifndef GTE_ROTATION_DEFINED
+#define GTE_ROTATION_DEFINED
+/* Unshifted rotation products for precision tracking. Only read x/y/z
+ * when exact is set. These temporaries never enter the guest state. */
+struct gte_rotation {
+	s32 x, y, z;
+	int exact;
+};
+#endif
+void gteRTPS_with_rotation(struct psxCP2Regs *regs, struct gte_rotation *out);
+void gteRTPT_with_rotation(struct psxCP2Regs *regs, struct gte_rotation out[3]);
 
 void gteRTPS(struct psxCP2Regs *regs);
 void gteOP(struct psxCP2Regs *regs);
