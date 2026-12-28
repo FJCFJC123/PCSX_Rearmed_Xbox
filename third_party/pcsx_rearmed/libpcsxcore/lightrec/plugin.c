@@ -983,6 +983,15 @@ static void lightrec_plugin_apply_config()
 	intApplyConfig();
 }
 
+#ifdef XP_TRACE
+void lightrec_xp_trace_blocks(struct lightrec_state *state, xp_block_fn emit);
+void xp_trace_blocks(xp_block_fn emit)
+{
+	if (lightrec_state)
+		lightrec_xp_trace_blocks(lightrec_state, emit);
+}
+#endif
+
 static void lightrec_plugin_shutdown(void)
 {
 	lightrec_destroy(lightrec_state);

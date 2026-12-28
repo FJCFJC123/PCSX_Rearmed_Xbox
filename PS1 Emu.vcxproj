@@ -536,10 +536,14 @@ MKDIR "$(OutDir)XISO"
     <ProfileCombined>true</ProfileCombined>
     <ProfileJit>true</ProfileJit>
     <ProfileBoot Condition="'$(ProfileBoot)' == ''">true</ProfileBoot>
+    <ProfilePmc Condition="'$(ProfilePmc)' == ''">true</ProfilePmc>
+    <ProfileTrace Condition="'$(ProfileTrace)' == ''">$(ProfilePmc)</ProfileTrace>
     <ProfileTag Condition="'$(ProfileTag)' == ''">pcsx_</ProfileTag>
   </PropertyGroup>
   <PropertyGroup>
     <GeneralDefine Condition="'$(ProfileGeneral)' == 'true'">XP_GENERAL;XP_PROBE;</GeneralDefine>
+    <PmcDefine Condition="'$(ProfilePmc)' == 'true'">XP_PMC;</PmcDefine>
+    <TraceDefine Condition="'$(ProfileTrace)' == 'true'">XP_TRACE;</TraceDefine>
     <ProfileTag Condition="'$(ProfileTag)' == ''">local</ProfileTag>
     <CombinedDefine Condition="'$(ProfileCombined)' == 'true'">XP_COMBINED;</CombinedDefine>
     <JitProfileDefine Condition="'$(ProfileJit)' == 'true'">XP_JIT_TRACE;</JitProfileDefine>
@@ -557,11 +561,13 @@ MKDIR "$(OutDir)XISO"
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(PsxProfile)' == 'true'">
     <ClCompile>
-      <PreprocessorDefinitions>PSX_PROFILE;XP_BUILD=$(ProfileTag);$(ProfileBootDefine)$(Driver2Define)$(JitProfileDefine)$(CombinedDefine)$(GeneralDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PSX_PROFILE;XP_BUILD=$(ProfileTag);$(ProfileBootDefine)$(Driver2Define)$(JitProfileDefine)$(CombinedDefine)$(GeneralDefine)$(PmcDefine)$(TraceDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <Target Name="ValidateProfileTag" BeforeTargets="PrepareForBuild" Condition="'$(PsxProfile)' == 'true'">
     <Error Condition="'$(ProfileGeneral)' == 'true' And '$(ProfileCombined)' != 'true'" Text="ProfileGeneral requires ProfileCombined." />
+    <Error Condition="'$(ProfilePmc)' == 'true' And '$(ProfileGeneral)' != 'true'" Text="ProfilePmc requires ProfileGeneral." />
+    <Error Condition="'$(ProfileTrace)' == 'true' And '$(ProfilePmc)' != 'true'" Text="ProfileTrace requires ProfilePmc." />
     <Error Condition="'$(ProfileCombined)' == 'true' And '$(ProfileJit)' != 'true'" Text="ProfileCombined requires ProfileJit." />
     <Error Condition="'$(Driver2Wait)' == 'true' And '$(ProfileJit)' == 'true'" Text="ProfileJit and Driver2Wait require separate captures." />
     <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(ProfileTag)', '^[a-zA-Z][a-zA-Z0-9_]{0,11}$'))" Text="ProfileTag must be a short identifier (1 to 12 letters, digits or underscores)." />

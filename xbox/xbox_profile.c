@@ -103,6 +103,102 @@ static __forceinline xp_ticks stamp(void)
 static xp_ticks wall(void) { LARGE_INTEGER v; QueryPerformanceCounter(&v); return v.QuadPart; }
 static xp_ticks frequency(void) { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return v.QuadPart; }
 
+#ifdef XP_PMC
+/* Pentium III event counters. Titles run in ring 0, so WRMSR and RDPMC need
+ * no kernel help. PerfEvtSel0/1 are MSRs 0x186/0x187 and the counters are
+ * 0xC1/0xC2. The single enable bit (22) lives in PerfEvtSel0 and gates both.
+ * Keep each privileged instruction outside the SEH frame of the probe. */
+static __declspec(noinline) void pmc_wrmsr(unsigned msr, unsigned value)
+{
+    __asm {
+        mov ecx, msr
+        mov eax, value
+        xor edx, edx
+        wrmsr
+    }
+}
+static __forceinline unsigned pmc_read(unsigned n)
+{
+    unsigned lo;
+    __asm {
+        mov ecx, n
+        rdpmc
+        mov lo, eax
+    }
+    return lo;
+}
+static void pmc_stop(void) { pmc_wrmsr(0x186, 0); }
+static void pmc_select(unsigned sel0, unsigned sel1)
+{
+    pmc_stop();
+    pmc_wrmsr(0x187, sel1 | 0x30000);   /* count ring 0 and ring 3 */
+    pmc_wrmsr(0xC1, 0);
+    pmc_wrmsr(0xC2, 0);
+    pmc_wrmsr(0x186, sel0 | 0x430000);  /* same, plus enable */
+}
+static __declspec(noinline) int pmc_cpu_ok(void)
+{
+    unsigned b, c, d, sig;
+    __asm {
+        xor eax, eax
+        cpuid
+        mov b, ebx
+        mov c, ecx
+        mov d, edx
+        mov eax, 1
+        cpuid
+        mov sig, eax
+    }
+    /* GenuineIntel, family 6. Other processors use different registers. */
+    return b == 0x756E6547 && d == 0x49656E69 && c == 0x6C65746E && ((sig >> 8) & 15) == 6;
+}
+static __declspec(noinline) unsigned pmc_sample(void) { return pmc_read(0); }
+/* An emulator may reject RDPMC or leave the counter stopped. Either way the
+ * capture continues with the counter columns at zero. The Xbox libraries
+ * have no compiler exception support, so register a frame by hand. The
+ * handler only steps over a faulting WRMSR (0F 30) or RDPMC (0F 33). */
+static volatile unsigned pmc_faults;
+static EXCEPTION_DISPOSITION __cdecl pmc_fault(EXCEPTION_RECORD *record, void *frame,
+                                               CONTEXT *context, void *dispatch)
+{
+    const unsigned char *code = (const unsigned char *)context->Eip;
+    (void)frame; (void)dispatch;
+    if ((record->ExceptionFlags & 6) || code[0] != 0x0F || (code[1] != 0x30 && code[1] != 0x33))
+        return ExceptionContinueSearch;
+    ++pmc_faults;
+    context->Eip += 2;
+    return ExceptionContinueExecution;
+}
+#pragma warning(push)
+#pragma warning(disable: 4733)  /* a hand-written frame is the point */
+static __declspec(noinline) int pmc_probe(void)
+{
+    struct { void *next; void *handler; } frame;
+    volatile unsigned spin;
+    unsigned a, b;
+    if (!pmc_cpu_ok()) return 0;
+    frame.handler = (void *)pmc_fault;
+    pmc_faults = 0;
+    __asm {
+        mov eax, fs:[0]
+        mov frame.next, eax
+        lea eax, frame
+        mov fs:[0], eax
+    }
+    pmc_select(0xC0, 0xC2);
+    a = pmc_sample();
+    for (spin = 0; spin < 64; ++spin) {}
+    b = pmc_sample();
+    pmc_stop();
+    __asm {
+        mov eax, frame.next
+        mov fs:[0], eax
+    }
+    return !pmc_faults && a != b;
+}
+#pragma warning(pop)
+#endif
+
 static HANDLE output;
 static char output_path[] = "E:\\PS1Prof\\" XP_STR(XP_BUILD) "0000.csv";
 
@@ -149,6 +245,94 @@ static int close_capture(int complete)
     /* Only the incomplete file just created by our own CREATE_NEW. */
     if (!complete) DeleteFileA(output_path);
     return complete;
+}
+#ifdef XP_TRACE
+PVOID WINAPI MmGetPhysicalAddress(PVOID Base);
+static HANDLE trace_file;
+static void *trace_alloc(unsigned bytes)
+{
+    return VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+static void trace_release(void *p) { VirtualFree(p, 0, MEM_RELEASE); }
+static unsigned trace_phys(const void *p) { return (unsigned)MmGetPhysicalAddress((PVOID)p); }
+/* Same drive and number as the capture just saved, with another extension. */
+static void trace_name(const char *extension)
+{
+    memcpy(output_path + sizeof(output_path) - 4, extension, 3);
+}
+static int trace_open(void)
+{
+    trace_name("trc");
+    trace_file = CreateFileA(output_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (trace_file != INVALID_HANDLE_VALUE) return 1;
+    trace_name("csv");
+    return 0;
+}
+static int trace_write(const void *data, unsigned n)
+{
+    DWORD sent = 0;
+    return WriteFile(trace_file, data, n, &sent, NULL) && sent == n;
+}
+static void trace_close(int complete)
+{
+    if (!CloseHandle(trace_file)) complete = 0;
+    if (!complete) DeleteFileA(output_path);
+    trace_name("csv");
+}
+#endif
+#endif
+
+#ifdef XP_PMC
+/* Two counters, so rotate one event pair per vblank. A 600-vblank capture
+ * gives every pair 50 evenly spaced vblanks of the same scene. Each entry is
+ * event | unit mask << 8. Codes are from the P6 family event table. */
+#define PMC_SETS 12
+static const unsigned short pmc_events[PMC_SETS][2] = {
+    { 0x00C0, 0x00C2 },  /*  1 INST_RETIRED          UOPS_RETIRED */
+    { 0x00C4, 0x00C5 },  /*  2 BR_INST_RETIRED       BR_MISS_PRED_RETIRED */
+    { 0x00C9, 0x00CA },  /*  3 BR_TAKEN_RETIRED      BR_MISS_PRED_TAKEN_RET */
+    { 0x0080, 0x0081 },  /*  4 IFU_IFETCH            IFU_IFETCH_MISS */
+    { 0x0085, 0x0086 },  /*  5 ITLB_MISS             IFU_MEM_STALL */
+    { 0x0043, 0x0045 },  /*  6 DATA_MEM_REFS         DCU_LINES_IN */
+    { 0x0F28, 0x0F29 },  /*  7 L2_IFETCH             L2_LD */
+    { 0x0024, 0x0F2A },  /*  8 L2_LINES_IN           L2_ST */
+    { 0x00A2, 0x00D2 },  /*  9 RESOURCE_STALLS       PARTIAL_RAT_STALLS */
+    { 0x0003, 0x00E2 },  /* 10 LD_BLOCKS             BTB_MISSES */
+    { 0x0048, 0x00E6 },  /* 11 DCU_MISS_OUTSTANDING  BACLEARS */
+    { 0x0079, 0x00D0 },  /* 12 CPU_CLK_UNHALTED      INST_DECODED */
+};
+enum { PMC_LR, PMC_GPU, PMC_REST, PMC_GROUPS };
+static unsigned pmc_acc[PMC_GROUPS][2], pmc_last[2], pmc_set;
+static int pmc_state;  /* 0 untested, 1 counting, -1 unavailable */
+
+/* Same exclusive attribution as the clock. The renderer group matches the
+ * scopes whose times the reader adds up: gp0, texture, vram, display, replay,
+ * blit and present, with the cache refill parts already folded into texture. */
+static unsigned pmc_group(unsigned zone)
+{
+    if (zone == XP_lightrec) return PMC_LR;
+    if (zone == XP_gp0 || zone == XP_texture || zone == XP_vram ||
+        (zone >= XP_display && zone <= XP_present) ||
+        (zone >= XP_idx_decode && zone <= XP_pal_fill)) return PMC_GPU;
+    return PMC_REST;
+}
+static void pmc_arm(unsigned set)
+{
+    pmc_set = set % PMC_SETS;
+    memset(pmc_acc, 0, sizeof(pmc_acc));
+    pmc_select(pmc_events[pmc_set][0], pmc_events[pmc_set][1]);
+    pmc_last[0] = pmc_read(0);
+    pmc_last[1] = pmc_read(1);
+}
+/* Counts are below 2^32 per vblank, so the low word and modular
+ * subtraction are enough. */
+static void pmc_charge(unsigned zone)
+{
+    unsigned a = pmc_read(0), b = pmc_read(1), g = pmc_group(zone);
+    pmc_acc[g][0] += a - pmc_last[0];
+    pmc_acc[g][1] += b - pmc_last[1];
+    pmc_last[0] = a;
+    pmc_last[1] = b;
 }
 #endif
 
@@ -322,7 +506,7 @@ static int dump_rows(void)
         const struct frame *f = &frames[i];
         /* Metadata <= 160 bytes plus <= 170 integers at <= 11 bytes each.
          * The optional trace streams separately through the same buffer. */
-        if (used > sizeof(buffer) - 2048 && !flush_buffer()) return 0;
+        if (used > sizeof(buffer) - 2304 && !flush_buffer()) return 0;
         text(metadata);
         number(xp_done);
         number(start_vblank + i);
@@ -357,6 +541,128 @@ static int dump_rows(void)
     }
     return flush_buffer();
 }
+#ifdef XP_TRACE
+/* Block entry trace. It runs for a few vblanks straight after a capture is
+ * saved, so no timed row shares a vblank with it or with its file writes.
+ * The file is a list of records, each four words (tag, a, b, c) then data:
+ *   XPTR version, capture number, vblanks planned
+ *   SEG  vblank, entries, flags (1 last piece of the vblank, 2 buffer filled)
+ *        then one guest PC per block entry
+ *   BLK  rows, 0, 0, then rows of pc, code, first and last physical address,
+ *        code bytes, guest instructions
+ *   END  entries, blocks compiled while tracing, pieces that filled */
+#define TRACE_VBLANKS 8
+#define TRACE_BYTES (512 * 1024)
+#define TRACE_ROW (6 * sizeof(unsigned))
+unsigned *xp_trace_ptr, *xp_trace_end;
+static unsigned *trace_base;
+static unsigned trace_left, trace_total, trace_full, trace_compiles;
+static int trace_ok;
+
+static int trace_record(const char *tag, unsigned a, unsigned b, unsigned c,
+                        const void *data, unsigned bytes)
+{
+    unsigned head[4];
+    memcpy(head, tag, 4);
+    head[1] = a; head[2] = b; head[3] = c;
+    if (!trace_write(head, sizeof(head)) || (bytes && !trace_write(data, bytes)))
+        trace_ok = 0;
+    return trace_ok;
+}
+/* An incomplete trace is deleted. The capture it follows is already saved. */
+static void trace_stop(void)
+{
+    xp_trace_ptr = xp_trace_end = NULL;
+    trace_close(trace_ok);
+    trace_release(trace_base);
+    trace_base = NULL;
+    trace_left = 0;
+    quiet_reset();
+}
+static int trace_flush(unsigned vsync, int vblank_end)
+{
+    unsigned *p = xp_trace_ptr;
+    unsigned n = (unsigned)((p ? p : xp_trace_end) - trace_base);
+    xp_trace_ptr = NULL;
+    trace_total += n;
+    trace_full += !p;
+    if (!trace_record("SEG ", vsync, n, (vblank_end ? 1 : 0) | (p ? 0 : 2),
+                      trace_base, n * sizeof(unsigned))) {
+        trace_stop();
+        return 0;
+    }
+    xp_trace_ptr = trace_base;
+    return 1;
+}
+static void trace_table(void)
+{
+    if (used) trace_record("BLK ", used / TRACE_ROW, 0, 0, buffer, used);
+    used = 0;
+}
+static void trace_block(unsigned pc, const void *code, unsigned bytes, unsigned ops)
+{
+    unsigned row[6];
+    if (!trace_ok || !bytes) return;
+    if (used + TRACE_ROW > sizeof(buffer)) trace_table();
+    row[0] = pc;
+    row[1] = (unsigned)(size_t)code;
+    row[2] = trace_phys(code);
+    row[3] = trace_phys((const char *)code + bytes - 1);
+    row[4] = bytes;
+    row[5] = ops;
+    memcpy(buffer + used, row, TRACE_ROW);
+    used += TRACE_ROW;
+}
+static void trace_begin(void)
+{
+    unsigned bytes = TRACE_BYTES;
+    if (trace_left) return;
+    /* Free memory is short in a game. Take less instead of failing. */
+    while (bytes >= 65536 && !(trace_base = (unsigned *)trace_alloc(bytes))) bytes >>= 1;
+    if (!trace_base) return;
+    if (!trace_open()) {
+        trace_release(trace_base);
+        trace_base = NULL;
+        return;
+    }
+    trace_ok = 1;
+    trace_total = trace_full = trace_compiles = 0;
+    trace_left = TRACE_VBLANKS;
+    xp_trace_end = trace_base + bytes / sizeof(unsigned);
+    if (!trace_record("XPTR", 1, xp_file, TRACE_VBLANKS, NULL, 0)) {
+        trace_stop();
+        return;
+    }
+    xp_trace_ptr = trace_base;
+}
+/* The vblank numbered session_vblank has just ended. */
+static void trace_boundary(void)
+{
+    if (!trace_flush(session_vblank, 1)) return;
+    if (--trace_left) return;
+    trace_left = 1;   /* still tracing until the file is closed */
+    xp_trace_ptr = NULL;
+    used = 0;
+    xp_trace_blocks(trace_block);
+    trace_table();
+    trace_record("END ", trace_total, trace_compiles, trace_full, NULL, 0);
+    trace_stop();
+}
+/* Lightrec has returned. Write early so one vblank cannot fill the buffer. */
+static void trace_slice(void)
+{
+    unsigned *p = xp_trace_ptr;
+    if (!p || (unsigned)(p - trace_base) >= (unsigned)(xp_trace_end - trace_base) / 4)
+        trace_flush(session_vblank + 1, 0);
+}
+static void trace_abandon(void)
+{
+    if (!trace_left) return;
+    trace_ok = 0;
+    trace_stop();
+}
+#endif
+
 static void clear_io_status(void)
 {
     xp_drive = 0;
@@ -369,6 +675,9 @@ static void save_capture(void)
     const char *drive;
     xp_recording = 0;
     requested = 0;
+#ifdef XP_PMC
+    if (pmc_state > 0) pmc_stop();
+#endif
     /* At this point the timing window is closed. Reuse its rows unchanged
      * for each drive, never the read-only disc or a temporary cache drive. */
     for (drive = "EFG"; *drive; ++drive) {
@@ -389,6 +698,9 @@ static void save_capture(void)
 
 void xp_finish(void)
 {
+#ifdef XP_TRACE
+    trace_abandon();
+#endif
     /* During a soft reset only already-complete vblanks are valid. */
     if (xp_recording && xp_done) save_capture();
     started = xp_recording = requested = 0;
@@ -400,6 +712,9 @@ void xp_init(const char *disc, unsigned pal, unsigned interpreter, unsigned hle,
 {
     char game[11];
     unsigned i;
+#ifdef XP_TRACE
+    trace_abandon();
+#endif
     for (i = 0; i < 10 && disc && disc[i]; i++) {
         char c = disc[i];
         game[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -450,6 +765,9 @@ static void abort_capture(unsigned code)
 {
     xp_recording = requested = 0;
     xp_error = code;
+#ifdef XP_PMC
+    if (pmc_state > 0) pmc_stop();
+#endif
 }
 static void charge(xp_ticks now)
 {
@@ -459,6 +777,9 @@ static void charge(xp_ticks now)
     else
 #endif
     cost[stack[depth]] += now - last;
+#ifdef XP_PMC
+    if (pmc_state > 0) pmc_charge(stack[depth]);
+#endif
     last = now;
 }
 
@@ -512,11 +833,17 @@ void xp_leave(unsigned zone)
     }
     if (xp_recording) charge(stamp());
     --depth;
+#ifdef XP_TRACE
+    if (trace_left && zone == XP_lightrec) trace_slice();
+#endif
 }
 
 void xp_compile_done(unsigned pc, unsigned bytes, int replaced, int failed)
 {
     xp_leave(XP_compile);
+#ifdef XP_TRACE
+    if (trace_left) ++trace_compiles;
+#endif
     if (xp_recording) {
         xp_ticks dt = last - compile_start;
 #ifdef XP_JIT_TRACE
@@ -570,6 +897,13 @@ void xp_boundary(void)
     struct frame *f;
     if (!started) return;
     ++session_vblank;
+#ifdef XP_TRACE
+    /* A capture requested meanwhile starts once the trace is on disk. */
+    if (trace_left) {
+        trace_boundary();
+        if (trace_left) return;
+    }
+#endif
     if (!xp_recording) {
 #ifdef XP_PROBE
         quiet_tick();
@@ -593,6 +927,10 @@ void xp_boundary(void)
         clear_interval();
         clock_start = wall();
         last = stamp_start = compile_start = stamp();
+#ifdef XP_PMC
+        if (!pmc_state) pmc_state = pmc_probe() ? 1 : -1;
+        if (pmc_state > 0) pmc_arm(0);
+#endif
         ++xp_capture_id;
         xp_recording = 1;
         return;
@@ -637,6 +975,18 @@ void xp_boundary(void)
     xp_events.gte_sample_us = span_us(sampled[XP_GTE], elapsed, ticks);
     xp_events.hw_sample_us = span_us(sampled[XP_HW], elapsed, ticks);
 #endif
+#ifdef XP_PMC
+    /* pmc_set is the 1-based event pair, or 0 when the counters are unavailable. */
+    if (pmc_state > 0) {
+        xp_events.pmc_set = pmc_set + 1;
+        xp_events.pmc0_lr = pmc_acc[PMC_LR][0];
+        xp_events.pmc1_lr = pmc_acc[PMC_LR][1];
+        xp_events.pmc0_gpu = pmc_acc[PMC_GPU][0];
+        xp_events.pmc1_gpu = pmc_acc[PMC_GPU][1];
+        xp_events.pmc0_rest = pmc_acc[PMC_REST][0];
+        xp_events.pmc1_rest = pmc_acc[PMC_REST][1];
+    }
+#endif
     f->events = xp_events;
     f->max_compile_pc = peak_pc;
     f->max_compile_us = (unsigned)((peak_ticks * elapsed + ticks / 2) / ticks);
@@ -650,9 +1000,18 @@ void xp_boundary(void)
         xp_lr_avg /= n;
         xp_jit_avg /= n;
     }
-    if (requested || xp_done == XP_CAPACITY) { save_capture(); return; }
+    if (requested || xp_done == XP_CAPACITY) {
+        save_capture();
+#ifdef XP_TRACE
+        if (xp_file && !xp_error) trace_begin();
+#endif
+        return;
+    }
     stamp_start = compile_start = now;
     clock_start = q;
     clear_interval();
+#ifdef XP_PMC
+    if (pmc_state > 0) pmc_arm(pmc_set + 1);
+#endif
 }
 #endif

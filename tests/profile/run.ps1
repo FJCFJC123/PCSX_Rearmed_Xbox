@@ -200,7 +200,7 @@ try {
     & .\hud_test.exe
     if ($LASTEXITCODE) { throw 'Test failure in hud_test' }
 
-    foreach ($target in @('primitive_test', 'pgxp_test', 'recorder_test', 'clock_io_test', 'frametime_test', 'controls_test', 'fan_test', 'cache_test', 'routing_test', 'readback_test', 'texture_test', 'driver2_test', 'jit_test', 'combined_test', 'probe_test', 'general_test', 'voice_test')) {
+    foreach ($target in @('primitive_test', 'pgxp_test', 'recorder_test', 'clock_io_test', 'frametime_test', 'controls_test', 'fan_test', 'cache_test', 'routing_test', 'readback_test', 'texture_test', 'driver2_test', 'jit_test', 'combined_test', 'probe_test', 'pmc_test', 'trace_test', 'general_test', 'voice_test')) {
         & cl.exe /nologo /W4 /O2 /I. "/I$PSScriptRoot" "/I$repo\xbox" "$PSScriptRoot\$target.c" "/Fe:$target.exe"
         if ($LASTEXITCODE) { throw "Compiler failure in $target" }
         & ".\$target.exe"
@@ -239,6 +239,11 @@ try {
     if ($LASTEXITCODE) { throw 'Compiler failure in Lightrec retag test' }
     & .\retag_test.exe
     if ($LASTEXITCODE) { throw 'JIT retag or guest code invalidation regression' }
+    # The block entry trace in the real x86 dispatcher.
+    & cl.exe @flags /DXP_TRACE /wd4129 "$PSScriptRoot\trace_hook_test.c" @lr @jit "$third\lightrec\tlsf\tlsf.c" /Fe:trace_hook_test.exe /link /OPT:REF
+    if ($LASTEXITCODE) { throw 'Compiler failure in dispatcher trace test' }
+    & .\trace_hook_test.exe
+    if ($LASTEXITCODE) { throw 'Dispatcher block trace regression' }
     & python -B "$PSScriptRoot\test_combined.py"
     if ($LASTEXITCODE) { throw 'Combined recorder tests failed' }
     & python -B "$PSScriptRoot\test_report.py"
@@ -249,6 +254,14 @@ try {
     if ($LASTEXITCODE) { throw 'Synthetic trace failed to decode' }
     & python -B "$repo\tools\profile_report.py" jit.csv jit_many.csv --out jit.html --json jit.json --jit-csv attempts.csv
     if ($LASTEXITCODE) { throw 'JIT trace export failed' }
+    & python -B "$repo\tools\profile_report.py" pmc.csv pmc_off.csv --out pmc_full.html
+    if ($LASTEXITCODE) { throw 'Event counter capture failed to decode' }
+    & python -B "$repo\tools\pmc_report.py" pmc.csv pmc_off.csv --out pmc.html --csv pmc_events.csv
+    if ($LASTEXITCODE) { throw 'Event counter report failed' }
+    & python -B "$PSScriptRoot\test_footprint.py"
+    if ($LASTEXITCODE) { throw 'Footprint report tests failed' }
+    & python -B "$repo\tools\footprint_report.py" trace.trc --out footprint.html --csv footprint.csv
+    if ($LASTEXITCODE) { throw 'Block trace failed to decode' }
     Write-Output "Test output in $test"
 } finally {
     Pop-Location

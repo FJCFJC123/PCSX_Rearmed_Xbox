@@ -30,8 +30,14 @@ unsigned xp_small_pool = 1;
 #ifdef XP_GENERAL
 unsigned xp_run_mode = 2;
 #endif
+/* The event counters add seven words to each of the 600 vblank rows. */
+#ifdef XP_PMC
+#define COMBINED_LIMIT (896 * 1024 + XP_CAPACITY * 7 * sizeof(unsigned))
+#else
+#define COMBINED_LIMIT (896 * 1024)
+#endif
 typedef char combined_memory_limit[(sizeof(frames)+sizeof(attempts)+sizeof(tags)+
-    sizeof(reads)+sizeof(scratch)+sizeof(scratch_widths) <= 896 * 1024) ? 1 : -1];
+    sizeof(reads)+sizeof(scratch)+sizeof(scratch_widths) <= COMBINED_LIMIT) ? 1 : -1];
 
 /* Grow to 1024 total, then allocate the usual 1024 nodes per pool.
  * Every pool is still initialized, linked and freed by Lightning. */

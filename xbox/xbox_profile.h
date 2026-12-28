@@ -24,7 +24,15 @@ extern "C" {
 #ifdef XP_COMBINED
 #ifdef XP_GENERAL
 #ifdef XP_PROBE
+#ifdef XP_PMC
+/* Schema 11 adds the Pentium III event counters. One event pair per vblank,
+ * split between Lightrec, the renderer scopes and everything else. */
+#define XP_CSV_VERSION "11"
+#define XP_PMC_COUNTS(X) X(pmc_set) X(pmc0_lr) X(pmc1_lr) X(pmc0_gpu) X(pmc1_gpu) \
+ X(pmc0_rest) X(pmc1_rest)
+#else
 #define XP_CSV_VERSION "10"
+#endif
 #define XP_DEVICE_COUNTS(X) X(draw_calls) X(draw_us) X(draw_peak_us) X(vertex_bytes) \
  X(upload_bytes) X(band_pixels) X(readback_us) X(open_checks) X(open_pending) \
  X(end_checks) X(end_pending) X(gte_calls) X(gte_samples) X(gte_sample_us) \
@@ -58,9 +66,15 @@ extern unsigned xp_run_mode, xp_poll_site;
 #else
 #define XP_GENERAL_COUNTS(X)
 #endif
-#define XP_COMBINED_COUNTS(X) X(pool_mode) X(hw_reads) X(jit_tags) X(tag_omitted) XP_GENERAL_COUNTS(X) XP_DEVICE_COUNTS(X)
+#define XP_COMBINED_COUNTS(X) X(pool_mode) X(hw_reads) X(jit_tags) X(tag_omitted) XP_GENERAL_COUNTS(X) XP_DEVICE_COUNTS(X) XP_PMC_COUNTS(X)
 #ifndef XP_DEVICE_COUNTS
 #define XP_DEVICE_COUNTS(X)
+#endif
+#ifndef XP_PMC_COUNTS
+#ifdef XP_PMC
+#error XP_PMC requires XP_PROBE
+#endif
+#define XP_PMC_COUNTS(X)
 #endif
 extern unsigned xp_small_pool, xp_sample_at;
 struct lightrec_state;
@@ -127,6 +141,17 @@ extern unsigned xp_cpu_percent;
 void xp_enter(unsigned zone);
 void xp_leave(unsigned zone);
 void xp_compile_done(unsigned pc, unsigned bytes, int replaced, int failed);
+#ifdef XP_TRACE
+#ifndef XP_PMC
+#error XP_TRACE requires XP_PMC
+#endif
+/* Block entry trace, taken for a few vblanks straight after a capture is
+ * saved. The dispatcher appends each guest PC it enters while the pointer
+ * is set, and clears the pointer when the buffer is full. */
+extern unsigned *xp_trace_ptr, *xp_trace_end;
+typedef void (*xp_block_fn)(unsigned pc, const void *code, unsigned bytes, unsigned ops);
+void xp_trace_blocks(xp_block_fn emit);   /* every compiled block, from the Lightrec plugin */
+#endif
 #ifdef __cplusplus
 }
 #endif

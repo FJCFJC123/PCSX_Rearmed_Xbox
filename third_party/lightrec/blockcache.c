@@ -41,6 +41,23 @@ struct block * lightrec_find_block(struct blockcache *cache, u32 pc)
 	return NULL;
 }
 
+#ifdef XP_TRACE
+/* Every block that has compiled code, for the block entry trace. */
+void lightrec_xp_blocks(struct blockcache *cache,
+			void (*emit)(unsigned pc, const void *code,
+				     unsigned bytes, unsigned ops))
+{
+	struct block *block;
+	unsigned int i;
+
+	for (i = 0; i < LUT_SIZE; i++)
+		for (block = cache->lut[i]; block; block = block->next)
+			if (block->function)
+				emit(block->pc, (const void *)block->function,
+				     block->code_size, block->nb_ops);
+}
+#endif
+
 struct block * lightrec_find_block_from_lut(struct blockcache *cache,
 					    u16 lut_entry, u32 addr_in_block)
 {

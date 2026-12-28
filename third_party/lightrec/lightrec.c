@@ -1196,6 +1196,21 @@ static void sync_next_pc(jit_state_t *_jit)
 	}
 }
 
+#ifdef XP_TRACE
+/* Declared here so a PC test can build Lightrec with the trace alone. */
+extern unsigned *xp_trace_ptr, *xp_trace_end;
+void lightrec_xp_blocks(struct blockcache *cache,
+			void (*emit)(unsigned pc, const void *code,
+				     unsigned bytes, unsigned ops));
+
+void lightrec_xp_trace_blocks(struct lightrec_state *state,
+			      void (*emit)(unsigned pc, const void *code,
+					   unsigned bytes, unsigned ops))
+{
+	lightrec_xp_blocks(state->block_cache, emit);
+}
+#endif
+
 static struct block * generate_dispatcher(struct lightrec_state *state)
 {
 	struct block *block;
@@ -1232,6 +1247,26 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		jit_movr(JIT_V(i + FIRST_REG), JIT_V(i + FIRST_REG));
 
 	loop = jit_label();
+
+#ifdef XP_TRACE
+	/* Block entry trace. Every block is entered from here with its guest
+	 * PC in V0. Append it while the recorder has a buffer armed, and
+	 * clear the pointer when the buffer is full. R1 and R2 are free. */
+	{
+		jit_node_t *idle, *room;
+
+		jit_ldi(JIT_R1, &xp_trace_ptr);
+		idle = jit_beqi(JIT_R1, 0);
+		jit_str_i(JIT_R1, JIT_V0);
+		jit_addi(JIT_R1, JIT_R1, 4);
+		jit_ldi(JIT_R2, &xp_trace_end);
+		room = jit_bltr_u(JIT_R1, JIT_R2);
+		jit_movi(JIT_R1, 0);
+		jit_patch(room);
+		jit_sti(&xp_trace_ptr, JIT_R1);
+		jit_patch(idle);
+	}
+#endif
 
 	if (!arch_has_fast_mask())
 		jit_movi(JIT_R1, 0x1fffffff);

@@ -10,9 +10,9 @@ from html import escape
 from pathlib import Path
 
 if __package__:
-    from . import jit_report, combined_report, device_report
+    from . import jit_report, combined_report, device_report, pmc_report
 else:
-    import jit_report, combined_report, device_report
+    import jit_report, combined_report, device_report, pmc_report
 
 SCOPE = {
     "lightrec": ("Lightrec execution", "libpcsxcore/lightrec/plugin.c · lightrec_execute"),
@@ -87,7 +87,10 @@ def load(path):
                             set(device_report.FIELDS + device_report.SCREEN + device_report.BOOT)): 9,
                   frozenset(FIELDS | PROBE_FIELDS | jit_report.FIELDS | combined_report.FIELDS |
                             combined_report.GENERAL_FIELDS | set(combined_report.AUDIT_COUNTS) |
-                            set(device_report.FIELDS + device_report.SCREEN + device_report.BOOT + device_report.MEMORY)): 10}.get(frozenset(keys))
+                            set(device_report.FIELDS + device_report.SCREEN + device_report.BOOT + device_report.MEMORY)): 10}
+        # Schema 11 is schema 10 plus the event counter columns.
+        schema[frozenset(next(k for k, v in schema.items() if v == 10) | set(pmc_report.FIELDS))] = 11
+        schema = schema.get(frozenset(keys))
         if not schema or len(reader.fieldnames) != len(keys):
             raise ValueError("unexpected CSV header")
         rows = []
@@ -122,6 +125,8 @@ def load(path):
                 tag_used = combined_report.validate(d, tag_used)
             if schema >= 8:
                 device_report.validate(d, not rows)
+                if schema >= 11:
+                    pmc_report.validate(d)
                 if rows and any(d[k] != rows[0][k] for k in device_report.output_fields(schema)):
                     raise ValueError(f"changed output size at line {i}")
             rows.append(d)
