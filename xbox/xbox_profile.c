@@ -200,11 +200,11 @@ static __declspec(noinline) int pmc_probe(void)
 #endif
 
 static HANDLE output;
-static char output_path[] = "E:\\PS1Prof\\" XP_STR(XP_BUILD) "0000.csv";
+static char output_path[] = "D:\\PS1Prof\\" XP_STR(XP_BUILD) "0000.csv";
 
 static int open_capture(void)
 {
-    char dir[] = "E:\\PS1Prof";
+    char dir[] = "D:\\PS1Prof";
     unsigned next;
     dir[0] = output_path[0] = attempt_drive;
     if (!CreateDirectory(dir, NULL)) {
@@ -707,8 +707,10 @@ static void save_capture(void)
     if (pmc_state > 0) pmc_stop();
 #endif
     /* At this point the timing window is closed. Reuse its rows unchanged
-     * for each drive, never the read-only disc or a temporary cache drive. */
-    for (drive = "EFG"; *drive; ++drive) {
+     * for each drive. D: is the folder default.xbe runs from; when that is
+     * a read-only disc the open fails and the data partitions are tried.
+     * Never E: (dashboard and save data) or a temporary cache drive. */
+    for (drive = "DFG"; *drive; ++drive) {
         unsigned previous = serial;
         attempt_drive = *drive;
         if (!open_capture()) continue;

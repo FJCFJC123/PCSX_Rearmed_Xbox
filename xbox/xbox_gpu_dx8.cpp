@@ -1472,7 +1472,9 @@ static void ov_row(int x, int y, const char *label, unsigned val, DWORD c)
 	ov_u2s(val, num);
 	ov_text(x + 4*adv, y, num, c);   /* value after the 3-char label + 1 gap */
 }
-static void ov_flush(void)   /* emit the accumulated overlay quads as one draw call */
+/* emit the accumulated overlay quads as one draw call. darken = multiply the
+ * frame by the quad color (dest * color) instead of replacing it. */
+static void ov_flush(int darken = 0)
 {
 	if (g_ov_n <= 0) return;
 #ifdef PSX_PROFILE
@@ -1486,9 +1488,15 @@ static void ov_flush(void)   /* emit the accumulated overlay quads as one draw c
 	g_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_DISABLE);
 #endif
 	g_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+	g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, darken ? TRUE : FALSE);
+	if (darken) {
+		g_dev->SetRenderState(D3DRS_BLENDOP,   D3DBLENDOP_ADD);
+		g_dev->SetRenderState(D3DRS_SRCBLEND,  D3DBLEND_ZERO);
+		g_dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+	}
 	g_dev->SetVertexShader(FVF_OVERLAY);
 	g_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, g_ov_n / 3, g_ov, sizeof(OverlayVertex));
+	if (darken) g_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
 	g_ov_n = 0;
 	g_bmode = -1; g_bslot = -1; g_bblend = 0;   /* force next batch to re-apply states */
 	invalidate_state_cache();
@@ -2285,6 +2293,58 @@ extern "C" void xbox_dx8_bb_snapshot_end(void)
 	snap_reopen_scene();
 }
 
+/* Video > Scanlines and Video > Show FPS. Like the fan panel, these draw only
+ * on the outgoing frame, never into the persistent PS1 pages (a darkening pass
+ * there would compound every frame).
+ *
+ * Scanlines: one dark line at the bottom of each of 240 picture rows, as a
+ * single multiply-blended batch. Skipped when a row is under 2 output lines
+ * (16:9 letterbox on a 480-line output), where it would only dim the picture. */
+#define SCAN_ROWS  240
+#define SCAN_SHADE 0xff8c8c8c   /* dark lines keep ~55% brightness */
+static void draw_scanlines(void)
+{
+	int i, thick = g_img_h / (SCAN_ROWS * 2);   /* 1 @ 480/720, 2 @ 1080 */
+	if (g_img_h < SCAN_ROWS * 2) return;
+	g_ov_n = 0;
+	for (i = 0; i < SCAN_ROWS; i++) {
+		int bottom = g_img_y + (i + 1) * g_img_h / SCAN_ROWS;
+		ov_rect((float)g_img_x, (float)(bottom - thick), (float)g_img_w, (float)thick, SCAN_SHADE);
+	}
+	ov_flush(1);
+}
+
+/* Small frame-rate readout in the top-right of the picture, inset to stay
+ * inside CRT overscan. The debug overlay has its own FPS row in that corner. */
+static void draw_fps_counter(void)
+{
+	char num[12];
+	int s = ov_scale(), cell = 2 * s, n = 0, w, h = 5 * cell;
+	unsigned fps = g_pace.fps > 999 ? 999 : g_pace.fps;
+	int x, y;
+	ov_u2s(fps, num);
+	while (num[n]) ++n;
+	w = n * 4 * cell - cell;                    /* glyphs are 3 cells wide + 1 gap */
+	x = g_img_x + g_img_w - g_img_w / 20 - w;
+	y = g_img_y + g_img_h / 20;
+	g_ov_n = 0;
+	ov_rect((float)(x - 2*s), (float)(y - 2*s), (float)(w + 4*s), (float)(h + 4*s), 0xff101824);
+	ov_text(x, y, num, 0xfff3f7ff);
+	ov_flush();
+}
+
+/* scanlines = 0 where the target is not a fresh copy of the picture. */
+static void draw_user_overlays(int scanlines)
+{
+	int scan = scanlines && g_gui_settings.scanlines;
+	int fps  = g_gui_settings.show_fps && !xbox_debug_overlay_enabled();
+	if (!scan && !fps) return;
+	set_states();
+	g_dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+	if (scan) draw_scanlines();
+	if (fps)  draw_fps_counter();
+}
+
 /* Draw only on the outgoing frame, never into persistent PS1 pages.
  * Use the diagnostic bitmap font so this works without the debug overlay
  * or launcher textures. Sizes below are in 360-line design units. */
@@ -2414,7 +2474,7 @@ extern "C" void xbox_dx8_present_vram(int src_x, int src_y, int w, int h,
 	if (g_p8_spike) p8_spike_draw();
 	if (!g_comp_tex) draw_profile_overlays(flush, spin_d);  /* direct back buffer */
 #endif
-	if (!g_comp_tex) draw_fan_panel();
+	if (!g_comp_tex) { draw_user_overlays(0); draw_fan_panel(); }
 	if (g_page_w == g_fb_w) clear_pillarbox_bars();
 
 	if (g_scene) { g_dev->EndScene(); g_scene = 0; }
@@ -2449,6 +2509,7 @@ extern "C" void xbox_dx8_present_vram(int src_x, int src_y, int w, int h,
 				if (rgb24_vram)     present_fmv_quad(rgb24_vram, src_x, src_y, w, h);
 				else if (g_show_rt) present_rt_quad();   /* NV-B2 validation: show the VRAM-RT */
 				else                present_comp_quad();
+				draw_user_overlays(1);   /* scanlines + FPS, under the debug/fan panels */
 #ifdef PSX_PROFILE
 				/* Draw last, onto the rotating flip surface. The off-screen PS1
 				 * bands remain clean and the FMV/RT paths also get the HUD.

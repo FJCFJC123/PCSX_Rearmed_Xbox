@@ -48,7 +48,7 @@ extern "C" void xbox_gui_audio_shutdown(void);
 /* settings the boot path / audio wire read; defaults match the old hardcoded config */
 extern "C" { xbox_gui_settings_t g_gui_settings =
 	{ 0, 0, 0, 0, 0, 100, 1, 1, 0, /*xa*/1, /*cdda*/1, /*hw_spu*/0,
-	  /*clock*/1, /*diag*/0, /*chd_live*/1, /*gui_sfx*/0 }; }
+	  /*clock: always wall-clock*/0, /*diag*/0, /*chd_live: always live*/1, /*gui_sfx*/0 }; }
 
 /* ---- theme (ARGB) ---- */
 #define COL_BG        0xff141a26   /* screen background */
@@ -119,13 +119,13 @@ static const char *onoff_v[]  = { "Off", "On" };
 static const char *aspect_v[] = { "4:3", "Stretch", "16:9" };
 static const char *interp_v[] = { "None", "Simple", "Gaussian", "Cubic" };
 static const char *mem_v[]    = { "64 MB", "128 MB" };
-static const char *clock_v[]  = { "Wall-clock", "Audio-driven" };
 static const char *sort_v[]   = { "Name", "Recent" };
-static const char *chd_v[]    = { "Preload", "Live" };
 static const char *pgxp_v[]   = { "Off", "Geometry", "Memory", "Full" };
 static const char *res_v[]    = { "480 (SD)", "720p", "1080i" };  /* output resolution */
 
-enum { VID_DEBUG_ROW = 6, VID_RES_ROW, XBOX_FTP_ROW = 3, XBOX_FAN_ROW };
+/* Row indices: keep in step with the vid_rows / xbox_rows tables below. */
+enum { VID_ASPECT_ROW, VID_RES_ROW, VID_PGXP_ROW, VID_SCAN_ROW, VID_FPS_ROW, VID_DEBUG_ROW };
+enum { XBOX_FTP_ROW, XBOX_FAN_ROW, XBOX_SFX_ROW };
 static int g_is128;   /* set in xbox_gui_run from GlobalMemoryStatus */
 
 static setrow sys_rows[] = {
@@ -136,14 +136,12 @@ static setrow sys_rows[] = {
 	{ "PS1 CPU",    ROW_CHOICE, speed_v,  4, 0, 0 },
 };
 static setrow vid_rows[] = {
-	{ "Aspect Ratio", ROW_CHOICE, aspect_v, 3, 0, 0 },
-	{ "Smoothing",    ROW_CHOICE, onoff_v,  2, 0, 0 },
-	{ "Dithering",    ROW_CHOICE, onoff_v,  2, 1, 0 },
-	{ "Scanlines",    ROW_CHOICE, onoff_v,  2, 0, 0 },
-	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },
-	{ "PGXP",         ROW_CHOICE, pgxp_v,   4, 0, 0 },
-	{ "Debug Overlay",ROW_CHOICE, onoff_v, 2, 0, 0 },   /* VID_DEBUG_ROW */
+	{ "Aspect Ratio", ROW_CHOICE, aspect_v, 3, 0, 0 },   /* VID_ASPECT_ROW */
 	{ "Resolution",   ROW_CHOICE, res_v,    3, 0, 0 },   /* VID_RES_ROW */
+	{ "PGXP",         ROW_CHOICE, pgxp_v,   4, 0, 0 },   /* VID_PGXP_ROW */
+	{ "Scanlines",    ROW_CHOICE, onoff_v,  2, 0, 0 },   /* VID_SCAN_ROW */
+	{ "Show FPS",     ROW_CHOICE, onoff_v,  2, 0, 0 },   /* VID_FPS_ROW */
+	{ "Debug Overlay",ROW_CHOICE, onoff_v,  2, 0, 0 },   /* VID_DEBUG_ROW */
 };
 static setrow aud_rows[] = {
 	{ "Volume",        ROW_SLIDER, 0, 0, 100, 0 },
@@ -155,11 +153,9 @@ static setrow aud_rows[] = {
 	{ "HW SPU",        ROW_CHOICE, onoff_v, 2, 0, 0 },   /* hardware-SPU prototype (branch hard-spu) */
 };
 static setrow xbox_rows[] = {
-	{ "Master Clock", ROW_CHOICE, clock_v, 2, 0, 0 },
-	{ "CHD Mode",     ROW_CHOICE, chd_v,   2, 0, 0 },
-	{ "GUI Sound",    ROW_CHOICE, onoff_v, 2, 1, 0 },
-	{ "FTP",          ROW_CHOICE, onoff_v, 2, 0, 0 },
-	{ "Fan Override", ROW_SLIDER, 0, 0, FAN_AUTO, 0 },
+	{ "FTP",          ROW_CHOICE, onoff_v, 2, 0, 0 },          /* XBOX_FTP_ROW */
+	{ "Fan Override", ROW_SLIDER, 0, 0, FAN_AUTO, 0 },         /* XBOX_FAN_ROW */
+	{ "GUI Sound",    ROW_CHOICE, onoff_v, 2, 1, 0 },          /* XBOX_SFX_ROW */
 };
 
 /* Intentionally unsaved. Each game starts under system control unless
@@ -273,22 +269,22 @@ static void gui_load_settings(void)
 	aud_rows[4].val = clampi(g_gui_settings.cd_audio,   0, 1);
 	aud_rows[5].val = clampi(g_gui_settings.xa_pitch,   0, 1);
 	aud_rows[6].val = clampi(g_gui_settings.hw_spu,     0, 1);
-	xbox_rows[0].val = clampi(g_gui_settings.master_clock, 0, 1);
 	vid_rows[VID_DEBUG_ROW].val = xbox_debug_overlay_enabled();
-	xbox_rows[1].val = clampi(g_gui_settings.chd_live,     0, 1);
-	xbox_rows[2].val = clampi(g_gui_settings.gui_sfx,      0, 1);
+	xbox_rows[XBOX_SFX_ROW].val = clampi(g_gui_settings.gui_sfx, 0, 1);
 	xbox_rows[XBOX_FTP_ROW].val = g_gui_settings.ftp_enabled == 1;
-	vid_rows[0].val  = clampi(g_gui_settings.aspect,       0, 2);   /* aspect ratio */
-	vid_rows[5].val  = clampi(g_gui_settings.pgxp,         0, 3);   /* PGXP mode */
+	vid_rows[VID_ASPECT_ROW].val = clampi(g_gui_settings.aspect, 0, 2);   /* aspect ratio */
+	vid_rows[VID_PGXP_ROW].val   = clampi(g_gui_settings.pgxp,   0, 3);   /* PGXP mode */
+	vid_rows[VID_SCAN_ROW].val   = g_gui_settings.scanlines == 1;
+	vid_rows[VID_FPS_ROW].val    = g_gui_settings.show_fps == 1;
 	vid_rows[VID_RES_ROW].val = clampi(g_gui_settings.video_mode, 0, g_is128 ? 2 : 1); /* 64MB: up to 720p */
 	vid_rows[VID_RES_ROW].nchoices = g_is128 ? 3 : 2;   /* 64MB: 480/720p only (1080i needs 128MB) */
 	/* Memory/Full need the 128MB upper-bank RAM shadow -> on a 64MB console only
 	 * offer Off/Geometry (the boot path also clamps, this just hides the choices). */
 	if (xbox_dx8_ram_mb() < 96) {
-		vid_rows[5].nchoices = 2;
-		if (vid_rows[5].val > PGXP_GEOMETRY) vid_rows[5].val = PGXP_GEOMETRY;
+		vid_rows[VID_PGXP_ROW].nchoices = 2;
+		if (vid_rows[VID_PGXP_ROW].val > PGXP_GEOMETRY) vid_rows[VID_PGXP_ROW].val = PGXP_GEOMETRY;
 	} else {
-		vid_rows[5].nchoices = 4;
+		vid_rows[VID_PGXP_ROW].nchoices = 4;
 	}
 	dir_rows[0].disp = g_path_roms;
 	dir_rows[1].disp = g_path_covers;
@@ -311,16 +307,18 @@ static void gui_commit_settings(void)
 	g_gui_settings.cd_audio   = aud_rows[4].val;   /* CD Audio */
 	g_gui_settings.xa_pitch   = aud_rows[5].val;   /* XA Pitch */
 	g_gui_settings.hw_spu     = aud_rows[6].val;   /* HW SPU prototype */
-	g_gui_settings.master_clock = xbox_rows[0].val;
+	g_gui_settings.master_clock = 0;   /* always wall-clock (option removed) */
 	g_gui_settings.diag_overlay = vid_rows[VID_DEBUG_ROW].val;
 #ifdef XP_GENERAL
 	/* A previous debug selection must not leave a hidden mode override. */
 	if (!xbox_debug_overlay_enabled()) xp_run_mode = 2;
 #endif
-	g_gui_settings.chd_live     = xbox_rows[1].val;
-	g_gui_settings.gui_sfx      = xbox_rows[2].val;
-	g_gui_settings.aspect       = vid_rows[0].val;   /* 4:3 / Stretch / 16:9 */
-	g_gui_settings.pgxp         = vid_rows[5].val;
+	g_gui_settings.chd_live     = 1;   /* always live decode (option removed) */
+	g_gui_settings.gui_sfx      = xbox_rows[XBOX_SFX_ROW].val;
+	g_gui_settings.aspect       = vid_rows[VID_ASPECT_ROW].val;   /* 4:3 / Stretch / 16:9 */
+	g_gui_settings.pgxp         = vid_rows[VID_PGXP_ROW].val;
+	g_gui_settings.scanlines    = vid_rows[VID_SCAN_ROW].val;
+	g_gui_settings.show_fps     = vid_rows[VID_FPS_ROW].val;
 	g_gui_settings.video_mode   = clampi(vid_rows[VID_RES_ROW].val, 0, g_is128 ? 2 : 1);  /* 64MB: up to 720p */
 	xbox_config_save();
 }
@@ -1674,7 +1672,10 @@ extern "C" const char *xbox_gui_run(void *device)
 				if (right) focus = F_EXIT;
 				if (a_press || (pressed & XINPUT_GAMEPAD_START)) return launch_sel();  /* launch */
 			} else if (focus == F_EXIT) {
-				if (a_press) xbox_exit_dashboard();   /* saves settings; does not return */
+				if (a_press) {
+					gui_commit_settings();            /* menu rows -> settings, so edits made without a launch are kept */
+					xbox_exit_dashboard();            /* saves settings; does not return */
+				}
 				else if (up || left || b_press) focus = F_LIST;
 			} else if (focus == F_FILT) {
 				if (a_press) { g_gutter = 1; g_gut_sel = g_active_filter; g_gut_top = g_gut_sel > GUT_VIS-1 ? g_gut_sel - GUT_VIS + 1 : 0; }

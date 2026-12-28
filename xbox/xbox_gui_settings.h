@@ -42,6 +42,8 @@ typedef struct {
 	                   * in the GUI takes effect via a soft reset. Forced to 0 on 64MB. */
 	int cpu_speed;    /* Launch only. 0 = normal, 1/2/3 = 1.25/1.5/1.67x dynarec. */
 	int ftp_enabled;  /* menu only, off by default */
+	int scanlines;    /* Video > Scanlines: 0/1, drawn on the outgoing frame */
+	int show_fps;     /* Video > Show FPS: 0/1 small top-right counter */
 } xbox_gui_settings_t;
 
 extern xbox_gui_settings_t g_gui_settings;
