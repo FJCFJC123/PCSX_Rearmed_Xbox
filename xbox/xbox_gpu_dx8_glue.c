@@ -65,6 +65,7 @@ static void dump_vram_full(void)
  *                   BLUE  = textured draws/4 (1px each).
  * A green bar that fills the screen every frame == the cache is thrashing. */
 static int g_off_x, g_off_y;       /* GP0(E5) drawing offset */
+static int g_mask_tile_run;        /* opaque triangles following an offscreen tile clear */
 /* ACCURATE screen origin: PS1 has no explicit "buffer origin"; the set of DISPLAY-src values
  * (GP1 05) reveals the framebuffer bases. The buffer a primitive lands in = the largest base
  * <= its E5 offset. screen = vertex + off - base: == vertex for screen-relative games (off ==
@@ -1294,7 +1295,18 @@ static int defer_upload(int x, int y, int w, int h)
 	return 1;
 }
 
-int  renderer_init(void)    { memset(mask_parts, 0, sizeof(mask_parts)); xbox_gpu_mask_mode = 0; page_upload.rows = 0; uploaded_display = 0; pending_count = 0; page_y[0] = page_y[1] = -1; saved_rect.valid = 0; return xbox_dx8_init(); }
+int  renderer_init(void)
+{
+	memset(mask_parts, 0, sizeof(mask_parts));
+	xbox_gpu_mask_mode = 0;
+	g_mask_tile_run = 0;
+	page_upload.rows = 0;
+	uploaded_display = 0;
+	pending_count = 0;
+	page_y[0] = page_y[1] = -1;
+	saved_rect.valid = 0;
+	return xbox_dx8_init();
+}
 void renderer_finish(void)  { xbox_dx8_finish(); }
 void renderer_notify_screen_change(const struct psx_gpu_screen *s)
 {
@@ -1316,7 +1328,7 @@ void renderer_notify_screen_change(const struct psx_gpu_screen *s)
 	(void)s;
 #endif
 }
-void renderer_sync_ecmds(uint32_t *ecmds) { (void)ecmds; }
+void renderer_sync_ecmds(uint32_t *ecmds) { (void)ecmds; g_mask_tile_run = 0; }
 /* debug accessor: raw PS1 VRAM pointer for the backend's F12 gpu.vram view (PC). */
 const unsigned short *xbox_glue_gpu_vram(void) { return (const unsigned short *)gpu.vram; }
 /* Sample a rendered 15-bit display at native pixel centers. Leave
@@ -1584,6 +1596,7 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 void renderer_update_caches(int x, int y, int w, int h, int sc)
 {
 	(void)sc;
+	g_mask_tile_run = 0;
 	row_copy.valid = 0;
 	update_vram(x, y, w, h, -1, -1);
 }
@@ -1953,6 +1966,63 @@ static int refresh_scale(int w, int h)
 	return h;
 }
 
+/* Crash 3 draws silhouettes into 64x64 VRAM tiles and samples each
+ * 0x1111 word as four 4-bit indices. Both P8 and expanded textures
+ * read CPU VRAM. Match an aligned, offscreen black clear with the
+ * same drawing area and origin, so the following vertices are local. */
+static int mask_tile_clear(int x, int y, int w, int h, uint32_t c, const uint32_t *regs)
+{
+	if (w != 64 || h != 64 || ((x | y) & 63) || (c & 0xffffff) ||
+	    (unsigned)x > 1024 - 64 || (unsigned)y > 512 - 64 ||
+	    !gpu.vram || (regs[6] & 3) || x != g_off_x || y != g_off_y) return 0;
+	if ((regs[3] & 0x7ffff) != (unsigned)(y * 1024 + x) ||
+	    (regs[4] & 0x7ffff) != (unsigned)((y + 63) * 1024 + x + 63)) return 0;
+	return x >= gpu.screen.src_x + gpu.screen.w || x + 64 <= gpu.screen.src_x ||
+	       y >= gpu.screen.src_y + gpu.screen.h || y + 64 <= gpu.screen.src_y;
+}
+
+/* Native integer samples with inclusive top/left edges. Keep the
+ * original GPU draws for direct feedback. The clear already invalidated
+ * the tile, and any texture lookup ends the run before it can be reused. */
+static void mask_tile_triangle(const uint32_t *p)
+{
+	int x[3], y[3], dx[3], dy[3], edge[3], i, j, area, sign;
+	int left = 64, top = 64, right = 0, bottom = 0;
+	unsigned short color = read_bgr555(col(p[0]));
+	if (prim_too_big_3(p[1], p[2], p[3])) return;
+	for (i = 0; i < 3; ++i) {
+		x[i] = sext11(p[i + 1]); y[i] = sext11(p[i + 1] >> 16);
+		if (x[i] < left) left = x[i];
+		if (x[i] > right) right = x[i];
+		if (y[i] < top) top = y[i];
+		if (y[i] > bottom) bottom = y[i];
+	}
+	if (left < 0) left = 0;
+	if (top < 0) top = 0;
+	if (right > 64) right = 64;
+	if (bottom > 64) bottom = 64;
+	if (left >= right || top >= bottom) return;
+	area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+	if (!area) return;
+	sign = area < 0 ? -1 : 1;
+	for (i = 0; i < 3; ++i) {
+		j = i == 2 ? 0 : i + 1;
+		dx[i] = sign * (y[i] - y[j]);
+		dy[i] = sign * (x[j] - x[i]);
+		edge[i] = dx[i] * (left - x[i]) + dy[i] * (top - y[i]);
+		if (dx[i] < 0 || (!dx[i] && dy[i] < 0)) --edge[i];
+	}
+	for (j = top; j < bottom; ++j) {
+		unsigned short *row = gpu.vram + (g_off_y + j) * 1024 + g_off_x;
+		int a = edge[0], b = edge[1], c = edge[2];
+		for (i = left; i < right; ++i) {
+			if ((a | b | c) >= 0) row[i] = color;
+			a += dx[0]; b += dx[1]; c += dx[2];
+		}
+		for (i = 0; i < 3; ++i) edge[i] += dy[i];
+	}
+}
+
 /* The movie path unpacks CPU VRAM. During display blanking and RGB24
  * playback, keep GP0(02) clears there too, including letterbox rows
  * that will never receive a decoded slice. Leave ordinary 3D frame
@@ -2065,6 +2135,8 @@ next_packet:
 		}
 		if (cmd == 0xe3 || cmd == 0xe4) area_dirty = 2;
 		if (cmd == 0xe5) area_dirty = 1;
+		/* A tile can span many DMA lists. Stop at the first other command. */
+		if (g_mask_tile_run && cmd != 0x20) g_mask_tile_run = 0;
 
 		switch (cmd) {
 		case 0x02: {  /* fill rect: color, xy, wh (raw VRAM coords) -> screen */
@@ -2077,7 +2149,8 @@ next_packet:
 			/* The erase may precede both the display disable and the
 			 * next mode change. Only pay for one CPU clear per upload. */
 			int erase = uploaded_display && covers_scanout(fx, fy, fw, fh);
-			if (erase || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
+			g_mask_tile_run = mask_tile_clear(fx, fy, fw, fh, c, ex_regs);
+			if (g_mask_tile_run || erase || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
 				video_fill(fx, fy, fw, fh, c);
 			if (erase) uploaded_display = 0;
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
@@ -2097,6 +2170,7 @@ next_packet:
 
 		/* flat poly (3pt). textured (0x24-0x27) drawn flat for now. */
 		case 0x20: case 0x21: case 0x22: case 0x23:
+			if (g_mask_tile_run) mask_tile_triangle(p);
 			tri(c, p[1], c, p[2], c, p[3]);
 			break;
 		case 0x24: case 0x25: case 0x26: case 0x27: {  /* textured 3pt */
