@@ -80,7 +80,22 @@ unsigned char McdFlag[2];
 // clk cycle byte
 // 4us * 8bits = (PSXCLK / 1000000) * 32; (linuzappz)
 // TODO: add SioModePrescaler and BaudReg
-#define SIO_CYCLES		535
+#define SIO_CYCLES_BASE		535
+
+/* The 535 above was tuned with the stock cycle multiplier (175 = 1.75 cycles
+ * per instruction), i.e. the ACK lands about 305 instructions after the byte
+ * is written. Games and the BIOS pad handler wait for ACK in short counted
+ * loops, so what matters is the delay in instructions. Keep that constant when
+ * the multiplier is lower (the Xbox build runs at 100 or less); otherwise the
+ * wait loop times out first and the game sees no controller. */
+static unsigned int sio_cycles(void)
+{
+	unsigned int m = Config.cycle_multiplier;
+	if (m == 0 || m >= CYCLE_MULT_DEFAULT)
+		return SIO_CYCLES_BASE;
+	return SIO_CYCLES_BASE * m / CYCLE_MULT_DEFAULT;
+}
+#define SIO_CYCLES		sio_cycles()
 
 extern int g_cdlog;   /* reuse the CD log gate for SIO too */
 void sioWrite8(unsigned char value) {

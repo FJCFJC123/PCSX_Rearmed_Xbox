@@ -131,7 +131,18 @@ enum {
 	REQ4F = 0x4F
 };
 
-#if 0
+#if defined(_XBOX)
+/* Xbox build: hand each finished pad transaction to the front-end, which logs
+ * the ones that changed while the debug display is on (xbox_input.c). */
+extern void xbox_padlog(int port, const unsigned char *tx, const unsigned char *rx,
+	int n, unsigned int frame);
+static unsigned char buf_tx[35], buf_rx[35];
+#define PAD_LOG_TX(pos, v) do { if ((unsigned)(pos) < sizeof(buf_tx)) buf_tx[pos] = v; } while (0)
+#define PAD_LOG_RX(pos, v) do { if ((unsigned)(pos) < sizeof(buf_rx)) buf_rx[pos] = v; } while (0)
+#define log_pad_print(port, last_pos) \
+	xbox_padlog(port, buf_tx, buf_rx, \
+		(last_pos) < (int)sizeof(buf_tx) ? (last_pos) + 1 : (int)sizeof(buf_tx), frame_counter)
+#elif 0
 #define PAD_LOG_TX(pos, v) buf_tx[pos] = v
 #define PAD_LOG_RX(pos, v) buf_rx[pos] = v
 static unsigned char buf_tx[35], buf_rx[35];

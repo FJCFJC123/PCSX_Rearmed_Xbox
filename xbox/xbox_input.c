@@ -26,6 +26,8 @@
 #include "xbox_gui_settings.h"
 #include "xbox_fan.h"
 #include <xtl.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "psxcommon.h"
 #include "plugins.h"          /* PadDataS, PSE_PAD_TYPE_STANDARD */
@@ -300,6 +302,64 @@ static void read_extra(int n, struct PadDataS *pad)
 	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;
 	analog_button(n, pad, st.Gamepad.wButtons);
 	map_pad(pad, &st, st.Gamepad.wButtons);
+}
+
+/* ---- pad transaction log (diagnostic) ----
+ * While the debug display is on, every pad exchange that differs from the last
+ * one on that port is appended to padlog.txt beside default.xbe:
+ *   f=<frame> p<pad index> c=<SIO control reg> tx <bytes sent> | rx <bytes back>
+ * tx starts at the command byte (the 01 that opens the exchange is not shown).
+ * Capped per boot so a noisy analog stick cannot fill the disk. */
+#define PADLOG_MAX_LINES 1500
+extern unsigned short sioReadCtrl16(void);
+static char *padlog_hex(char *o, const unsigned char *b, int n)
+{
+	static const char hx[] = "0123456789abcdef";
+	int i;
+	for (i = 0; i < n; i++) { *o++ = ' '; *o++ = hx[b[i] >> 4]; *o++ = hx[b[i] & 15]; }
+	return o;
+}
+void xbox_padlog(int port, const unsigned char *tx, const unsigned char *rx,
+	int n, unsigned int frame)
+{
+	static unsigned char last[8][70];
+	static unsigned char last_n[8];
+	static unsigned int last_frame, lines;
+	static int opened;
+	char text[300], *o = text;
+	unsigned char *l;
+	HANDLE f;
+	DWORD done;
+
+	if (!xbox_debug_overlay_enabled()) return;
+	if (port < 0 || port >= 8 || n <= 0) return;
+	if (n > 35) n = 35;
+	if (frame < last_frame) {              /* a new game was started */
+		lines = 0;
+		memset(last_n, 0, sizeof(last_n));
+	}
+	last_frame = frame;
+	l = last[port];
+	if (last_n[port] == n && !memcmp(l, tx, n) && !memcmp(l + 35, rx, n)) return;
+	last_n[port] = (unsigned char)n;
+	memcpy(l, tx, n); memcpy(l + 35, rx, n);
+	if (lines >= PADLOG_MAX_LINES) return;
+
+	if (lines == 0) o += sprintf(o, "---- new boot ----\r\n");
+	o += sprintf(o, "f=%u p%d c=%04x tx", frame, port, (unsigned)sioReadCtrl16());
+	o = padlog_hex(o, tx, n);
+	*o++ = ' '; *o++ = '|'; *o++ = ' '; *o++ = 'r'; *o++ = 'x';
+	o = padlog_hex(o, rx, n);
+	if (++lines == PADLOG_MAX_LINES) o += sprintf(o, "\r\n(log full for this boot)");
+	*o++ = '\r'; *o++ = '\n';
+
+	f = CreateFileA("D:\\padlog.txt", GENERIC_WRITE, 0, NULL,
+	                opened ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return;
+	opened = 1;
+	SetFilePointer(f, 0, NULL, FILE_END);
+	WriteFile(f, text, (DWORD)(o - text), &done, NULL);
+	CloseHandle(f);
 }
 
 static void empty_port(struct PadDataS *pad)
