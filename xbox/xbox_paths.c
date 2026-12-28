@@ -103,6 +103,51 @@ static void set_defaults_for_part(const char *part)
 
 static void cfg_path(char *out) { sprintf(out, "%s\\ps1emu.cfg", g_path_root); }
 
+/* ---- memory cards ----
+ * Plain files in a "memcards" folder beside default.xbe. When that folder is
+ * read-only (disc boot) they go under the data root instead. Never the title
+ * save areas (T:/U:), which the image no longer asks the system to set up. */
+static int can_write_dir(const char *dir)
+{
+	char probe[176];
+	HANDLE f;
+	ensure_dir(dir);
+	sprintf(probe, "%s\\probe.tmp", dir);
+	f = CreateFile(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f == INVALID_HANDLE_VALUE) return 0;
+	CloseHandle(f);
+	DeleteFile(probe);
+	return 1;
+}
+
+/* Earlier builds kept one card in the title save area. Copy it across once
+ * so saves carry over. The old file is only read, never changed or removed. */
+static void import_old_card(const char *dst)
+{
+	char link[] = "\\??\\Q:";
+	char target[] = "\\Device\\Harddisk0\\Partition1\\TDATA\\50535258";
+	ANSI_STR name, dev;
+	if (dir_exists("T:\\mcd1.mcd")) { CopyFile("T:\\mcd1.mcd", dst, TRUE); return; }
+	astr(&name, link); astr(&dev, target);
+	if (IoCreateSymbolicLink(&name, &dev) < 0) return;   /* letter in use: skip */
+	if (dir_exists("Q:\\mcd1.mcd")) CopyFile("Q:\\mcd1.mcd", dst, TRUE);
+	IoDeleteSymbolicLink(&name);
+}
+
+void xbox_paths_memcard(int slot, char *out)
+{
+	static char dir[144];
+	if (!dir[0]) {
+		strcpy(dir, "D:\\memcards");
+		if (!can_write_dir(dir)) {
+			sprintf(dir, "%s\\memcards", g_path_root);
+			ensure_dir(dir);
+		}
+	}
+	sprintf(out, "%s\\mcd%d.mcd", dir, slot);
+	if (slot == 1 && !dir_exists(out)) import_old_card(out);
+}
+
 static void load_config(void)
 {
 	char path[160];

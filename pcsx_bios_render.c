@@ -250,10 +250,10 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 	psxHwReset();
 	psxBiosInit();
 
-	/* persistent memory card (slot 1) on the title's T:\ save partition, +
-	 * slot 2 unplugged -- matches DuckStation; Test Drive Off-Road's boot
-	 * card scan needs a valid formatted card present. */
-	{ extern void xbox_mcd_init(const char *path); xbox_mcd_init("T:\\mcd1.mcd"); }
+	/* Two persistent memory cards as files beside default.xbe (see
+	 * xbox_paths_memcard). Test Drive Off-Road's boot card scan needs a
+	 * valid formatted card present. */
+	{ extern void xbox_mcd_init(void); xbox_mcd_init(); }
 
 	if (use_hle) {
 		/* set up the HLE kernel boot state (TCB/events/exception vectors) --

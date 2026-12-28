@@ -77,8 +77,13 @@ All three locations can be changed in **Directory Setup**. Settings are stored i
 `[SERIAL]` in the file name (the serial is read from the disc image), then by
 title, preferring the configured region.
 
-**Memory card:** there is one 128 KB card shared by all games, stored as
-`mcd1.mcd` in the emulator's Xbox save area (`T:`). Slot 2 is empty.
+**Memory cards:** both PS1 slots hold a 128 KB card shared by all games. They are
+plain files, `memcards\mcd1.mcd` and `memcards\mcd2.mcd`, beside `default.xbe`
+(or in the data folder when running from a read-only disc). A card from an older
+build, which lived in the Xbox save area, is copied across the first time.
+
+The emulator does not use the Xbox save areas or cache partitions: the XBE is
+built so the system does not set up `T:`/`U:` or mount a utility drive for it.
 
 **If the screen turns solid red** after launching a game, the boot failed. The
 usual cause is a missing or incomplete BIOS file.
@@ -240,7 +245,7 @@ The emulator may also write small diagnostic logs beside `default.xbe`
 
 - One controller (port 1). No second player, multitap or rumble.
 - No save states and no disc-swap option.
-- One memory card, shared by all games.
+- The two memory cards are shared by all games.
 - Physical PS1 discs in the DVD drive are not supported.
 - CHD images compressed with Zstandard are not supported (zlib, LZMA, Huffman and
   FLAC are).
@@ -280,7 +285,9 @@ The link step emits `Release\PS1 Emu.exe`. The post-build step then:
 
 1. Retargets it to the Xbox subsystem (`patchSubsystem.exe -s=0x000E`).
 2. Builds `Release\PS1 Emu.xbe` with `imagebld.exe` and copies it to
-   **`Release\Build\PS1 Emu\default.xbe`**.
+   **`Release\Build\PS1 Emu\default.xbe`**. The image is built with
+   `/DONTMOUNTUD /DONTMODIFYHD` so the Xbox system libraries do not mount a
+   cache partition or create save areas for it.
 3. Copies everything under `Media\` beside it (GUI art and sounds, plus the BIOS
    and `dsstdfx.bin` if you placed them there).
 4. Packs **`Release\XISO\PS1 Emu.iso`** with `xdvdfs.exe`.
