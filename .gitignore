@@ -33,10 +33,10 @@
 *.ecm
 *.staged
 *.bak
-# ship GUI art (textures + SFX) in the repo; the BIOS in Media/ stays ignored
+# ship GUI art (textures + SFX) in the repo; the BIOS and Microsoft's XDK
+# effects image (dsstdfx.bin) in Media/ stay ignored
 /Media/*
 !/Media/gui/
-!/Media/dsstdfx.bin
 
 /Ape Escape*/
 /Armored Core*/
