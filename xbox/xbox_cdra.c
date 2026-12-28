@@ -49,8 +49,10 @@ int cdra_open(void)
 	return -1;
 }
 
+void xbox_cdlog_flush(void);
 void cdra_close(void)
 {
+	xbox_cdlog_flush();
 	if (s_disc_open) ISOclose();
 	s_disc_open = 0;
 }
@@ -81,12 +83,114 @@ int cdra_getStatus(struct CdrStat *stat)
 	return 0;
 }
 
+/* ---- disc read log -------------------------------------------------------
+ * Every sector read happens on the emulation thread, so a slow one freezes
+ * the frame. This records how long reads take and lists the slow ones, with
+ * the time split between the kernel's seek and read calls, in D:\cdlog.txt.
+ * Written when the disc is closed or the emulator exits, never mid-game. */
+#ifdef _XBOX
+#include <xtl.h>
+#include <intrin.h>
+extern unsigned __int64 xbox_file_seek_ticks, xbox_file_read_ticks;
+extern char CdromId[10];
+#define CDLOG_SLOW   2200000u   /* 3 ms at 733 MHz */
+#define CDLOG_ROWS   400
+static struct { unsigned n, lba, jump, total, seek, read; unsigned char cdda; } s_slow[CDLOG_ROWS];
+static unsigned s_rows, s_reads, s_prev_lba, s_bucket[6];
+static unsigned __int64 s_ticks, s_t0, s_seek0, s_read0;
+
+static void cdlog_begin(void)
+{
+	s_seek0 = xbox_file_seek_ticks;
+	s_read0 = xbox_file_read_ticks;
+	s_t0 = __rdtsc();
+}
+static void cdlog_end(const unsigned char *time, int cdda)
+{
+	unsigned __int64 dt = __rdtsc() - s_t0;
+	unsigned lba = (time[0] * 60u + time[1]) * 75u + time[2];
+	unsigned us = (unsigned)(dt * 3 / 2200);
+	++s_reads;
+	s_ticks += dt;
+	++s_bucket[us < 1000 ? 0 : us < 3000 ? 1 : us < 10000 ? 2 : us < 30000 ? 3 : us < 100000 ? 4 : 5];
+	if (dt >= CDLOG_SLOW && s_rows < CDLOG_ROWS) {
+		s_slow[s_rows].n = s_reads;
+		s_slow[s_rows].lba = lba;
+		s_slow[s_rows].jump = lba - s_prev_lba;
+		s_slow[s_rows].total = us;
+		s_slow[s_rows].seek = (unsigned)((xbox_file_seek_ticks - s_seek0) * 3 / 2200);
+		s_slow[s_rows].read = (unsigned)((xbox_file_read_ticks - s_read0) * 3 / 2200);
+		s_slow[s_rows].cdda = (unsigned char)cdda;
+		++s_rows;
+	}
+	s_prev_lba = lba;
+}
+static char *cdlog_num(char *o, unsigned v, int width)
+{
+	char t[12]; int n = 0;
+	do t[n++] = (char)('0' + v % 10); while (v /= 10);
+	while (width-- > n) *o++ = ' ';
+	while (n) *o++ = t[--n];
+	return o;
+}
+static char *cdlog_put(char *o, const char *s) { while (*s) *o++ = *s++; return o; }
+
+void xbox_cdlog_flush(void)
+{
+	static char text[512 + CDLOG_ROWS * 64];
+	static const char *const label[6] = { "under 1 ms", "1-3 ms", "3-10 ms", "10-30 ms", "30-100 ms", "over 100 ms" };
+	char *o = text;
+	HANDLE f;
+	DWORD done;
+	unsigned i;
+	if (!s_reads) return;
+	o = cdlog_put(o, "disc "); o = cdlog_put(o, s_iso_path);
+	o = cdlog_put(o, "\r\nsector reads "); o = cdlog_num(o, s_reads, 0);
+	o = cdlog_put(o, ", total ms "); o = cdlog_num(o, (unsigned)(s_ticks * 3 / 2200000), 0);
+	o = cdlog_put(o, "\r\n");
+	for (i = 0; i < 6; i++) {
+		o = cdlog_put(o, "  "); o = cdlog_put(o, label[i]); o = cdlog_put(o, ": ");
+		o = cdlog_num(o, s_bucket[i], 0); o = cdlog_put(o, "\r\n");
+	}
+	o = cdlog_put(o, "reads of 3 ms or more (microseconds; jump is sectors from the previous read)\r\n"
+	                 "  read no.     sector       jump    total     seek     read\r\n");
+	for (i = 0; i < s_rows; i++) {
+		o = cdlog_num(o, s_slow[i].n, 10);
+		o = cdlog_num(o, s_slow[i].lba, 11);
+		*o++ = ' ';
+		if ((int)s_slow[i].jump < 0) { o = cdlog_put(o, "-"); o = cdlog_num(o, 0u - s_slow[i].jump, 9); }
+		else o = cdlog_num(o, s_slow[i].jump, 10);
+		o = cdlog_num(o, s_slow[i].total, 9);
+		o = cdlog_num(o, s_slow[i].seek, 9);
+		o = cdlog_num(o, s_slow[i].read, 9);
+		if (s_slow[i].cdda) o = cdlog_put(o, "  audio");
+		o = cdlog_put(o, "\r\n");
+	}
+	if (s_rows == CDLOG_ROWS) o = cdlog_put(o, "  (list full; later slow reads are only in the counts above)\r\n");
+	o = cdlog_put(o, "\r\n");
+	f = CreateFileA("D:\\cdlog.txt", GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (f != INVALID_HANDLE_VALUE) {
+		SetFilePointer(f, 0, NULL, FILE_END);
+		WriteFile(f, text, (DWORD)(o - text), &done, NULL);
+		CloseHandle(f);
+	}
+	s_rows = s_reads = 0; s_ticks = 0;
+	memset(s_bucket, 0, sizeof(s_bucket));
+}
+#else
+#define cdlog_begin() ((void)0)
+#define cdlog_end(time, cdda) ((void)0)
+void xbox_cdlog_flush(void) { }
+#endif
+
 int cdra_readTrack(const unsigned char *time)
 {
 	int result;
 	XP_INC(sectors);
 	XP_BEGIN(cd);
+	cdlog_begin();
 	result = s_disc_open ? ISOreadTrack(time, NULL) : -1;
+	cdlog_end(time, 0);
 	XP_END(cd);
 	if (result < 0) XP_INC(cd_errors);
 	return result;
@@ -97,7 +201,9 @@ int cdra_readCDDA(const unsigned char *time, void *buffer)
 	int result;
 	XP_INC(cdda_reads);
 	XP_BEGIN(cd);
+	cdlog_begin();
 	result = s_disc_open ? ISOreadCDDA(time, buffer) : -1;
+	cdlog_end(time, 1);
 	XP_END(cd);
 	if (result < 0) XP_INC(cd_errors);
 	return result;

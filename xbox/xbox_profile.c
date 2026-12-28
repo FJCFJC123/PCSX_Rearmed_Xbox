@@ -254,7 +254,12 @@ static void *trace_alloc(unsigned bytes)
     return VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 }
 static void trace_release(void *p) { VirtualFree(p, 0, MEM_RELEASE); }
-static unsigned trace_phys(const void *p) { return (unsigned)MmGetPhysicalAddress((PVOID)p); }
+extern unsigned xbox_codepage_phys(const void *p);   /* 0 unless p is in the 4 MB code pages */
+static unsigned trace_phys(const void *p)
+{
+    unsigned at = xbox_codepage_phys(p);
+    return at ? at : (unsigned)MmGetPhysicalAddress((PVOID)p);
+}
 /* Same drive and number as the capture just saved, with another extension. */
 static void trace_name(const char *extension)
 {
@@ -311,6 +316,11 @@ static int pmc_state;  /* 0 untested, 1 counting, -1 unavailable */
 static unsigned pmc_group(unsigned zone)
 {
     if (zone == XP_lightrec) return PMC_LR;
+#ifdef XP_GTE_PROBE
+    /* Diagnostic build: the renderer columns hold the GTE calls alone
+     * (see xp_gte_enter), so the renderer joins everything else. */
+    return PMC_REST;
+#endif
     if (zone == XP_gp0 || zone == XP_texture || zone == XP_vram ||
         (zone >= XP_display && zone <= XP_present) ||
         (zone >= XP_idx_decode && zone <= XP_pal_fill)) return PMC_GPU;
@@ -334,6 +344,24 @@ static void pmc_charge(unsigned zone)
     pmc_last[0] = a;
     pmc_last[1] = b;
 }
+#ifdef XP_GTE_PROBE
+/* Counter events inside GTE calls, reported in the renderer columns.
+ * Lightrec's columns then exclude them. The clocks are not touched. */
+void xp_gte_enter(void)
+{
+    if (xp_recording && pmc_state > 0) pmc_charge(XP_lightrec);
+}
+void xp_gte_leave(void)
+{
+    if (xp_recording && pmc_state > 0) {
+        unsigned a = pmc_read(0), b = pmc_read(1);
+        pmc_acc[PMC_GPU][0] += a - pmc_last[0];
+        pmc_acc[PMC_GPU][1] += b - pmc_last[1];
+        pmc_last[0] = a;
+        pmc_last[1] = b;
+    }
+}
+#endif
 #endif
 
 /* Flush once the sample window is closed. Never truncate an earlier capture.

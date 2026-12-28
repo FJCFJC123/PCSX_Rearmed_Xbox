@@ -250,6 +250,10 @@ void cop2_execute(struct lightrec_registers *regs, u32 func, unsigned index)
 #ifdef XP_PROBE
     unsigned __int64 sample = xp_recording && ++xp_events.gte_calls >= xp_next_gte ? xp_probe_start() : 0;
 #endif
+#ifdef XP_GTE_PROBE
+	extern void xp_gte_enter(void), xp_gte_leave(void);
+	xp_gte_enter();
+#endif
 	psxRegs.code = func;
 
 	if (index == OP_CP2_RTPS && g_pgxp_mode >= PGXP_GEOMETRY) {
@@ -269,6 +273,9 @@ void cop2_execute(struct lightrec_registers *regs, u32 func, unsigned index)
 		 * so it can be cast to a pcsxCP2Regs pointer. */
 		cp2_ops[index]((psxCP2Regs *) regs->cp2d);
 	}
+#ifdef XP_GTE_PROBE
+	xp_gte_leave();
+#endif
 #ifdef XP_PROBE
     if (sample) xp_probe_end(XP_GTE, sample);
 #endif
@@ -834,6 +841,10 @@ static void print_for_big_ass_debugger(void)
 static void lightrec_plugin_sync_regs_to_pcsx(bool need_cp2);
 static void lightrec_plugin_sync_regs_from_pcsx(bool need_cp2);
 
+#ifdef XBOX_GUARD
+#include "xbox_guard.h"
+#endif
+
 static void lightrec_plugin_execute_internal(bool block_only)
 {
 	struct lightrec_registers *regs;
@@ -867,8 +878,15 @@ static void lightrec_plugin_execute_internal(bool block_only)
 #endif
 			XP_INC(lr_calls);
 			XP_BEGIN(lightrec);
+#ifdef XBOX_GUARD
+			volatile struct xbox_guard_frame guard;
+			xbox_guard_enter(&guard);
+#endif
 			psxRegs.pc = lightrec_execute(lightrec_state,
 						      psxRegs.pc, cycles_lightrec);
+#ifdef XBOX_GUARD
+			xbox_guard_leave(&guard);
+#endif
 			XP_END(lightrec);
 		}
 

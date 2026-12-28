@@ -44,8 +44,14 @@ void *SysLoadSym(void *lib, const char *sym) { (void)lib; (void)sym; return 0; }
 const char *SysLibError(void) { return 0; }
 void SysCloseLibrary(void *lib) { (void)lib; }
 
-/* Executable code buffer: malloc is executable on Xbox (no NX). */
-void *pcsx_alloc_code_buffer(unsigned int size) { return malloc(size); }
+/* Executable code buffer. The session-long buffer on 4 MB pages when it could
+ * be set up (xbox_codepage.c), else malloc, which is executable on Xbox. */
+extern void *xbox_codepage_alloc(unsigned int size);
+void *pcsx_alloc_code_buffer(unsigned int size)
+{
+	void *p = xbox_codepage_alloc(size);
+	return p ? p : malloc(size);
+}
 
 /* The RXDK CRT's getenv() hangs with no environment block. All callers use it
    for optional config (defaulting off when NULL), so override it to return NULL.

@@ -10,6 +10,11 @@
 #include "xbox_paths.h"
 #include "xbox_gui_settings.h"
 
+/* Cache lines of a block the dispatcher asks for ahead of time (0 to 6).
+ * "prefetch=N" in ps1emu.cfg. Off by default: measured on the console it
+ * costs as much as it saves, even with the code buffer on 4 MB pages. */
+int xbox_prefetch_lines = 0;
+
 char g_path_root[128]   = "D:";
 char g_path_roms[128]   = "D:";
 char g_path_covers[128] = "D:\\covers";
@@ -158,6 +163,7 @@ static void load_config(void)
 			else if (!strcmp(k, "vmode"))    g_gui_settings.video_mode   = atoi(v);
 			else if (!strcmp(k, "aspect"))   g_gui_settings.aspect       = atoi(v);
 			else if (!strcmp(k, "ftp"))      g_gui_settings.ftp_enabled  = !strcmp(v, "1");
+			else if (!strcmp(k, "prefetch")) { int n = atoi(v); xbox_prefetch_lines = n < 0 ? 0 : n > 6 ? 6 : n; }
 		}
 		line = nl ? nl + 1 : 0;
 	}
@@ -195,7 +201,7 @@ void xbox_config_save(void)
 		"roms=%s\ncovers=%s\nbios=%s\n"
 		"cpu=%d\nhle=%d\nregion=%d\nfastboot=%d\n"
 		"volume=%d\nreverb=%d\ninterp=%d\nxapitch=%d\nhwspu=%d\n"
-		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\nftp=%d\n",
+		"xa=%d\ncdda=%d\nclock=%d\ndiag=%d\nchdlive=%d\nguisfx=%d\npgxp=%d\nvmode=%d\naspect=%d\nftp=%d\nprefetch=%d\n",
 		g_path_roms, g_path_covers, g_path_bios,
 		g_gui_settings.cpu_interp, g_gui_settings.use_hle,
 		g_gui_settings.region, g_gui_settings.fast_boot,
@@ -206,7 +212,7 @@ void xbox_config_save(void)
 		g_gui_settings.master_clock, g_gui_settings.diag_overlay,
 		g_gui_settings.chd_live, g_gui_settings.gui_sfx, g_gui_settings.pgxp,
 		g_gui_settings.video_mode, g_gui_settings.aspect,
-		g_gui_settings.ftp_enabled);
+		g_gui_settings.ftp_enabled, xbox_prefetch_lines);
 
 	f = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (f == INVALID_HANDLE_VALUE) return;   /* read-only partition (e.g. DVD test) -> skip */
@@ -224,10 +230,35 @@ void xbox_config_save(void)
  * instead drops to the dashboard here, pass the explicit XBE path ("D:\\default.xbe"). */
 extern void xbox_dx8_shutdown(void);     /* xbox_gpu_dx8.cpp: release device before relaunch */
 extern void xbox_fastmem_teardown(void); /* xbox_fastmem.c: un-alias PTEs before relaunch */
+extern void xbox_codepage_teardown(void); /* xbox_codepage.c: remove the 4 MB code pages */
+extern void xbox_cdlog_flush(void);       /* xbox_cdra.c: write the disc read log */
 
 #ifdef _XBOX
 #include "xbox_fan.h"
 #endif
+/* Leave to the dashboard, with the same teardown as a soft reset. */
+#ifdef _XBOX
+VOID WINAPI HalReturnToFirmware(ULONG Routine);
+#endif
+void xbox_exit_dashboard(void)
+{
+#ifdef _XBOX
+	xbox_fan_stop();
+#endif
+#ifdef PSX_PROFILE
+	xp_finish();
+#endif
+	xbox_config_save();
+	xbox_cdlog_flush();
+	xbox_dx8_shutdown();
+	xbox_fastmem_teardown();
+	xbox_codepage_teardown();
+	XLaunchNewImage(NULL, NULL);   /* a NULL path returns to the dashboard */
+#ifdef _XBOX
+	HalReturnToFirmware(2);        /* quick reboot, if the launch is refused */
+#endif
+}
+
 void xbox_soft_reset(void)
 {
 #ifdef _XBOX
@@ -237,12 +268,14 @@ void xbox_soft_reset(void)
 	xp_finish();
 #endif
 	xbox_config_save();
+	xbox_cdlog_flush();
 	/* XLaunchNewImage is a WARM relaunch. Undo our low-level state first so the next
 	 * instance starts clean: release the D3D device, and UN-ALIAS the fastmem PTEs --
 	 * otherwise title teardown double-frees the aliased physical frames and the
 	 * relaunched GUI gets corrupt memory (observed: XFONT text vanishes). */
 	xbox_dx8_shutdown();
 	xbox_fastmem_teardown();
+	xbox_codepage_teardown();
 	/* D: always maps to the running title's own folder on Xbox, so this relaunches
 	 * THIS xbe (re-runs main() -> new device + GUI). A NULL path reboots to the
 	 * dashboard on retail kernels, so relaunch the image explicitly. */

@@ -803,6 +803,50 @@ static struct block * lightrec_get_block(struct lightrec_state *state, u32 pc)
 	return block;
 }
 
+#if !ENABLE_THREADED_COMPILER && defined(_M_IX86)
+/* Compile budget. The front end grants an amount of compile time per vblank
+ * (in time stamp counter ticks). Once it is spent, a block that still needs
+ * compiling runs in the interpreter, or keeps its current code, and is
+ * compiled on a later visit. A block that keeps coming back is compiled
+ * anyway, so a hot loop never stays interpreted: an interpreted visit costs
+ * a few microseconds and a compile most of a millisecond, so the break-even
+ * is a few hundred visits. The 5 bit counter steps on one visit in eight,
+ * which puts the limit near 250. Off until the front end sets
+ * lightrec_budget_on. */
+#include <intrin.h>
+int lightrec_budget_on;
+long long lightrec_budget_left;
+unsigned lightrec_budget_deferred;
+int lightrec_budget_step;   /* tests: count every visit */
+static unsigned budget_rng = 1;
+#define COMPILE_DEFER_MAX 31
+
+static bool compile_put_off(struct block *block)
+{
+	if (!lightrec_budget_on || lightrec_budget_left > 0 ||
+	    block->deferred >= COMPILE_DEFER_MAX)
+		return false;
+	budget_rng = budget_rng * 1664525u + 1013904223u;
+	if (lightrec_budget_step || !(budget_rng >> 29))
+		block->deferred++;
+	lightrec_budget_deferred++;
+	return true;
+}
+
+static int compile_timed(struct lightrec_cstate *cstate, struct block *block)
+{
+	unsigned long long start = __rdtsc();
+	int err = lightrec_compile_block(cstate, block);
+
+	lightrec_budget_left -= (long long)(__rdtsc() - start);
+	block->deferred = 0;
+	return err;
+}
+#else
+#define compile_put_off(block) false
+#define compile_timed(cstate, block) lightrec_compile_block(cstate, block)
+#endif
+
 static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 {
 	struct block *block;
@@ -845,13 +889,25 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 			break;
 		}
 #endif
+		/* Out of compile time: the current code stays valid, as above.
+		 * A block with no code yet is interpreted for this visit. */
+		if (unlikely(should_recompile) && compile_put_off(block)) {
+			if (block->function) {
+				func = block->function;
+				break;
+			}
+			pc = lightrec_emulate_block(state, block, pc);
+			func = NULL;
+			continue;
+		}
+
 		if (unlikely(should_recompile)) {
 			pr_debug("Block at "PC_FMT" should recompile\n", pc);
 
 			if (ENABLE_THREADED_COMPILER) {
 				lightrec_recompiler_add(state->rec, block);
 			} else {
-				err = lightrec_compile_block(state->cstate, block);
+				err = compile_timed(state->cstate, block);
 				if (err) {
 					state->exit_flags = LIGHTREC_EXIT_NOMEM;
 					return NULL;
@@ -872,6 +928,12 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 
 		} else if (!ENABLE_THREADED_COMPILER) {
 			/* Block wasn't compiled yet - run the interpreter */
+			if (compile_put_off(block)) {
+				/* Out of compile time: interpret it this visit
+				 * and compile it on a later one. */
+				pc = lightrec_emulate_block(state, block, pc);
+				continue;
+			}
 			if (block_has_flag(block, BLOCK_FULLY_TAGGED))
 				pr_debug("Block fully tagged, skipping first pass\n");
 			else if (ENABLE_FIRST_PASS && likely(!should_recompile)) {
@@ -880,7 +942,7 @@ static void * get_next_block_func(struct lightrec_state *state, u32 pc)
 			}
 
 			/* Then compile it using the profiled data */
-			err = lightrec_compile_block(state->cstate, block);
+			err = compile_timed(state->cstate, block);
 			if (err) {
 				state->exit_flags = LIGHTREC_EXIT_NOMEM;
 				return NULL;
@@ -1211,12 +1273,47 @@ void lightrec_xp_trace_blocks(struct lightrec_state *state,
 }
 #endif
 
+#ifdef _M_IX86
+/* Code prefetch. The Pentium III has no hardware prefetcher, so each cache
+ * line of a block that is not in the L2 cache is fetched from memory one
+ * after the other. Every block is entered from the dispatcher with its
+ * address in V1; asking for the lines that follow the first one there lets
+ * those fetches overlap. "prefetcht1" brings a line into the L2 cache only
+ * and never faults. Lightning has no prefetch node, so byte loads of the
+ * same length are emitted and rewritten once the code is in place. */
+int lightrec_prefetch_lines;   /* 0 to 6 lines of 32 bytes; set before init */
+
+static bool patch_prefetch(u8 *code, unsigned lines)
+{
+	unsigned i;
+
+	for (i = 0; i < lines; i++) {
+		if (code[0] != 0x0f || code[1] != 0xb6)
+			return false;
+		if (code[2] == 0x4e) {            /* movzx ecx, byte [esi + d8] */
+			code[1] = 0x18;
+			code[2] = 0x56;           /* prefetcht1 [esi + d8] */
+			code += 4;
+		} else if (code[2] == 0x8e) {     /* movzx ecx, byte [esi + d32] */
+			code[1] = 0x18;
+			code[2] = 0x96;           /* prefetcht1 [esi + d32] */
+			code += 7;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
 static struct block * generate_dispatcher(struct lightrec_state *state)
 {
 	struct block *block;
 	jit_state_t *_jit;
 #ifdef _M_IX86
-	jit_node_t *known_eob, *dispatch;
+	jit_node_t *known_eob, *dispatch, *prefetch_at = NULL;
+	unsigned prefetch_lines = lightrec_prefetch_lines < 0 ? 0 :
+		lightrec_prefetch_lines > 6 ? 6 : lightrec_prefetch_lines;
 #endif
 	jit_node_t *to_end, *loop, *loop2,
 		   *addr, *addr2, *addr3, *addr4, *addr5;
@@ -1265,6 +1362,15 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 		jit_patch(room);
 		jit_sti(&xp_trace_ptr, JIT_R1);
 		jit_patch(idle);
+	}
+#endif
+
+#ifdef _M_IX86
+	if (prefetch_lines) {
+		/* Placeholders for the prefetches. R1 is free here. */
+		prefetch_at = jit_indirect();
+		for (i = 1; i <= prefetch_lines; i++)
+			jit_ldxi_uc(JIT_R1, JIT_V1, 32 * i);
 	}
 #endif
 
@@ -1453,6 +1559,19 @@ static struct block * generate_dispatcher(struct lightrec_state *state)
 	if (!block->function)
 		goto err_free_jit;
 
+#ifdef _M_IX86
+	if (prefetch_at &&
+	    !patch_prefetch((u8 *)jit_address(prefetch_at), prefetch_lines)) {
+		/* Not the bytes expected: the placeholders are real loads and
+		 * must not stay. Build the dispatcher again without them. */
+		pr_err("Code prefetch placeholders not found. Prefetch is off.\n");
+		lightrec_prefetch_lines = 0;
+		jit_clear_state();
+		jit_destroy_state();
+		lightrec_free(state, MEM_FOR_IR, sizeof(*block), block);
+		return generate_dispatcher(state);
+	}
+#endif
 	state->eob_wrapper_func = jit_address(addr2);
 #ifdef _M_IX86
 	state->known_eob = jit_address(known_eob);
@@ -1588,6 +1707,10 @@ static struct block * lightrec_precompile_block(struct lightrec_state *state,
 	block->code = code;
 	block->next = NULL;
 	block->flags = 0;
+#if !ENABLE_THREADED_COMPILER
+	block->retag_left = 0;
+	block->deferred = 0;
+#endif
 	block->code_size = 0;
 	block->precompile_date = state->current_cycle;
 	block->nb_ops = length / sizeof(u32);

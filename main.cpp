@@ -20,6 +20,7 @@ extern "C" void xbox_dx8_set_screen(int fb_w, int fb_h);
 extern "C" void xbox_dx8_set_req_mode(int vm);
 extern "C" void xbox_dx8_set_vf(int bits);
 extern "C" void xbox_dx8_prealloc(void);
+extern "C" void *xbox_codepage_alloc(unsigned int size);   /* xbox_codepage.c */
 extern "C" int  xbox_fastmem_init(void);   /* PTE-aliased mirrored RAM self-test */
 extern "C" int  run_gpu_smoke_test(void);
 extern "C" int  run_pcsx_bios_render(void);
@@ -192,6 +193,7 @@ void __cdecl main()
     xbox_dx8_set_screen(fb_w, fb_h);  /* output geometry (pillarbox 4:3 in HD); SD == unchanged */
     xbox_dx8_prealloc();   /* texture cache (128MB upper bank) BEFORE audio inits */
     xbox_fastmem_init();   /* PTE-aliased mirrored RAM for lightrec fast memory */
+    xbox_codepage_alloc(8u * 1024 * 1024);   /* recompiler code buffer on 4 MB pages, while memory is unfragmented */
 
     /* front-end GUI: returns the selected game's path (or NULL -> fall back to
      * scanning D:\ for a disc packed beside the XBE, i.e. ISO-on-DVD testing). */

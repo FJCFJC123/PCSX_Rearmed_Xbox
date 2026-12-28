@@ -36,31 +36,63 @@
 extern void *xbox_fastmem_ram(void);   /* aliased 8MB window base, or NULL */
 extern int   xbox_fastmem_init(void);
 extern void *pcsx_alloc_code_buffer(unsigned int size);
+extern void *xbox_fastmem_area(unsigned int offset, unsigned int bytes);
+#ifdef XBOX_GUARD
+#include "xbox_guard.h"
+extern char CdromId[10];
+#endif
+
+/* The parallel port, scratchpad and BIOS at window base + their PS1 physical
+ * address, as Lightrec's own mapper places them. With RAM, scratchpad and BIOS
+ * at one offset the recompiler emits one short load and store form instead of
+ * a copy per area. Any block that cannot be placed comes from malloc, and
+ * Lightrec then falls back to the per-area form by itself. */
+static unsigned char fixed_area[3];
+static void *map_area(int which, unsigned int offset, unsigned int bytes, int aliased)
+{
+	void *p = aliased ? xbox_fastmem_area(offset, bytes) : NULL;
+	fixed_area[which] = p != NULL;
+	return p ? p : malloc(bytes);
+}
 
 int lightrec_init_mmap(void)
 {
 	void *ram = xbox_fastmem_ram();
+	int aliased;
+#ifdef _XBOX
+	{
+		extern int xbox_prefetch_lines, lightrec_prefetch_lines;
+		lightrec_prefetch_lines = xbox_prefetch_lines;   /* read at Lightrec init */
+	}
+#endif
 	if (!ram) { xbox_fastmem_init(); ram = xbox_fastmem_ram(); }
+	aliased = ram != NULL;
 	if (!ram) ram = malloc(0x800000);          /* fallback: non-aliased 8MB */
 	if (!ram) return -1;
 
 	psxRegs.ptrs.psxM = (u8 *)ram;             /* RAM + 4x mirror window */
-	psxRegs.ptrs.psxP = (u8 *)malloc(0x10000); /* parallel port (separate!) */
-	psxRegs.ptrs.psxH = (u8 *)malloc(0x10000); /* scratch (+0) + hw regs (+0x1000) */
-	psxRegs.ptrs.psxR = (u8 *)malloc(0x80000); /* BIOS 512K */
+	psxRegs.ptrs.psxP = (u8 *)map_area(0, 0x1f000000, 0x10000, aliased); /* parallel port (separate!) */
+	psxRegs.ptrs.psxH = (u8 *)map_area(1, 0x1f800000, 0x10000, aliased); /* scratch (+0) + hw regs (+0x1000) */
+	psxRegs.ptrs.psxR = (u8 *)map_area(2, 0x1fc00000, 0x80000, aliased); /* BIOS 512K */
 	code_buffer = pcsx_alloc_code_buffer(CODE_BUFFER_SIZE);
 
 	if (!psxRegs.ptrs.psxP || !psxRegs.ptrs.psxH ||
 	    !psxRegs.ptrs.psxR || !code_buffer)
 		return -1;
+#ifdef XBOX_GUARD
+	/* Only the unified layout leaves unmapped gaps a direct access can reach. */
+	xbox_guard_setup(fixed_area[0] && fixed_area[1] && fixed_area[2] ? ram : NULL, CdromId);
+	xbox_guard_selftest();
+#endif
 	return 0;
 }
 
 void lightrec_free_mmap(void)
 {
-	free(psxRegs.ptrs.psxP);
-	free(psxRegs.ptrs.psxH);
-	free(psxRegs.ptrs.psxR);
+	/* Blocks at fixed addresses are kept for the next game, like the window. */
+	if (!fixed_area[0]) free(psxRegs.ptrs.psxP);
+	if (!fixed_area[1]) free(psxRegs.ptrs.psxH);
+	if (!fixed_area[2]) free(psxRegs.ptrs.psxR);
 	/* psxM (fastmem window) is one-shot; leave it mapped */
 }
 #else  /* !LIGHTREC_CUSTOM_MAP (PC build): not used, simple stubs */
@@ -164,6 +196,20 @@ void EmuUpdate(void)
 	XP_END(limiter);
 #ifdef PSX_PROFILE
 	xp_boundary();
+#endif
+#ifdef XBOX_GUARD
+	xbox_guard_report();
+#endif
+#ifdef _XBOX
+	{
+		/* Compile time Lightrec may spend before the next vblank: 3 ms at
+		 * 733 MHz. Past that, new blocks are interpreted and compiled on
+		 * later vblanks, so a burst of new code no longer freezes a frame. */
+		extern int lightrec_budget_on;
+		extern long long lightrec_budget_left;
+		lightrec_budget_left = 2200000;
+		lightrec_budget_on = 1;
+	}
 #endif
 }
 void spuUpdate(void)                  { }

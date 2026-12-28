@@ -93,7 +93,8 @@ static int    g_tex_loaded;
 #define N_BTN   5
 #define F_FILT  5
 #define F_LIST  6
-#define N_FOCUS 7
+#define F_EXIT  7   /* small "Exit to Dashboard" button on the status line */
+#define N_FOCUS 8
 static const char *g_btn_label[N_BTN] =
 	{ "System", "Video Settings", "Audio Settings", "Xbox Settings", "Directory Setup" };
 
@@ -581,7 +582,8 @@ static const int g_nbr[N_FOCUS][4] = {
 	/*3 Xbox      */ {  1, -1,  F_FILT, 4 },
 	/*4 Directory */ {  2, -1,      3, -1 },
 	/*5 filter    */ {  0, F_LIST, -1, 3 },
-	/*6 list      */ { F_FILT, -1, -1, -1 },
+	/*6 list      */ { F_FILT, -1, -1, F_EXIT },
+	/*7 exit      */ { F_LIST, -1, F_LIST, -1 },
 };
 
 /* ---- primitives ---- */
@@ -960,6 +962,19 @@ static int af_width(const char *s, unsigned height)
 	return sum * (int)height * AF_TRACK / (16 * AF_EM * 100);
 }
 
+/* The exit button sits on the connection status line, against the right
+ * edge of the cover column. */
+#define EXIT_LABEL "Exit to Dashboard"
+static rect_t exit_rect(void)
+{
+	unsigned fh = (unsigned)(g_h / 40);
+	int line = g_h / 34;                       /* the status text height */
+	int w = af_width(EXIT_LABEL, fh) + g_w / 40;
+	int h = line + g_h / 120;
+	int y = g_list.y + g_list.h + g_h / 75 - (h - line) / 2;
+	return R(g_cover.x + g_cover.w - w, y, w, h);
+}
+
 static void label(int x, int y, const char *s, unsigned height, D3DCOLOR c, int center_w)
 {
 	float scale, cell, penX, topY;
@@ -1170,6 +1185,15 @@ static void render_main(int focus)
 	if (g_gui_settings.ftp_enabled) {
 		label(g_list.x + g_w/64, g_list.y + g_list.h + g_h/75, xbox_ftp_status(),
 		      g_h/34, xbox_ftp_connected() ? 0xff80ffd0 : COL_TEXT_DIM, 0);
+	}
+
+	/* small exit button: same line as the connection status, far right */
+	{
+		rect_t r = exit_rect();
+		unsigned fh = (unsigned)(g_h / 40);
+		int f = (focus == F_EXIT);
+		rpanel(r, f ? COL_FOCUS_FILL : COL_BTN, f ? COL_FOCUS : COL_BTN_BRD, bb, g_h/90);
+		label(r.x, r.y + (r.h - (int)fh) / 2, EXIT_LABEL, fh, f ? COL_TEXT : COL_TEXT_DIM, r.w);
 	}
 
 	/* cover-art placeholder only when no cover image is loaded */
@@ -1647,7 +1671,11 @@ extern "C" const char *xbox_gui_run(void *device)
 				int pad, rowh, vis, sbw; list_metrics(&pad, &rowh, &vis, &sbw);
 				if (up)   { if (g_sel > 0) { g_sel--; if (g_sel < g_top) g_top = g_sel; } else focus = F_FILT; }
 				if (down) { if (g_sel < g_nview-1) { g_sel++; if (g_sel >= g_top + vis) g_top = g_sel - vis + 1; } }
+				if (right) focus = F_EXIT;
 				if (a_press || (pressed & XINPUT_GAMEPAD_START)) return launch_sel();  /* launch */
+			} else if (focus == F_EXIT) {
+				if (a_press) xbox_exit_dashboard();   /* saves settings; does not return */
+				else if (up || left || b_press) focus = F_LIST;
 			} else if (focus == F_FILT) {
 				if (a_press) { g_gutter = 1; g_gut_sel = g_active_filter; g_gut_top = g_gut_sel > GUT_VIS-1 ? g_gut_sel - GUT_VIS + 1 : 0; }
 				else {

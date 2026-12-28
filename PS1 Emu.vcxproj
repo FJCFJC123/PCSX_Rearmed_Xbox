@@ -323,6 +323,12 @@
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h</ForcedIncludeFiles>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="xbox\xbox_codepage.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
+    <ClCompile Include="xbox\xbox_guard.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="xbox\xbox_fastmem.c">
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -441,7 +447,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>false</SDLCheck>
-      <PreprocessorDefinitions>XBOX;_XBOX;_DEBUG;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;LIGHTREC_CODE_INV=1;LIGHTREC_ENABLE_THREADED_COMPILER=0;LIGHTREC_ENABLE_DISASSEMBLER=0;LIGHTREC_NO_DEBUG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>XBOX;_XBOX;XBOX_GUARD;_DEBUG;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;LIGHTREC_CODE_INV=1;LIGHTREC_ENABLE_THREADED_COMPILER=0;LIGHTREC_ENABLE_DISASSEMBLER=0;LIGHTREC_NO_DEBUG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>false</ConformanceMode>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <AdditionalIncludeDirectories>
@@ -487,7 +493,7 @@ MKDIR "$(OutDir)XISO"
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>false</SDLCheck>
-      <PreprocessorDefinitions>XBOX;_XBOX;NDEBUG;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;LIGHTREC_CODE_INV=1;LIGHTREC_ENABLE_THREADED_COMPILER=0;LIGHTREC_ENABLE_DISASSEMBLER=0;LIGHTREC_NO_DEBUG=1;_7ZIP_ST;Z7_ST;Z7_NO_LARGE_PAGES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>XBOX;_XBOX;XBOX_GUARD;NDEBUG;P_HAVE_MMAP=0;P_HAVE_POSIX_MEMALIGN=0;LIGHTREC;LIGHTREC_CUSTOM_MAP=1;LIGHTREC_CODE_INV=1;LIGHTREC_ENABLE_THREADED_COMPILER=0;LIGHTREC_ENABLE_DISASSEMBLER=0;LIGHTREC_NO_DEBUG=1;_7ZIP_ST;Z7_ST;Z7_NO_LARGE_PAGES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>false</ConformanceMode>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <AdditionalIncludeDirectories>
@@ -543,6 +549,7 @@ MKDIR "$(OutDir)XISO"
   <PropertyGroup>
     <GeneralDefine Condition="'$(ProfileGeneral)' == 'true'">XP_GENERAL;XP_PROBE;</GeneralDefine>
     <PmcDefine Condition="'$(ProfilePmc)' == 'true'">XP_PMC;</PmcDefine>
+    <GteProbeDefine Condition="'$(ProfileGteProbe)' == 'true'">XP_GTE_PROBE;</GteProbeDefine>
     <TraceDefine Condition="'$(ProfileTrace)' == 'true'">XP_TRACE;</TraceDefine>
     <ProfileTag Condition="'$(ProfileTag)' == ''">local</ProfileTag>
     <CombinedDefine Condition="'$(ProfileCombined)' == 'true'">XP_COMBINED;</CombinedDefine>
@@ -561,7 +568,7 @@ MKDIR "$(OutDir)XISO"
   </ItemGroup>
   <ItemDefinitionGroup Condition="'$(PsxProfile)' == 'true'">
     <ClCompile>
-      <PreprocessorDefinitions>PSX_PROFILE;XP_BUILD=$(ProfileTag);$(ProfileBootDefine)$(Driver2Define)$(JitProfileDefine)$(CombinedDefine)$(GeneralDefine)$(PmcDefine)$(TraceDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PSX_PROFILE;XP_BUILD=$(ProfileTag);$(ProfileBootDefine)$(Driver2Define)$(JitProfileDefine)$(CombinedDefine)$(GeneralDefine)$(PmcDefine)$(GteProbeDefine)$(TraceDefine)%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <Target Name="ValidateProfileTag" BeforeTargets="PrepareForBuild" Condition="'$(PsxProfile)' == 'true'">

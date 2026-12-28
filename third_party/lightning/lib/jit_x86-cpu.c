@@ -1958,6 +1958,14 @@ _andi(jit_state_t *_jit, jit_int32_t r0, jit_int32_t r1, jit_word_t i0)
 	movr(r0, r1);
     else if (r0 == r1 && can_sign_extend_int_p(i0))
         iandi(r0, i0);
+#if __X32
+    /* Any mask fits an immediate here, so a 7 byte "mov r0, mask; and r0, r1"
+     * beats a shift pair, which costs 8 to 10 bytes and two dependent steps. */
+    else if (r0 != r1) {
+	movi(r0, i0);
+	iandr(r0, r1);
+    }
+#endif
     else if (is_low_mask(i0)) {
         lshi(r0, r1, unmasked_bits_count(i0));
         rshi_u(r0, r0, unmasked_bits_count(i0));
@@ -2249,6 +2257,18 @@ _lshi(jit_state_t *_jit, jit_int32_t r0, jit_int32_t r1, jit_word_t i0)
 {
     if (i0 == 0)
 	movr(r0, r1);
+#if __X32
+    /* A scaled index without a base needs a 32 bit displacement: 7 bytes.
+     * "shl" in place is 3, "lea [r1 + r1]" 3 and "mov; shl" 5. */
+    else if (r0 == r1)
+	rotshi(X86_SHL, r0, r1, i0);
+    else if (i0 == 1)
+	lea(0, r1, r1, _SCL1, r0);
+    else if (i0 <= 3) {
+	movr(r0, r1);
+	rotshi(X86_SHL, r0, r0, i0);
+    }
+#endif
     else if (i0 <= 3)
 	lea(0, _NOREG, r1, i0 == 1 ? _SCL2 : i0 == 2 ? _SCL4 : _SCL8, r0);
     else

@@ -38,6 +38,8 @@ long __stdcall IoDeleteSymbolicLink(ANSI_STR *link)
 }
 void xbox_dx8_shutdown(void) { abort(); }
 void xbox_fastmem_teardown(void) { abort(); }
+void xbox_cdlog_flush(void) { abort(); }
+void xbox_codepage_teardown(void) { abort(); }
 
 int main(void)
 {

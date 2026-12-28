@@ -35,7 +35,35 @@ static int   g_status;       /* 0 untried, 1 ok, <0 = failure stage */
  * memory; observed as XFONT text vanishing after a soft-reset relaunch). */
 static unsigned int g_orig_pte[3 * (RAM_BYTES / PAGE_4K)];
 
+static int   g_unified;      /* the window sits at one of Lightrec's preferred bases */
+static struct { unsigned int offset, size; void *at; } g_area[4];
+
 int   xbox_fastmem_status(void) { return g_status; }
+
+/* A block at window base + offset, so RAM, the scratchpad and the BIOS all sit
+ * at one offset from their PS1 physical address. Lightrec then emits one short
+ * form for every direct load and store instead of testing for each area.
+ * Allocated once and kept, like the window. NULL if the window is not at a
+ * preferred base or the address is taken; the caller then uses malloc. */
+void *xbox_fastmem_area(unsigned int offset, unsigned int bytes)
+{
+	void *want, *got;
+	ULONG size = bytes;
+	unsigned int i;
+
+	if (g_status != 1 || !g_unified) return NULL;
+	for (i = 0; i < 4 && g_area[i].at; i++)
+		if (g_area[i].offset == offset)
+			return g_area[i].size >= bytes ? g_area[i].at : NULL;
+	if (i == 4) return NULL;
+	want = got = (char *)g_ram + offset;
+	if (NtAllocateVirtualMemory(&got, 0, &size,
+	        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) < 0 || got != want)
+		return NULL;
+	memset(got, 0, bytes);
+	g_area[i].offset = offset; g_area[i].size = bytes; g_area[i].at = got;
+	return got;
+}
 void *xbox_fastmem_ram(void)    { return g_ram; }
 
 /* the PTE that maps virtual address va (self-mapped page tables) */
@@ -59,16 +87,30 @@ static int pte_base_ok(void *va)
  * returns 0 on success (g_ram set), negative on any failure. */
 int xbox_fastmem_init(void)
 {
+	/* Lightrec's own mapper prefers these bases, with the scratchpad and BIOS
+	 * at base + their PS1 physical address (see xbox_fastmem_area). Zero and
+	 * 0x80000000 are not available to a title. The last entry lets the
+	 * kernel choose, as before. */
+	static const unsigned int bases[] = { 0x40000000u, 0x10000000u, 0 };
 	void *base = NULL;
 	ULONG size = WIN_BYTES;
 	unsigned int i, m, pages = RAM_BYTES / PAGE_4K;   /* 512 pages per 2MB */
 
 	if (g_status) return g_status > 0 ? 0 : g_status;  /* once */
 
-	if (NtAllocateVirtualMemory(&base, 0, &size,
-	        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) < 0) {
+	for (i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+		base = (void *)bases[i];
+		size = WIN_BYTES;
+		if (NtAllocateVirtualMemory(&base, 0, &size,
+		        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) >= 0 &&
+		    (!bases[i] || base == (void *)bases[i]))
+			break;
+		base = NULL;
+	}
+	if (!base) {
 		g_status = -1; return -1;
 	}
+	g_unified = bases[i] != 0;
 	memset(base, 0, WIN_BYTES);                 /* fault every page in */
 
 	if (!pte_base_ok(base) || !pte_base_ok((char *)base + 0x400000)) {

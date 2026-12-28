@@ -239,6 +239,14 @@ try {
     if ($LASTEXITCODE) { throw 'Compiler failure in Lightrec retag test' }
     & .\retag_test.exe
     if ($LASTEXITCODE) { throw 'JIT retag or guest code invalidation regression' }
+    & cl.exe @flags /wd4129 "$PSScriptRoot\unified_test.c" @lr @jit "$third\lightrec\tlsf\tlsf.c" /Fe:unified_test.exe /link /OPT:REF
+    if ($LASTEXITCODE) { throw 'Compiler failure in unified layout test' }
+    & .\unified_test.exe
+    if ($LASTEXITCODE) { throw 'Unified memory layout regression' }
+    & cl.exe @flags /wd4129 /wd4733 "-I$repo\xbox" "$PSScriptRoot\guard_test.c" @lr @jit "$third\lightrec\tlsf\tlsf.c" /Fe:guard_test.exe /link /OPT:REF /SAFESEH:NO
+    if ($LASTEXITCODE) { throw 'Compiler failure in fault guard test' }
+    & .\guard_test.exe
+    if ($LASTEXITCODE) { throw 'Fault guard regression' }
     # The block entry trace in the real x86 dispatcher.
     & cl.exe @flags /DXP_TRACE /wd4129 "$PSScriptRoot\trace_hook_test.c" @lr @jit "$third\lightrec\tlsf\tlsf.c" /Fe:trace_hook_test.exe /link /OPT:REF
     if ($LASTEXITCODE) { throw 'Compiler failure in dispatcher trace test' }

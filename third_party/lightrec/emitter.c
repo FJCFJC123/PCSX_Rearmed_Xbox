@@ -1562,6 +1562,7 @@ static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 	jit_node_t *to_not_ram, *to_end;
 	bool swc2 = c.i.op == OP_SWC2;
 	u8 addr_reg, tmp, tmp2 = 0, rs, rt, src_reg, in_reg = swc2 ? REG_TEMP : c.i.rt;
+	bool fold = false;
 	s16 imm;
 
 	jit_note(__FILE__, __LINE__);
@@ -1582,7 +1583,13 @@ static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 
 	lightrec_free_reg(reg_cache, rs);
 
-	if (state->offset_ram != state->offset_scratch) {
+#ifdef _M_IX86
+	/* One shared offset fits in the store's 32-bit displacement. */
+	fold = state->offset_ram == state->offset_scratch && c.i.op != OP_META_SWU;
+#endif
+	if (fold) {
+		/* Nothing to add: the store below carries the offset. */
+	} else if (state->offset_ram != state->offset_scratch) {
 		tmp2 = lightrec_alloc_reg_temp(reg_cache, _jit);
 
 		to_not_ram = jit_bmsi(tmp, BIT(28));
@@ -1599,7 +1606,7 @@ static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 							  state->offset_ram);
 	}
 
-	if (state->offset_ram || state->offset_scratch) {
+	if (!fold && (state->offset_ram || state->offset_scratch)) {
 		jit_addr(tmp, tmp, tmp2);
 		lightrec_free_reg(reg_cache, tmp2);
 	}
@@ -1618,6 +1625,8 @@ static void rec_store_direct_no_invalidate(struct lightrec_cstate *cstate,
 
 	if (c.i.op == OP_META_SWU)
 		jit_unstr(tmp, src_reg, LIGHTNING_UNALIGNED_32BIT);
+	else if (fold)
+		jit_new_node_www(code, (s32)state->offset_ram + imm, tmp, src_reg);
 	else
 		jit_new_node_www(code, imm, tmp, src_reg);
 
@@ -2065,6 +2074,21 @@ static void rec_load_direct(struct lightrec_cstate *cstate,
 		jit_new_node_www(code, rt, rt, (s32)state->offset_scratch);
 		jit_patch(to_end2);
 		jit_patch(to_end);
+		if (addr_reg != rt)
+			lightrec_free_reg(reg_cache, addr_reg);
+		lightrec_free_reg(reg_cache, rt);
+		return;
+	}
+
+	/* RAM with its mirrors, the BIOS and the scratchpad share one offset:
+	 * host = offset + physical address. Mask to the physical address and
+	 * fold the offset and the displacement into the load. One AND and one
+	 * load, with no branch and no temporary register. Same address as the
+	 * generic path below: mask(base) + offset + displacement. */
+	if (!different_offsets && state->offset_ram == state->offset_bios &&
+	    state->mirrors_mapped && c.i.op != OP_META_LWU) {
+		jit_andi(rt, addr_reg, 0x1fffffff);
+		jit_new_node_www(code, rt, rt, (s32)state->offset_ram + imm);
 		if (addr_reg != rt)
 			lightrec_free_reg(reg_cache, addr_reg);
 		lightrec_free_reg(reg_cache, rt);

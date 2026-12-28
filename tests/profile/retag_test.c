@@ -46,9 +46,29 @@ int main(void)
 
 	memset(maps, 0, sizeof(maps));
 
+#ifdef UNIFIED_MAP
+	/* The console's unified layout: RAM mirrored four times at a fixed
+	 * base, with the scratchpad and BIOS at base + their PS1 address. */
+	{
+		char *base = (char *)0x40000000;
+		HANDLE section = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL,
+						    PAGE_READWRITE, 0, 0x200000, NULL);
+		ram = base;
+		for (i = 0; section && i < 4; i++)
+			if (MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, 0x200000,
+					    base + i * 0x200000) != base + i * 0x200000)
+				ram = NULL;
+		if (!section) ram = NULL;
+		scratch = VirtualAlloc(base + 0x1f800000, 0x10000, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+		bios    = VirtualAlloc(base + 0x1fc00000, 0x80000, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+		if (scratch != base + 0x1f800000 || bios != base + 0x1fc00000)
+			return 1;
+	}
+#else
 	ram     = calloc(1, 0x200000);
 	bios    = calloc(1, 0x80000);
 	scratch = calloc(1, 0x400);
+#endif
 	hwregs  = calloc(1, 0x2000);
 	pport   = calloc(1, 0x10000);
 	cache   = calloc(1, 0x200);
@@ -63,9 +83,15 @@ int main(void)
 	set_map(&maps[PSX_MAP_PARALLEL_PORT],   0x1f000000, 0x10000,  pport,   0);
 	set_map(&maps[PSX_MAP_HW_REGISTERS],    0x1f801000, 0x2000,   hwregs,  0);
 	set_map(&maps[PSX_MAP_CACHE_CONTROL],   0x5ffe0000, 0x200,    cache,   0);
+#ifdef UNIFIED_MAP
+	set_map(&maps[PSX_MAP_MIRROR1],         0x00200000, 0x200000, (char *)ram + 0x200000, 0);
+	set_map(&maps[PSX_MAP_MIRROR2],         0x00400000, 0x200000, (char *)ram + 0x400000, 0);
+	set_map(&maps[PSX_MAP_MIRROR3],         0x00600000, 0x200000, (char *)ram + 0x600000, 0);
+#else
 	set_map(&maps[PSX_MAP_MIRROR1],         0x00200000, 0x200000, ram,     0);
 	set_map(&maps[PSX_MAP_MIRROR2],         0x00400000, 0x200000, ram,     0);
 	set_map(&maps[PSX_MAP_MIRROR3],         0x00600000, 0x200000, ram,     0);
+#endif
 	set_map(&maps[PSX_MAP_CODE_BUFFER],     0x00000000, 0x200000, codebuf, 0);
 	set_map(&maps[PSX_MAP_PPORT_MIRROR],    0x1f000000, 0x10000,  pport,   0);
 
@@ -83,8 +109,40 @@ int main(void)
 	w[64]=0x1000ffff; /* terminal spin */
 	w[65]=0;
 	w[1024]=111;w[1025]=222;w[1026]=333;
+#if defined(_M_IX86) && defined(UNIFIED_MAP)
+	{
+		extern int lightrec_prefetch_lines;
+		lightrec_prefetch_lines = 3;
+	}
+#endif
 	state=lightrec_init("retag",maps,PSX_MAP_PPORT_MIRROR+1,&ops);
 	CHECK(state);
+#if defined(_M_IX86) && defined(UNIFIED_MAP)
+	{
+		/* The dispatcher asks for the three lines after a block's first:
+		 * prefetcht1 [esi + 32], [esi + 64], [esi + 96], then the mask
+		 * constant and jmp esi. */
+		static const u8 want[] = { 0x0f,0x18,0x56,0x20, 0x0f,0x18,0x56,0x40,
+		                           0x0f,0x18,0x56,0x60,
+		                           0xb9,0xff,0xff,0xff,0x1f, 0xff,0xe6 };
+		extern int lightrec_prefetch_lines;
+		const u8 *p = (const u8 *)state->dispatcher->function;
+		unsigned n = state->dispatcher->code_size, found = 0;
+		CHECK(lightrec_prefetch_lines == 3);
+		for (i = 0; n >= sizeof(want) && i + sizeof(want) <= n; i++)
+			found += !memcmp(p + i, want, sizeof(want));
+		CHECK(found == 1);
+		/* No byte load placeholder is left behind. */
+		for (i = 0; i + 3 <= (int)n; i++)
+			CHECK(!(p[i] == 0x0f && p[i + 1] == 0xb6 && p[i + 2] == 0x4e));
+		puts("Dispatcher code prefetch in place");
+	}
+#endif
+#ifdef UNIFIED_MAP
+	CHECK(state->mirrors_mapped && state->offset_ram == 0x40000000 &&
+	      state->offset_bios == state->offset_ram &&
+	      state->offset_scratch == state->offset_ram);
+#endif
 	regs=lightrec_get_registers(state);
 	for(i=0;i<16;i++) {
 		regs->gpr[2]=regs->gpr[3]=regs->gpr[7]=0;
@@ -222,11 +280,146 @@ int main(void)
 					      (pass || m == 2 || j == 5 ? codebuf : NULL));
 			}
 		}
+		/* The six loads and five stores, once every site is specialized. */
+		b = lightrec_find_block(state->block_cache, 0x80005000);
+		CHECK(b && b->function);
+		printf("Load and store block: %u bytes of host code\n", b->code_size);
+#ifdef UNIFIED_MAP
+		CHECK(b->code_size < 400);
+#endif
 		puts("Mapped loads, stores, signed displacements, aliases and LUT checks passed");
 	}
-	lightrec_destroy(state);
-	VirtualFree(codebuf,0,MEM_RELEASE);
-	free(ram); free(bios); free(scratch); free(hwregs); free(pport); free(cache);
+#if defined(_M_IX86) && !defined(GUARD_TEST)
+	{
+		/* Compile budget. With none left, a new block is interpreted and
+		 * its compile put off; it is compiled anyway once it keeps coming
+		 * back, and at once when there is budget. */
+		extern int lightrec_budget_on;
+		extern long long lightrec_budget_left;
+		extern unsigned lightrec_budget_deferred;
+		extern int lightrec_budget_step;
+		u32 *code = w + 0x7000 / 4;
+		code[0] = 0x8c820000; /* lw v0,0(a0) */
+		code[1] = 0;          /* load delay */
+		code[2] = 0x24420005; /* addiu v0,v0,5 */
+		code[3] = 0xaca20000; /* sw v0,0(a1) */
+		code[4] = 0x03e00008;
+		code[5] = 0;
+		memcpy(code + 0x100 / 4, code, 6 * sizeof(*code));
+		lightrec_budget_on = 1;
+		lightrec_budget_step = 1;
+		lightrec_budget_left = 0;
+		for (i = 0; i < 40; i++) {
+			w[0x1100 / 4] = 1000 + i;
+			w[0x1104 / 4] = 0;
+			regs->gpr[4] = 0x80001100;
+			regs->gpr[5] = 0x80001104;
+			regs->gpr[31] = 256;
+			lightrec_reset_cycle_count(state, 0);
+			lightrec_execute(state, 0x80007000, 128);
+			CHECK(regs->gpr[2] == 1005u + i && w[0x1104 / 4] == 1005u + i);
+			b = lightrec_find_block(state->block_cache, 0x80007000);
+			CHECK(b);
+			CHECK((b->function != NULL) == (i >= 31));
+			CHECK(lightrec_budget_deferred == (unsigned)(i < 31 ? i + 1 : 31));
+		}
+		/* The compile was charged against the budget. */
+		CHECK(lightrec_budget_left < 0);
+		lightrec_budget_left = 1000000000;
+		regs->gpr[31] = 256;
+		lightrec_reset_cycle_count(state, 0);
+		lightrec_execute(state, 0x80007100, 128);
+		b = lightrec_find_block(state->block_cache, 0x80007100);
+		CHECK(b && b->function && lightrec_budget_deferred == 31);
+		CHECK(lightrec_budget_left < 1000000000);
+		/* In normal use the counter steps on about one visit in eight. */
+		lightrec_budget_step = 0;
+		lightrec_budget_left = 0;
+		memcpy(code + 0x200 / 4, code, 6 * sizeof(*code));
+		for (i = 0; i < 2000; i++) {
+			regs->gpr[31] = 256;
+			lightrec_reset_cycle_count(state, 0);
+			lightrec_execute(state, 0x80007200, 128);
+			b = lightrec_find_block(state->block_cache, 0x80007200);
+			CHECK(b);
+			if (b->function) break;
+		}
+		CHECK(i > 100 && i < 600);
+		lightrec_budget_on = 0;
+		puts("Compile budget: put off, interpreted, then compiled");
+	}
+#endif
+#ifdef GUARD_TEST
+	{
+		/* A load and two stores first seen on RAM, then handed addresses
+		 * that miss every mapped area. The guard must map a zeroed page,
+		 * count the access and let the block finish. */
+		u32 *code = w + 0x6000 / 4;
+		volatile struct xbox_guard_frame frame;
+		volatile u32 *gap = (volatile u32 *)((char *)ram + 0x08000000);
+		static char text[8192]; FILE *f; size_t got;
+		code[0] = 0x8c820000; /* lw v0,0(a0) */
+		code[1] = 0xaca60000; /* sw a2,0(a1) */
+		code[2] = 0x8ca30000; /* lw v1,0(a1) */
+		code[3] = 0x03e00008;
+		code[4] = 0;
+		remove("faults.txt");
+		xbox_guard_setup(ram, "GUARDTEST");
+		CHECK(xbox_guard_selftest() == 1);
+		CHECK(xbox_guard_count() == 0);
+		for (i = 0; i < 14; i++) {
+			int wild = i >= 10;
+			regs->gpr[4] = wild ? 0x81234560u + (i - 10) * 0x10000 : 0x80001000;
+			regs->gpr[5] = wild ? 0x9e000010u + (i - 10) * 0x10000 : 0x80001010;
+			regs->gpr[6] = 0x51510000u + i;
+			regs->gpr[2] = regs->gpr[3] = 77;
+			regs->gpr[31] = 256;
+			lightrec_reset_cycle_count(state, 0);
+			xbox_guard_enter(&frame);
+			lightrec_execute(state, 0x80006000, 128);
+			xbox_guard_leave(&frame);
+			CHECK(regs->gpr[2] == (wild ? 0u : 111u));
+			CHECK(regs->gpr[3] == 0x51510000u + i);
+			CHECK(xbox_guard_count() == (wild ? 2u * (i - 9) : 0u));
+		}
+		b = lightrec_find_block(state->block_cache, 0x80006000);
+		CHECK(b && b->function);
+		/* More pages than the guard keeps: the oldest is handed back and
+		 * faults again, zeroed, when it is touched later. */
+		xbox_guard_enter(&frame);
+		for (i = 0; i < 40; i++)
+			gap[i * 1024] = 0xA000u + i;
+		CHECK(xbox_guard_count() == 8 + 40);
+		CHECK(gap[39 * 1024] == 0xA000u + 39 && xbox_guard_count() == 48);
+		CHECK(gap[0] == 0 && xbox_guard_count() == 49);
+		xbox_guard_leave(&frame);
+		xbox_guard_report();
+		f = fopen("faults.txt", "rb");
+		CHECK(f);
+		got = fread(text, 1, sizeof(text) - 1, f);
+		fclose(f);
+		text[got] = 0;
+		CHECK(strstr(text, "  self-test passed\r\n"));
+		CHECK(strstr(text, "GUARDTEST    01234560     load "));
+		CHECK(strstr(text, "GUARDTEST    1E000010     store "));
+		CHECK(strstr(text, "more accesses followed"));
+		/* The log only grows, and nothing is written twice. */
+		xbox_guard_report();
+		xbox_guard_setup(ram, "GUARDTEST");
+		xbox_guard_report();
+		f = fopen("faults.txt", "rb");
+		CHECK(f);
+		CHECK(fread(text + got, 1, sizeof(text) - 1 - got, f) == got);
+		fclose(f);
+		CHECK(!memcmp(text, text + got, got));
+		puts("Fault guard: wild loads and stores in recompiled code caught, mapped and reported");
+	}
+#endif
+	lightrec_destroy(state);	VirtualFree(codebuf,0,MEM_RELEASE);
+#ifndef UNIFIED_MAP
+	free(ram); free(bios); free(scratch);
+#endif
+	free(hwregs); free(pport); free(cache);
 	puts("JIT retag deadline, completion and guest code invalidation passed");
 	return 0;
 }

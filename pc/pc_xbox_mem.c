@@ -29,7 +29,28 @@
 static HANDLE g_fm_sect;
 static void  *g_fm_base;     /* 8MB window base (RAM at +0, mirrors at +2/+4/+6MB), or NULL */
 
+static int    g_fm_unified;  /* the window sits at one of the console's fixed bases */
+static struct { unsigned offset, size; void *at; } g_fm_area[4];
+
 void *xbox_fastmem_ram(void) { return g_fm_base; }
+
+/* As on the console: a block at window base + offset, kept once placed. */
+void *xbox_fastmem_area(unsigned int offset, unsigned int bytes)
+{
+	void *want;
+	int i;
+	if (!g_fm_base || !g_fm_unified) return NULL;
+	for (i = 0; i < 4 && g_fm_area[i].at; i++)
+		if (g_fm_area[i].offset == offset)
+			return g_fm_area[i].size >= bytes ? g_fm_area[i].at : NULL;
+	if (i == 4) return NULL;
+	want = (char *)g_fm_base + offset;
+	if (VirtualAlloc(want, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != want)
+		return NULL;
+	g_fm_area[i].offset = offset; g_fm_area[i].size = bytes; g_fm_area[i].at = want;
+	fprintf(stdout, "[xmem] area +%08X (%u KB) at %p\n", offset, bytes >> 10, want);
+	return want;
+}
 
 int xbox_fastmem_init(void)
 {
@@ -41,7 +62,12 @@ int xbox_fastmem_init(void)
 	 * it at adjacent addresses. Single-threaded init, so the reserve/free/map window
 	 * is safe; if any mapping doesn't land where asked, unwind and let the caller
 	 * fall back to a plain malloc'd 8MB block (mirrors then aren't true aliases). */
-	base = (char *)VirtualAlloc(NULL, FM_WIN, MEM_RESERVE, PAGE_NOACCESS);
+	/* Prefer the bases the console build uses, so the scratchpad and BIOS can
+	 * sit at base + their PS1 physical address (xbox_fastmem_area). */
+	base = (char *)VirtualAlloc((void *)0x40000000, FM_WIN, MEM_RESERVE, PAGE_NOACCESS);
+	if (!base) base = (char *)VirtualAlloc((void *)0x10000000, FM_WIN, MEM_RESERVE, PAGE_NOACCESS);
+	g_fm_unified = base != NULL;
+	if (!base) base = (char *)VirtualAlloc(NULL, FM_WIN, MEM_RESERVE, PAGE_NOACCESS);
 	if (!base) { CloseHandle(g_fm_sect); g_fm_sect = 0; return -1; }
 	VirtualFree(base, 0, MEM_RELEASE);
 	for (i = 0; i < 4; i++) {

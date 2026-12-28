@@ -59,12 +59,22 @@ int xbox_fclose(FILE *fp)
 	return 0;
 }
 
+/* Time stamp ticks spent inside the kernel's seek and read calls, for the
+ * disc read log (xbox_cdra.c). */
+#include <intrin.h>
+unsigned __int64 xbox_file_seek_ticks, xbox_file_read_ticks;
+
 size_t xbox_fread(void *ptr, size_t size, size_t n, FILE *fp)
 {
 	xfile *f = (xfile *)fp;
 	DWORD want = (DWORD)(size * n), got = 0;
 	if (!f || want == 0) return 0;
-	if (!ReadFile(f->h, ptr, want, &got, NULL)) { f->eof = 1; return 0; }
+	{
+		unsigned __int64 t = __rdtsc();
+		BOOL ok = ReadFile(f->h, ptr, want, &got, NULL);
+		xbox_file_read_ticks += __rdtsc() - t;
+		if (!ok) { f->eof = 1; return 0; }
+	}
 	if (got < want) f->eof = 1;
 	return size ? got / size : 0;
 }
@@ -86,7 +96,11 @@ int xbox_fseek64(FILE *fp, __int64 off, int whence)
 	               (whence == SEEK_END) ? FILE_END : FILE_BEGIN;
 	if (!f) return -1;
 	li.QuadPart = off;
-	li.LowPart = SetFilePointer(f->h, li.LowPart, &li.HighPart, method);
+	{
+		unsigned __int64 t = __rdtsc();
+		li.LowPart = SetFilePointer(f->h, li.LowPart, &li.HighPart, method);
+		xbox_file_seek_ticks += __rdtsc() - t;
+	}
 	if (li.LowPart == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR)
 		return -1;
 	f->eof = 0;

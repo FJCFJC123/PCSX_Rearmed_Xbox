@@ -130,7 +130,8 @@ struct block {
 	_Atomic u8 flags;
 #else
 	u8 flags;
-	u8 retag_left; /* bounded reuse of generic memory callbacks */
+	u8 retag_left:3; /* bounded reuse of generic memory callbacks */
+	u8 deferred:5;   /* runs since a compile was put off (compile budget) */
 #endif
 };
 

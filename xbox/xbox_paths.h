@@ -23,6 +23,7 @@ extern char g_path_bios[128];     /* BIOS file (full path) */
 void xbox_paths_ftp_drives(int enable); /* temporary missing HDD links for menu FTP */
 void xbox_paths_init(void);       /* detect partition, set defaults, load config */
 void xbox_config_save(void);      /* write settings + paths to <root>\ps1emu.cfg */
+void xbox_exit_dashboard(void);  /* save config, leave to the dashboard */
 void xbox_soft_reset(void);       /* save config, relaunch the XBE -> back to the GUI */
 
 #ifdef __cplusplus
