@@ -8,24 +8,24 @@ it by hand. See [Reporting a game](#reporting-a-game) to add a result.
 
 | Status | Games | Meaning |
 |--------|------:|---------|
-| Playable | 26 | Works. At most small menu glitches or a required setting, as noted. |
-| Boots | 38 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
+| Playable | 41 | Works. At most small menu glitches or a required setting, as noted. |
+| Boots | 50 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
 | Broken | 7 | Does not start, or freezes or crashes early. |
-| **Total tested** | **71** | |
+| **Total tested** | **98** | |
 
 Most common problems:
 
 | Tag | Games | Meaning |
 |-----|------:|---------|
-| `rendering` | 26 | wrong or missing graphics |
-| `menu-flicker` | 10 | menus flash or flicker |
+| `rendering` | 35 | wrong or missing graphics |
+| `menu-flicker` | 11 | menus flash or flicker |
+| `performance` | 9 | low or uneven frame rate |
 | `input` | 6 | controller input |
-| `freeze` | 4 | freezes the game or the console |
-| `performance` | 4 | low or uneven frame rate |
-| `memory` | 3 | runs out of, or close to, console memory |
-| `audio` | 2 | wrong or missing sound |
+| `freeze` | 5 | freezes the game or the console |
+| `audio` | 3 | wrong or missing sound |
 | `disc` | 1 | disc reading or disc detection |
 | `memcard` | 1 | memory card problems |
+| `memory` | 1 | runs out of, or close to, console memory |
 | `settings` | 1 | needs a non-default setting |
 
 ## Games
@@ -42,14 +42,15 @@ Most common problems:
 | Biohazard - Gun Survivor | SLPS-02553 | NTSC-J | Boots | `rendering` | Frames stop being shown while audio continues |  |
 | Biohazard 3 - Last Escape | SLPS-02300 | NTSC-J | Boots | `rendering` | Texture issues in the side bars |  |
 | Blade | SLUS-01215 | NTSC-U | Boots | `performance` | Low frame rate |  |
+| Board Game - Top Shop | SLUS-01333 | NTSC-U | Boots | `rendering` | Menu options do not render |  |
 | Breath of Fire III | SLPS-00990 | NTSC-J | Boots | `input` | No controller input |  |
 | Calcolo! | SLPS-01071 | NTSC-J | Boots | `rendering` | Nothing renders |  |
 | Chocobo Racing - Genkai e no Road | SLPS-01951 | NTSC-J | Boots | `freeze` | Menus loop when choosing options. The console froze while loading |  |
 | Chou Jikuu Yousai Macross - Ai Oboete Imasu ka | SLPS-02005 | NTSC-J | Broken | `rendering` | Black screen |  |
 | Chrono Trigger | SLPS-02364 | NTSC-J | Boots | `menu-flicker` | Some menu flicker. May have other bugs |  |
 | Command & Conquer - Red Alert | SLUS-00431 | NTSC-U | Boots | `input` | No controller input |  |
-| Crash Bandicoot | SCUS-94900 | NTSC-U | Boots | `rendering` | Small texture issues |  |
-| Crash Bandicoot - Warped | SCUS-94244 | NTSC-U | Boots | `rendering` | Square boxes where shadows should be |  |
+| Crash Bandicoot | SCUS-94900 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
+| Crash Bandicoot - Warped | SCUS-94244 | NTSC-U | Playable |  |  |  |
 | Crash Bandicoot 2 - Cortex Strikes Back | SCES-00967 | PAL | Playable |  |  |  |
 | Crash Bash | SCUS-94570 | NTSC-U | Playable |  | Four players tested with a multitap in port 1 |  |
 | CTR - Crash Team Racing | SCUS-94426 | NTSC-U | Boots | `rendering` | Intro text flickers |  |
@@ -57,6 +58,7 @@ Most common problems:
 | Dino Crisis | SLPS-02180 | NTSC-J | Boots | `rendering` | Texture issues in the side bars |  |
 | Dino Crisis 2 | SLPM-86627 | NTSC-J | Boots | `rendering` | Main menu texture issue. Texture issues in the side bars |  |
 | Disney's 102 Dalmatians - Puppies to the Rescue | SLUS-01152 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
+| Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue! | SLUS-00893 | NTSC-U | Boots | `rendering` | Textures show in the side bars |  |
 | Dragon Ball GT - Final Bout | SLUS-00493 | NTSC-U | Boots | `performance` | Small frame-rate hitches |  |
 | Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi | SLPM-87050 | NTSC-J | Playable |  |  |  |
 | Driver - You Are the Wheelman | SLUS-00842 | NTSC-U | Boots | `memcard` | Memory card behaviour needs checking |  |
@@ -68,8 +70,8 @@ Most common problems:
 | Fluid | SCES-00985 | PAL | Boots | `rendering` | Flickers once a mission starts: a stale frame flashes over about 40% of the screen |  |
 | From TV Animation One Piece - Grand Battle! | SLPS-03164 | NTSC-J | Playable |  |  |  |
 | From TV Animation One Piece - Grand Battle! 2 | SLPS-03408 | NTSC-J | Playable |  |  |  |
-| G Darius | SLPS-01348 | NTSC-J | Boots | `memory` | Close to the memory limit |  |
-| Gran Turismo | SCUS-94194 | NTSC-U | Boots | `memory` | Close to the memory limit |  |
+| G Darius | SLPS-01348 | NTSC-J | Playable |  |  |  |
+| Gran Turismo | SCUS-94194 | NTSC-U | Playable |  |  |  |
 | Grand Theft Auto 2 | SLUS-00789 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Groove Adventure Rave - Yuukyuu no Kizuna | SLPM-87011 | NTSC-J | Boots | `menu-flicker`, `rendering` | Menus do not render or flicker, gameplay seems fine |  |
 | Gundam Battle Assault 2 | SLUS-01418 | NTSC-U | Boots | `menu-flicker`, `performance` | Menus flash. Single-digit frame rate when fighting |  |
@@ -98,17 +100,42 @@ Most common problems:
 | Pepsiman | SLPS-01762 | NTSC-J | Boots | `menu-flicker` | Menus flash, gameplay is fine |  |
 | Poitter's Point 2 - Sodom no Inbou | SLPM-86061 | NTSC-J | Boots | `rendering` | The picture bounces |  |
 | Q-bert | SLUS-00904 | NTSC-U | Playable |  |  |  |
+| R4 - Ridge Racer Type 4 | SLUS-00797 | NTSC-U | Boots | `performance` | Frame rate on the low side |  |
 | Ridge Racer | SCES-00001 | PAL | Playable |  |  |  |
+| SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha | SLPS-03145 | NTSC-J | Playable |  |  |  |
+| Silent Hill | SLPM-86192 | NTSC-J | Boots |  | A loading scene runs at the start |  |
 | Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting | SLPS-03444 | NTSC-J | Playable |  |  |  |
+| Soeldnerschild Special | SLPS-01319 | NTSC-J | Boots | `rendering` | Rendering problems |  |
+| Soul Edge | SLPS-00555 | NTSC-J | Boots | `performance` | Frame rate on the low side |  |
+| Spyro - Year of the Dragon | SCUS-94467 | NTSC-U | Playable |  |  |  |
+| Street Fighter Collection | SLUS-00423 | NTSC-U | Boots | `rendering` | Flickering or blank picture |  |
+| Street Fighter EX Plus Alpha | SLUS-00548 | NTSC-U | Boots | `audio` | Audio stutter |  |
+| Suikoden II | SLUS-00958 | NTSC-U | Boots | `menu-flicker` | Menus flicker, gameplay is fine |  |
+| Super Robot Taisen F | SLPS-01727 | NTSC-J | Boots | `performance` | Dialogue boxes cause frame-rate drops, gameplay is fine |  |
 | SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai | SLPM-86580 | NTSC-J | Boots | `rendering` | Nothing renders |  |
 | SuperLite 1500 Series - Maerchen Adventure - Cotton 100% | SLPM-87211 | NTSC-J | Boots | `rendering` | Menus are blank, the game itself renders |  |
+| Syphon Filter 3 | SCUS-94640 | NTSC-U | Boots | `performance`, `rendering` | Low frame rate and the picture bounces |  |
+| Tekken | SLUS-00006 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
+| Tekken 2 | SLUS-00213 | NTSC-U | Boots | `rendering` | Menu glitches, gameplay is good |  |
+| Tekken 3 | SLPS-01300 | NTSC-J | Playable |  |  |  |
+| Tenchu - Stealth Assassins | SLUS-00706 | NTSC-U | Boots | `rendering` | Menus are fine, gameplay does not render |  |
+| Test Drive Off-Road | SLUS-00396 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | The King of Fighters '96 | SLPS-00834 | NTSC-J | Playable |  |  |  |
+| Tom and Jerry in House Trap | SLUS-01191 | NTSC-U | Boots | `freeze` | The game freezes (the console does not) |  |
+| Tony Hawk's Pro Skater 4 | SLUS-01485 | NTSC-U | Playable |  |  |  |
+| Twisted Metal III | SCUS-94249 | NTSC-U | Playable |  |  |  |
+| Ultraman - Fighting Evolution | SLPS-01248 | NTSC-J | Boots | `performance` | Low frame rate |  |
+| Vagrant Story | SLPS-02377 | NTSC-J | Playable |  |  |  |
+| WipEout | SIPS-60003 | NTSC-J | Playable |  |  |  |
+| World Soccer Jikkyou Winning Eleven 4 | SLPM-86291 | NTSC-J | Playable |  |  |  |
+| Yu-Gi-Oh! Forbidden Memories | SLUS-01411 | NTSC-U | Playable |  |  |  |
+| Zanac x Zanac | SLPS-03354 | NTSC-J | Boots | `rendering` | Blank picture |  |
 
 ## By status
 
-**Playable (26):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; The King of Fighters '96
+**Playable (41):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Spyro - Year of the Dragon; Tekken; Tekken 3; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories
 
-**Boots (38):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; Crash Bandicoot; Crash Bandicoot - Warped; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; G Darius; Gran Turismo; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%
+**Boots (50):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Silent Hill; Soeldnerschild Special; Soul Edge; Street Fighter Collection; Street Fighter EX Plus Alpha; Suikoden II; Super Robot Taisen F; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Syphon Filter 3; Tekken 2; Tenchu - Stealth Assassins; Tom and Jerry in House Trap; Ultraman - Fighting Evolution; Zanac x Zanac
 
 **Broken (7):** Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Extreme 500; Final Fantasy II; London Racer; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
 
