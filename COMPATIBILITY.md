@@ -5,7 +5,7 @@ generated from [`compatibility/games.csv`](compatibility/games.csv); do not edit
 it by hand. See [Reporting a game](#reporting-a-game) to add a result.
 
 A searchable, sortable version is at
-<https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/>.
+<https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/docs/>.
 
 ## Summary
 

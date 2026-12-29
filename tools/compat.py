@@ -88,7 +88,7 @@ def render(rows):
     out.append("it by hand. See [Reporting a game](#reporting-a-game) to add a result.")
     out.append("")
     out.append("A searchable, sortable version is at")
-    out.append("<https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/>.")
+    out.append("<https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/docs/>.")
     out += ["", "## Summary", "", "| Status | Games | Meaning |", "|--------|------:|---------|"]
     for s, meaning in STATUSES:
         out.append("| %s | %d | %s |" % (s, sum(1 for r in rows if r["status"] == s), meaning))

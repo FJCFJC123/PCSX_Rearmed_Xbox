@@ -12,8 +12,10 @@ stock 64 MB console, with extra features on 128 MB RAM-upgraded consoles.
 
 **Downloads:** ready-built packages are on the
 [Releases](https://github.com/FJCFJC123/PCSX_Rearmed_Xbox/releases) page.
-**Game compatibility:** see [COMPATIBILITY.md](COMPATIBILITY.md) for the games
-tested so far and how to report your own results.
+**Game compatibility:** see the
+[searchable compatibility list](https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/docs/)
+or [COMPATIBILITY.md](COMPATIBILITY.md) for the games tested so far and how to
+report your own results.
 
 ---
 
