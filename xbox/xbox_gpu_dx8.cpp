@@ -2462,7 +2462,7 @@ extern "C" void xbox_dx8_present_vram(int src_x, int src_y, int w, int h,
 	/* Keep the history for ambiguous layouts, but never wait for two
 	 * more presents on a static screen that already occupies both bands. */
 	{ static int last_sy = -0x7fffffff, srun;
-	  if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+	  if (src_y == last_sy && !xbox_scanout_pingpong()) { if (srun < 8) srun++; } else srun = 0;
 	  last_sy = src_y;
 	  g_single_buf = xbox_dx8_show_draw_band(srun); }
 	if (!s_qpf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = f.QuadPart ? f.QuadPart : 1; }

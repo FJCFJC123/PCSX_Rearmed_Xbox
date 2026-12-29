@@ -135,6 +135,7 @@ void xbox_dx8_draw_tris_pal(const dx8_tvert *v, int ntris, int idxslot, int pals
  * already unambiguous on its first flip. Otherwise retain the existing
  * detection for titles that reuse one of several possible bands. */
 int xbox_single_scanout(void);
+int xbox_scanout_pingpong(void);   /* glue: the scanout flipped away and back since the last present */
 static __inline int xbox_dx8_show_draw_band(int stable_flips)
 {
 	return stable_flips >= 2 || xbox_single_scanout();

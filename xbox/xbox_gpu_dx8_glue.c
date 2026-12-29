@@ -27,13 +27,14 @@ static int g_primlog;   /* log textured prims for one frame (armed by F10 with t
 /* Dump the raw gpu.vram (1024x512 BGR555) to a 24-bit BMP. Shows what the CORE has in
  * VRAM vs what the DX8 texture cache decoded -> distinguishes a stale-VRAM (render-to-
  * VRAM/RTT) bug from a stale texture-cache bug. */
+static const char *g_vram_dump_name = "vram_full.bmp";
 static void dump_vram_full(void)
 {
 	const unsigned short *vram = (const unsigned short *)gpu.vram;
 	FILE *f; int row, col, pad, imgsz, filesz; unsigned char hdr[54], *line;
 	const int W = 1024, H = 512;
 	if (!vram) return;
-	f = fopen("vram_full.bmp", "wb"); if (!f) return;
+	f = fopen(g_vram_dump_name, "wb"); if (!f) return;
 	pad = (4 - (W * 3) % 4) % 4; imgsz = (W * 3 + pad) * H; filesz = 54 + imgsz;
 	memset(hdr, 0, 54); hdr[0] = 'B'; hdr[1] = 'M';
 	*(int *)(hdr + 2) = filesz; *(int *)(hdr + 10) = 54;
@@ -53,7 +54,14 @@ static void dump_vram_full(void)
 		fwrite(line, 1, W * 3 + pad, f);
 	}
 	free(line); fclose(f);
-	printf("[feed] dumped vram_full.bmp (1024x512)\n"); fflush(stdout);
+	printf("[feed] dumped %s (1024x512)\n", g_vram_dump_name); fflush(stdout);
+}
+/* tools/pc_harness.py: save PS1 VRAM beside a timed screenshot (PS1_VRAMSHOTS). */
+void pc_dump_vram_named(const char *name)
+{
+	g_vram_dump_name = name;
+	dump_vram_full();
+	g_vram_dump_name = "vram_full.bmp";
 }
 #else
 #include <xtl.h>
@@ -1173,6 +1181,41 @@ static int matches_saved_rect(const unsigned short *vram, int sx, int sy, int dx
 /* A full erase following an image upload must also evict that
  * image from the CPU copy used by direct textures and scratch reads. */
 static int uploaded_display;
+/* Which 64-pixel columns of each VRAM row hold data written by an
+ * upload or copy that no GP0(02) clear has reached in the CPU copy.
+ * The movie path reads that copy, so a clear over such data must
+ * land there too, on every page and not only the one on screen
+ * (Dino Crisis clears both pages before a letterboxed movie). */
+static unsigned short written_cols[512];
+static unsigned column_mask(int x, int w)
+{
+	int a = x >> 6, b = (x + w - 1) >> 6;
+	if (w <= 0) return 0;
+	if (a < 0) a = 0;
+	if (b > 15) b = 15;
+	return a > b ? 0 : ((2u << b) - 1) & ~((1u << a) - 1);
+}
+static void note_written(int x, int y, int w, int h)
+{
+	unsigned m = column_mask(x, w);
+	int row;
+	if (!m || h <= 0 || h > 512) return;
+	for (row = 0; row < h; row++) written_cols[(y + row) & 511] |= (unsigned short)m;
+}
+/* x and w are the rounded fill extent. Returns 1 if the fill overlaps
+ * written data, and forgets the columns it covers in full. */
+static int clears_written(int x, int y, int w, int h)
+{
+	unsigned touch = column_mask(x, w), full = 0;
+	int a = (x + 63) >> 6, b = ((x + w) >> 6) - 1, row, hit = 0;
+	if (b > 15) b = 15;
+	if (a <= b) full = ((2u << b) - 1) & ~((1u << a) - 1);
+	for (row = 0; row < h; row++) {
+		unsigned short *c = &written_cols[(y + row) & 511];
+		if (*c & touch) { hit = 1; *c &= (unsigned short)~full; }
+	}
+	return hit;
+}
 static void update_vram(int x, int y, int w, int h, int source_x, int source_y);
 
 /* Track a consecutive run of full-width CPU uploads. A page built in
@@ -1242,6 +1285,37 @@ static void blit_uploaded_page(int x, int y)
 	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
 	xbox_dx8_vram_blit_band(gpu.vram, x, y + g_flip_crop, g_flip_scr_w, g_flip_scr_h,
 	                        y >= 128, g_px_off, g_py_off, g_img_w_px, g_img_h_px);
+}
+
+/* A 15-bit movie arrives as full-height column slices, left to right
+ * (Dino Crisis 2's title background: twenty 16 by 240 slices). Slices
+ * written to the page on screen are drawn as they come. The rest go
+ * to the hidden page, often after a flip in mid-picture, and nothing
+ * else copies them to that page's target. Draw the page once its
+ * last slice is in. */
+static struct { int y, next_x; } slice_run;
+static void note_slice(int x, int y, int w, int h)
+{
+	int right = g_disp_x + g_disp_w;
+	if (w <= 0 || w >= g_disp_w || h != g_disp_h || h <= 0 || h > 256 ||
+	    x < g_disp_x || x + w > ((right + 15) & ~15) || y < 0 || y + h > 512 ||
+	    page_y[y >= 128] != y || gpu.screen.w != g_disp_w || gpu.screen.h != h ||
+	    g_flip_scr_w != g_disp_w || g_flip_scr_h <= 0 || g_flip_scr_h + 2 * g_flip_crop != h ||
+	    (gpu.status & (PSX_GPU_STATUS_RGB24 | PSX_GPU_STATUS_BLANKING)) ||
+	    (gpu.ex_regs[6] & 3)) {
+		slice_run.next_x = -1;
+		return;
+	}
+	if (x == g_disp_x) { slice_run.y = y; slice_run.next_x = x + w; }
+	else if (slice_run.next_x == x && slice_run.y == y) slice_run.next_x = x + w;
+	else { slice_run.next_x = -1; return; }
+	if (slice_run.next_x >= right) {
+		slice_run.next_x = -1;
+		if (y != gpu.screen.src_y) {
+			blit_uploaded_page(g_disp_x, y);
+			g_upl_count++; XP_INC(uploads);
+		}
+	}
 }
 
 /* While the display is disabled the old scanout can become texture
@@ -1323,15 +1397,27 @@ int  renderer_init(void)
 	g_mask_tile_run = 0;
 	page_upload.rows = 0;
 	uploaded_display = 0;
+	memset(written_cols, 0, sizeof(written_cols));
 	pending_count = 0;
 	page_y[0] = page_y[1] = -1;
 	saved_rect.valid = 0;
 	return xbox_dx8_init();
 }
 void renderer_finish(void)  { xbox_dx8_finish(); }
+/* Scanout moves seen since the last present. A game that flips to its other
+ * buffer and back between two presents shows the same src_y at both, which
+ * looked like a single-buffered screen and sent its geometry to the wrong
+ * band (black picture: Calcolo and others). Two or more moves = ping-pong. */
+static int g_scanout_moves, g_scanout_last_y = -1, g_scanout_pingpong;
+int xbox_scanout_pingpong(void) { return g_scanout_pingpong; }
+
 void renderer_notify_screen_change(const struct psx_gpu_screen *s)
 {
 	saved_rect.valid = 0;
+	if (s && s->src_y != g_scanout_last_y) {
+		g_scanout_last_y = s->src_y;
+		if (g_scanout_moves < 255) g_scanout_moves++;
+	}
 #ifdef PC_DX8
 	/* gpulib calls this on a GP1(08) display-mode change (before the frame's GP0 draws). On a
 	 * display-WIDTH change, clear the backbuffer so stale content from the previous narrower
@@ -1653,6 +1739,8 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 		note_page_upload(x, y, w, h);
 	}
 	XP_BEGIN(vram);
+	note_written(x, y, w, h);
+	if (source_x < 0) note_slice(x, y, w, h);
 	invalidate_saved_rect(x, y, w, h);
 #ifdef PC_DX8
 	/* DIAG: sample the first source pixels of menu-row-sized uploads (255x36) so we can tell
@@ -2198,7 +2286,8 @@ next_packet:
 			 * next mode change. Only pay for one CPU clear per upload. */
 			int erase = uploaded_display && covers_scanout(fx, fy, fw, fh);
 			g_mask_tile_run = mask_tile_clear(fx, fy, fw, fh, c, ex_regs);
-			if (g_mask_tile_run || erase || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
+			int stale = clears_written(fx & 0x3f0, fy, ((fw & 1023) + 15) & ~15, fh);
+			if (g_mask_tile_run || erase || stale || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
 				fill_vram_words(fx & 0x3f0, fy, ((fw & 1023) + 15) & ~15, fh, c);
 			if (erase) uploaded_display = 0;
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
@@ -2313,14 +2402,28 @@ next_packet:
 
 		/* mono rectangles (flat color) */
 		case 0x60: case 0x61: case 0x62: case 0x63:  /* variable */
-			/* Extreme 500 erases both movie pages with a maximum-size
-			 * opaque tile before enabling RGB24. Mirror the exact tile,
-			 * without the width rounding of a GP0(02) fill. */
-			if (c == 0x60000000 && p[1] == 0 && p[2] == 0x01ff03ff &&
-			    !g_off_x && !g_off_y && !(ex_regs[3] & 0x7ffff) &&
+			/* The PS1 library clears an area that is not a multiple of
+			 * its fill unit with an opaque tile, after opening the drawing
+			 * area to all of VRAM and zeroing the offset and mask. Games
+			 * do this before a movie, whose 24-bit rows are wider in words
+			 * than the screen before them: Extreme 500 clears 1023 by 511,
+			 * Dino Crisis 480 by 511 over its briefing textures. The movie
+			 * path reads CPU VRAM, so mirror the exact tile there, without
+			 * the width rounding of a GP0(02) fill. */
+			if ((c >> 24) == 0x60 && !g_off_x && !g_off_y && !(ex_regs[3] & 0x7ffff) &&
 			    (ex_regs[4] & 0x7ffff) == 0x7ffff && !(ex_regs[6] & 3)) {
-				fill_vram_words(0, 0, 1023, 511, 0);
-				uploaded_display = 0;
+				int tx = sext11(p[1]), ty0 = sext11(p[1] >> 16);
+				int tw = p[2] & 0xffff, th = (p[2] >> 16) & 0xffff;
+				if (tx < 0) { tw += tx; tx = 0; }
+				if (ty0 < 0) { th += ty0; ty0 = 0; }
+				if (tw > 1024 - tx) tw = 1024 - tx;
+				if (th > 512 - ty0) th = 512 - ty0;
+				if (tw > 0 && th > 0) {
+					fill_vram_words(tx, ty0, tw, th, c);
+					clears_written(tx, ty0, tw, th);
+					if (tx <= g_disp_x && ty0 <= g_disp_y && tx + tw >= g_disp_x + g_disp_w &&
+					    ty0 + th >= g_disp_y + g_disp_h) uploaded_display = 0;
+				}
 			}
 			quad_rect(sext11(p[1]), sext11(p[1] >> 16), p[2] & 0xffff, (p[2] >> 16) & 0xffff, col(c));
 			break;
@@ -2509,6 +2612,11 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	             (GetAsyncKeyState(VK_F12) & 0x8000) != 0);
 	      fflush(stdout);
 	  } }
+	/* tools/pc_harness.py: PS1_TRACE="from-to" turns the flip and primitive traces on
+	 * for those emulated frames. */
+	{ extern unsigned int pc_frame_tick; static int t0 = -1, t1;
+	  if (t0 < 0) { const char *e = getenv("PS1_TRACE"); t0 = t1 = 0; if (e) sscanf(e, "%d-%d", &t0, &t1); }
+	  if (t1) g_feedlog = g_primlog = ((int)pc_frame_tick >= t0 && (int)pc_frame_tick <= t1); }
 	{ static int prev; int down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 	  if (down && !prev) { g_feedlog = !g_feedlog;
 	      printf("[feed] ==== TRACE %s (F11) ====\n", g_feedlog ? "ON" : "OFF"); fflush(stdout); }
@@ -2583,7 +2691,9 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	 * singlebuf=0 and the draw-offset base. PS1_DISPBASE=0 reverts for A/B. */
 	{
 		static int last_sy = -0x7fffffff, srun;
-		if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+		g_scanout_pingpong = g_scanout_moves >= 2;   /* flipped away and back since the last present */
+		g_scanout_moves = 0;
+		if (src_y == last_sy && !g_scanout_pingpong) { if (srun < 8) srun++; } else srun = 0;
 		last_sy = src_y;
 #ifdef PC_DX8
 		static int en = -1;

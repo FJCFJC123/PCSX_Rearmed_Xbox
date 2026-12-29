@@ -456,6 +456,9 @@ extern "C" void xbox_dx8_clear_each(int on) { g_clear_each = on; }
  * geometry the VRAM dump can't see). Used to inspect the disc-screen text doubling. */
 static int g_bb_dump_pending;   /* set by F10; actual dump runs post-EndScene (present) so it
                                  * captures the fully-flushed frame, not a mid-scene surface */
+extern "C" unsigned int pc_frame_tick;   /* pc_frontend.c: emulated frame counter */
+extern "C" void pc_dump_vram_named(const char *name);   /* xbox_gpu_dx8_glue.c */
+static char g_dump_name[64];    /* file name for the next dump; empty = bb_dump_NN.bmp */
 static void do_dump_backbuffer(void)
 {
 	static int n;
@@ -468,7 +471,8 @@ static void do_dump_backbuffer(void)
 	if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) { bb->Release(); return; }
 	if (FAILED(g_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL))) { bb->Release(); return; }
 	if (SUCCEEDED(g_dev->GetRenderTargetData(bb, sys)) && SUCCEEDED(sys->LockRect(&lr, NULL, D3DLOCK_READONLY))) {
-		sprintf(name, "bb_dump_%02d.bmp", n++);
+		if (g_dump_name[0]) { strcpy(name, g_dump_name); g_dump_name[0] = 0; }
+		else sprintf(name, "bb_dump_%02d.bmp", n++);
 		f = fopen(name, "wb");
 		if (f) {
 			pad = (4 - (d.Width * 3) % 4) % 4;
@@ -1424,7 +1428,7 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 		 * -- else we present the stale held front band (which an earlier double-buffered screen /
 		 * FMV left pointing at the wrong, empty band) and the menu is black. */
 		static int last_sy = -0x7fffffff, srun;
-		if (src_y == last_sy) { if (srun < 8) srun++; } else srun = 0;
+		if (src_y == last_sy && !xbox_scanout_pingpong()) { if (srun < 8) srun++; } else srun = 0;
 		last_sy = src_y;
 		int pb = xbox_dx8_show_draw_band(srun) ? g_draw_band : g_present_band;
 		if (g_dbuf[pb]) draw_fullscreen_tex(g_dbuf[pb]);
@@ -1450,6 +1454,22 @@ extern "C" void xbox_dx8_present(int src_x, int src_y, int w, int h)
 	{ static int autocap = -1, acfr;
 	  if (autocap < 0) { const char *e = getenv("PS1_AUTOCAP"); autocap = e ? atoi(e) : 0; }
 	  if (autocap > 0 && ++acfr >= autocap) { acfr = 0; do_dump_backbuffer(); } }
+	/* Unattended runs: PS1_SHOTS="600,900,1200+8" saves the picture at those
+	 * emulated frames (pc_frame_tick) as shot_<frame>_<k>.bmp. "+N" saves N
+	 * presents in a row, which is how flicker shows up. */
+	{ static const char *s; static int init, k;
+	  if (!init) { init = 1; s = getenv("PS1_SHOTS"); }
+	  if (s && *s && pc_frame_tick >= (unsigned int)atoi(s)) {
+		const char *plus = s + strcspn(s, "+,");
+		int burst = (*plus == '+') ? atoi(plus + 1) : 1;
+		sprintf(g_dump_name, "shot_%06d_%02d.bmp", atoi(s), k);
+		do_dump_backbuffer();
+		if (k == 0 && getenv("PS1_VRAMSHOTS")) {   /* PS1 VRAM as the core sees it, same frame */
+			char vn[64]; sprintf(vn, "vram_%06d.bmp", atoi(s));
+			pc_dump_vram_named(vn);
+		}
+		if (++k >= burst) { k = 0; s = strchr(s, ','); if (s) s++; }
+	  } }
 	g_dev->Present(NULL, NULL, NULL, NULL);   /* COPY swap preserves the backbuffer */
 	begin_frame();
 }
