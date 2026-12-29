@@ -8,9 +8,9 @@ it by hand. See [Reporting a game](#reporting-a-game) to add a result.
 
 | Status | Games | Meaning |
 |--------|------:|---------|
-| Playable | 42 | Works. At most small menu glitches or a required setting, as noted. |
+| Playable | 43 | Works. At most small menu glitches or a required setting, as noted. |
 | Boots | 50 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
-| Broken | 7 | Does not start, or freezes or crashes early. |
+| Broken | 6 | Does not start, or freezes or crashes early. |
 | **Total tested** | **99** | |
 
 Most common problems:
@@ -21,7 +21,7 @@ Most common problems:
 | `menu-flicker` | 12 | menus flash or flicker |
 | `performance` | 9 | low or uneven frame rate |
 | `input` | 7 | controller input |
-| `freeze` | 5 | freezes the game or the console |
+| `freeze` | 4 | freezes the game or the console |
 | `audio` | 3 | wrong or missing sound |
 | `disc` | 1 | disc reading or disc detection |
 | `memcard` | 1 | memory card problems |
@@ -66,7 +66,7 @@ Most common problems:
 | Dune 2000 | SLUS-00973 | NTSC-U | Boots | `menu-flicker`, `rendering` | Main menu flickers, videos have texture issues in the side bars, and rendering is lost when gameplay loads |  |
 | Extreme 500 | SLES-02220 | PAL | Broken | `freeze`, `rendering`, `memory` | Freezes the console, including when idle at the main menu. The main menu shows only one quadrant and the region select background is split (out of memory) |  |
 | Final Fantasy Anthology - Final Fantasy V | SLUS-00879 | NTSC-U | Boots | `menu-flicker` | The memory card selection screen flashes |  |
-| Final Fantasy II | SLPS-03502 | NTSC-J | Broken | `freeze` | Freezes the console after the SCE screen |  |
+| Final Fantasy II | SLPS-03502 | NTSC-J | Playable |  |  |  |
 | Fluid | SCES-00985 | PAL | Boots | `rendering` | Flickers once a mission starts: a stale frame flashes over about 40% of the screen |  |
 | From TV Animation One Piece - Grand Battle! | SLPS-03164 | NTSC-J | Playable |  |  |  |
 | From TV Animation One Piece - Grand Battle! 2 | SLPS-03408 | NTSC-J | Playable |  |  |  |
@@ -134,11 +134,11 @@ Most common problems:
 
 ## By status
 
-**Playable (42):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Spyro - Year of the Dragon; Tekken; Tekken 3; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories
+**Playable (43):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; Final Fantasy II; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Spyro - Year of the Dragon; Tekken; Tekken 3; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories
 
 **Boots (50):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Soeldnerschild Special; Soul Edge; Street Fighter Collection; Street Fighter EX Plus Alpha; Suikoden II; Super Robot Taisen F; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Syphon Filter 3; Tekken 2; Tenchu - Stealth Assassins; Tom and Jerry in House Trap; Twisted Metal 2; Ultraman - Fighting Evolution; Zanac x Zanac
 
-**Broken (7):** Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Extreme 500; Final Fantasy II; London Racer; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
+**Broken (6):** Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Extreme 500; London Racer; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
 
 ## Reporting a game
 
