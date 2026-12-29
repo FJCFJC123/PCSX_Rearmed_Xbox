@@ -87,12 +87,14 @@ int cdra_getStatus(struct CdrStat *stat)
  * Every sector read happens on the emulation thread, so a slow one freezes
  * the frame. This records how long reads take and lists the slow ones, with
  * the time split between the kernel's seek and read calls, in D:\cdlog.txt.
- * Written when the disc is closed or the emulator exits, never mid-game. */
+ * Written when the disc is closed or the emulator exits, never mid-game,
+ * and only while the debug display (Xbox Settings) is switched on. */
 #ifdef _XBOX
 #include <xtl.h>
 #include <intrin.h>
 extern unsigned __int64 xbox_file_seek_ticks, xbox_file_read_ticks;
 extern char CdromId[10];
+#include "xbox_gui_settings.h"
 #define CDLOG_SLOW   2200000u   /* 3 ms at 733 MHz */
 #define CDLOG_ROWS   400
 static struct { unsigned n, lba, jump, total, seek, read; unsigned char cdda; } s_slow[CDLOG_ROWS];
@@ -143,7 +145,12 @@ void xbox_cdlog_flush(void)
 	HANDLE f;
 	DWORD done;
 	unsigned i;
-	if (!s_reads) return;
+	/* A diagnostic: only write it while the debug display is on. */
+	if (!s_reads || !xbox_debug_overlay_enabled()) {
+		s_rows = s_reads = 0; s_ticks = 0;
+		memset(s_bucket, 0, sizeof(s_bucket));
+		return;
+	}
 	o = cdlog_put(o, "disc "); o = cdlog_put(o, s_iso_path);
 	o = cdlog_put(o, "\r\nsector reads "); o = cdlog_num(o, s_reads, 0);
 	o = cdlog_put(o, ", total ms "); o = cdlog_num(o, (unsigned)(s_ticks * 3 / 2200000), 0);
