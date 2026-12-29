@@ -174,8 +174,26 @@ emulator when you leave the Video menu.
 CPU time. Noise, pitch-modulated and streaming voices, XA and CD audio stay in
 the software mixer. Reverb on the hardware voices needs Microsoft's `dsstdfx.bin`
 effects image from the Xbox XDK, which is **not distributed here**. If you have
-it, place it in `Media\` before building. Without it the hardware voices simply
-play without reverb.
+it, place it in `Media\` before building, or copy it beside `default.xbe` on the
+console. Without it the hardware voices simply play without reverb.
+
+Many Xbox games ship a `dsstdfx.bin` in their own folder, so a game you already
+have installed is the easiest place to find one. The file is not the same in
+every game: nine games checked during development carried five different
+versions between them. The emulator was developed against the version below,
+which is the one found in, for example, *Psychonauts* and *Shrek 2*. In that
+sample it appeared only in games built with late XDK releases (5788 and 5849);
+games from earlier XDKs carried an older, larger file. Check yours against it:
+
+| | |
+|---|---|
+| Size | 18,608 bytes |
+| MD5 | `4a3aa9e539d290404b4bdd119a5f8470` |
+| SHA-1 | `df4bc8c9526384a422d7a31bdc8c960413a7547a` |
+| SHA-256 | `abbcabe339455786fda506c9427005a1881958b3e31ab3ba889342232cba6f52` |
+
+A different version may give wrong or missing reverb on the hardware voices. If
+that happens, turn **HW SPU** off or remove the file.
 
 ### Xbox
 
