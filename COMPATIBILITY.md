@@ -11,8 +11,8 @@ A searchable, sortable version is at
 
 | Status | Games | Meaning |
 |--------|------:|---------|
-| Playable | 72 | Works. At most small menu glitches or a required setting, as noted. |
-| Boots | 24 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
+| Playable | 73 | Works. At most small menu glitches or a required setting, as noted. |
+| Boots | 23 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
 | Broken | 4 | Does not start, or freezes or crashes early. |
 | **Total tested** | **100** | |
 
@@ -20,9 +20,9 @@ Most common problems:
 
 | Tag | Games | Meaning |
 |-----|------:|---------|
-| `rendering` | 22 | wrong or missing graphics |
+| `rendering` | 23 | wrong or missing graphics |
 | `performance` | 9 | low or uneven frame rate |
-| `menu-flicker` | 6 | menus flash or flicker |
+| `menu-flicker` | 5 | menus flash or flicker |
 | `freeze` | 4 | freezes the game or the console |
 | `audio` | 2 | wrong or missing sound |
 | `disc` | 1 | disc reading or disc detection |
@@ -39,7 +39,7 @@ Most common problems:
 | Ape Escape | SCUS-94423 | NTSC-U | Playable |  |  |  |
 | Arkanoid R 2000 | SLPM-86262 | NTSC-J | Boots | `rendering`, `freeze` | Rendering issues. Froze the console |  |
 | Armored Core - Project Phantasma | SLUS-00670 | NTSC-U | Playable |  |  |  |
-| Army Men - Air Attack | SLUS-00913 | NTSC-U | Boots | `menu-flicker` | Flashes when selecting menu options |  |
+| Army Men - Air Attack | SLUS-00913 | NTSC-U | Playable | `rendering` | Small menu glitches when moving between menus |  |
 | Autobahn Raser II | SLES-02341 | PAL | Playable |  |  |  |
 | Biohazard - Gun Survivor | SLPS-02553 | NTSC-J | Boots | `rendering` | After the intro frames stop being shown (about 2 FPS) while audio continues |  |
 | Biohazard 3 - Last Escape | SLPS-02300 | NTSC-J | Playable |  |  |  |
@@ -136,9 +136,9 @@ Most common problems:
 
 ## By status
 
-**Playable (72):** Ace Combat 2; Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Ape Escape; Armored Core - Project Phantasma; Autobahn Raser II; Biohazard 3 - Last Escape; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Chrono Trigger; Command & Conquer - Red Alert; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; CTR - Crash Team Racing; Dino Crisis; Dino Crisis 2; Disney's 102 Dalmatians - Puppies to the Rescue; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver - You Are the Wheelman; Driver 2; Final Fantasy II; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Groove Adventure Rave - Yuukyuu no Kizuna; Harvest Moon - Back to Nature; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; London Racer; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Pac-Man World 20th Anniversary; Pepsiman; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Soeldnerschild Special; Spyro - Year of the Dragon; Street Fighter Collection; Suikoden II; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Tekken 2; Tekken 3; Tenchu - Stealth Assassins; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories; Zanac x Zanac
+**Playable (73):** Ace Combat 2; Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Ape Escape; Armored Core - Project Phantasma; Army Men - Air Attack; Autobahn Raser II; Biohazard 3 - Last Escape; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Chrono Trigger; Command & Conquer - Red Alert; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; CTR - Crash Team Racing; Dino Crisis; Dino Crisis 2; Disney's 102 Dalmatians - Puppies to the Rescue; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver - You Are the Wheelman; Driver 2; Final Fantasy II; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Groove Adventure Rave - Yuukyuu no Kizuna; Harvest Moon - Back to Nature; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; London Racer; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Pac-Man World 20th Anniversary; Pepsiman; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Soeldnerschild Special; Spyro - Year of the Dragon; Street Fighter Collection; Suikoden II; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Tekken 2; Tekken 3; Tenchu - Stealth Assassins; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories; Zanac x Zanac
 
-**Boots (24):** Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Blade; Delta Force Urban Warfare; Dragon Ball GT - Final Bout; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; Gundam Battle Assault 2; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Soul Edge; Street Fighter EX Plus Alpha; Super Robot Taisen F; Syphon Filter 3; Tekken; Tom and Jerry in House Trap; Twisted Metal 2; Ultraman - Fighting Evolution
+**Boots (23):** Arkanoid R 2000; Biohazard - Gun Survivor; Blade; Delta Force Urban Warfare; Dragon Ball GT - Final Bout; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; Gundam Battle Assault 2; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Soul Edge; Street Fighter EX Plus Alpha; Super Robot Taisen F; Syphon Filter 3; Tekken; Tom and Jerry in House Trap; Twisted Metal 2; Ultraman - Fighting Evolution
 
 **Broken (4):** Extreme 500; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
 
