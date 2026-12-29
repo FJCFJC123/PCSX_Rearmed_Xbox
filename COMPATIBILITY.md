@@ -8,8 +8,8 @@ it by hand. See [Reporting a game](#reporting-a-game) to add a result.
 
 | Status | Games | Meaning |
 |--------|------:|---------|
-| Playable | 23 | Works with no known problems. A required setting may be noted. |
-| Boots | 41 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
+| Playable | 26 | Works. At most small menu glitches or a required setting, as noted. |
+| Boots | 38 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
 | Broken | 7 | Does not start, or freezes or crashes early. |
 | **Total tested** | **71** | |
 
@@ -32,7 +32,7 @@ Most common problems:
 
 | Title | Serial | Region | Status | Problems | Notes | Tested with |
 |-------|--------|--------|--------|----------|-------|-------------|
-| Ace Combat 2 | SLPS-00830 | NTSC-J | Boots | `rendering` | Small menu glitches |  |
+| Ace Combat 2 | SLPS-00830 | NTSC-J | Playable | `rendering` | Small menu glitches |  |
 | Akumajou Dracula X - Gekka no Yasoukyoku | SLPM-86023 | NTSC-J | Boots | `input` | No controller input |  |
 | Alundra | SCPS-10035 | NTSC-J | Boots | `input` | No controller input |  |
 | Ape Escape | SCUS-94423 | NTSC-U | Playable |  |  |  |
@@ -56,7 +56,7 @@ Most common problems:
 | Delta Force Urban Warfare | SLUS-01429 | NTSC-U | Boots | `performance` | Frame rate on the low side |  |
 | Dino Crisis | SLPS-02180 | NTSC-J | Boots | `rendering` | Texture issues in the side bars |  |
 | Dino Crisis 2 | SLPM-86627 | NTSC-J | Boots | `rendering` | Main menu texture issue. Texture issues in the side bars |  |
-| Disney's 102 Dalmatians - Puppies to the Rescue | SLUS-01152 | NTSC-U | Boots | `rendering` | Small menu glitches |  |
+| Disney's 102 Dalmatians - Puppies to the Rescue | SLUS-01152 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Dragon Ball GT - Final Bout | SLUS-00493 | NTSC-U | Boots | `performance` | Small frame-rate hitches |  |
 | Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi | SLPM-87050 | NTSC-J | Playable |  |  |  |
 | Driver - You Are the Wheelman | SLUS-00842 | NTSC-U | Boots | `memcard` | Memory card behaviour needs checking |  |
@@ -70,7 +70,7 @@ Most common problems:
 | From TV Animation One Piece - Grand Battle! 2 | SLPS-03408 | NTSC-J | Playable |  |  |  |
 | G Darius | SLPS-01348 | NTSC-J | Boots | `memory` | Close to the memory limit |  |
 | Gran Turismo | SCUS-94194 | NTSC-U | Boots | `memory` | Close to the memory limit |  |
-| Grand Theft Auto 2 | SLUS-00789 | NTSC-U | Boots | `rendering` | Small menu glitches |  |
+| Grand Theft Auto 2 | SLUS-00789 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Groove Adventure Rave - Yuukyuu no Kizuna | SLPM-87011 | NTSC-J | Boots | `menu-flicker`, `rendering` | Menus do not render or flicker, gameplay seems fine |  |
 | Gundam Battle Assault 2 | SLUS-01418 | NTSC-U | Boots | `menu-flicker`, `performance` | Menus flash. Single-digit frame rate when fighting |  |
 | Harvest Moon - Back to Nature | SLUS-01115 | NTSC-U | Playable |  |  |  |
@@ -84,7 +84,7 @@ Most common problems:
 | Kamen Rider Ryuuki | SLPS-03495 | NTSC-J | Playable |  |  |  |
 | Kaze no Klonoa - Door to Phantomile | SLPS-01010 | NTSC-J | Boots | `audio` | Audio stutter |  |
 | King of Bowling 2 - Professional Hen | SLPS-01541 | NTSC-J | Playable |  |  |  |
-| Langrisser IV & V - Final Edition | SLPS-01819 | NTSC-J | Playable |  | Langrisser V tested |  |
+| Langrisser IV & V - Final Edition | SLPS-01819 | NTSC-J | Playable |  |  |  |
 | LEGO Racers | SLUS-00581 | NTSC-U | Playable | `settings` | Needs System > PS1 CPU set above Normal. 1.25x recommended |  |
 | London Racer | SLES-02694 | PAL | Broken | `rendering` | Black screen |  |
 | Madden NFL 2005 | SLUS-01584 | NTSC-U | Broken | `freeze` | Freezes at the EA screen |  |
@@ -106,9 +106,9 @@ Most common problems:
 
 ## By status
 
-**Playable (23):** Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; The King of Fighters '96
+**Playable (26):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; The King of Fighters '96
 
-**Boots (41):** Ace Combat 2; Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; Crash Bandicoot; Crash Bandicoot - Warped; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; G Darius; Gran Turismo; Grand Theft Auto 2; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%
+**Boots (38):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; Crash Bandicoot; Crash Bandicoot - Warped; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; G Darius; Gran Turismo; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%
 
 **Broken (7):** Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Extreme 500; Final Fantasy II; London Racer; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
 
