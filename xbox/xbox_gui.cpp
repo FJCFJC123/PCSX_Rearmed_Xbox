@@ -86,6 +86,7 @@ extern "C" void xbox_profile_take_pad(HANDLE pad);
  * (transparent center). Loaded from D:\gui\*.dds; flat-quad fallback if absent. */
 struct guitex { IDirect3DTexture8 *t; int w, h; };
 static guitex g_tx_outer, g_tx_filter, g_tx_cover, g_tx_dir, g_tx_title, g_tx_btn[3];
+#define XBOX_EMU_VERSION "PCSXRearmedXbox V0.2"
 static guitex g_tx_filter_h, g_tx_dir_h;   /* on-hover (focused) versions of filter + list */
 static int    g_tex_loaded;
 
@@ -1146,6 +1147,10 @@ static void render_main(int focus)
 		int hh = g_h / 30, gy = g_filter.y + g_filter.h;
 		int hy = gy + (g_list.y - gy - hh) / 2;
 		label(g_list.x + g_w/64, hy, "Game Directory", (unsigned)hh, COL_TEXT_DIM, 0);
+		{	/* version, centered under Xbox Settings in the gap above the game list */
+			int vh = g_h / 36, vy0 = g_btn[3].y + g_btn[3].h;
+			label(g_btn[3].x, vy0 + (g_list.y - vy0 - vh) / 2, XBOX_EMU_VERSION, (unsigned)vh, COL_TEXT_DIM, g_btn[3].w);
+		}
 		/* SPIKE (cd-loading): physical-disc probe result, shown only while toggled on
 		 * via Directory Setup > Test Disc Drive. o=open t=READtoc trk=first|last
 		 * r=READcd x=bytes s=sector[0]. NT_SUCCESS = small/zero; 0xC0000000+ = error. */
