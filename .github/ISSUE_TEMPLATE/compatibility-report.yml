@@ -1,0 +1,90 @@
+name: Compatibility report
+description: Report how a game runs so it can be added to the compatibility list.
+title: "[Compat] "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. One game per report, please. Reports for games already on the list are welcome too.
+  - type: input
+    id: title
+    attributes:
+      label: Game title
+      placeholder: Dragon Ball GT - Final Bout
+    validations:
+      required: true
+  - type: input
+    id: serial
+    attributes:
+      label: Disc serial
+      description: The code on the disc case or spine. Multi-disc games have one per disc.
+      placeholder: SLUS-00493
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - Playable - can be played, any problems are minor
+        - In-game - reaches gameplay, but with problems that get in the way
+        - Boots - starts, but cannot really be played
+        - Broken - does not start, or freezes or crashes early
+    validations:
+      required: true
+  - type: checkboxes
+    id: problems
+    attributes:
+      label: Problems seen
+      options:
+        - label: Controller input
+        - label: Wrong or missing graphics
+        - label: Menus flash or flicker
+        - label: Low or uneven frame rate
+        - label: Wrong or missing sound
+        - label: Out of memory, or close to it
+        - label: Freezes the game or the console
+        - label: Memory card
+        - label: Disc reading or disc detection
+        - label: Needs a non-default setting
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: What happens, and where in the game. If a setting fixes it, say which.
+  - type: input
+    id: build
+    attributes:
+      label: Emulator build
+      description: Release name, or the commit you built from.
+    validations:
+      required: true
+  - type: dropdown
+    id: bios
+    attributes:
+      label: BIOS
+      options:
+        - Real BIOS file
+        - Built-in HLE BIOS
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Other settings changed from default
+      placeholder: "CPU Core: Interpreter, PGXP: Geometry, Region: PAL"
+  - type: dropdown
+    id: console
+    attributes:
+      label: Console memory
+      options:
+        - 64 MB (stock)
+        - 128 MB (upgraded)
+    validations:
+      required: true
+  - type: input
+    id: format
+    attributes:
+      label: Disc image format
+      placeholder: "CHD, or BIN/CUE"
