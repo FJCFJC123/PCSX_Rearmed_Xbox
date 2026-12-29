@@ -10,6 +10,11 @@ rasterize PS1 geometry directly instead of using a software blitter. This projec
 joins the two and adds the Xbox-specific work needed to make them run well on a
 stock 64 MB console, with extra features on 128 MB RAM-upgraded consoles.
 
+**Downloads:** ready-built packages are on the
+[Releases](https://github.com/FJCFJC123/PCSX_Rearmed_Xbox/releases) page.
+**Game compatibility:** see [COMPATIBILITY.md](COMPATIBILITY.md) for the games
+tested so far and how to report your own results.
+
 ---
 
 ## Table of contents
@@ -57,8 +62,9 @@ stock 64 MB console, with extra features on 128 MB RAM-upgraded consoles.
 
 ## Setting it up
 
-1. Copy the built `default.xbe` folder (`Release\Build\PS1 Emu\`) to the console,
-   or burn/boot the ISO (see [Building](#building)).
+1. Copy the emulator folder to the console: either the unzipped release package,
+   or your own build (`Release\Build\PS1 Emu\`). You can also burn/boot the ISO
+   (see [Building](#building)).
 2. On first start the emulator picks a data folder:
    - `F:\PS1Emu\` if the console has an F: partition, otherwise `G:\PS1Emu\`.
      The subfolders `roms`, `covers` and `bios` are created automatically.
@@ -144,8 +150,20 @@ emulator when you leave the Video menu.
 | BIOS | **Real BIOS**, HLE | HLE needs no BIOS file but is less compatible |
 | Region | **NTSC-U**, NTSC-J, PAL | Set manually to match the game |
 | Fast Boot | **Off**, On | Shortens the BIOS start-up |
-| PS1 CPU | **Normal**, 1.25x, 1.5x, 1.67x | Overclocks the emulated CPU. Dynarec only; resets to Normal every time the menu starts |
+| PS1 CPU | **Normal**, 1.25x, 1.5x, 1.67x, PCSX 57% | Dynarec only. Resets to Normal every time the menu starts |
 | Multitap | **Off**, Port 1, Port 2 | For 3-4 players. See [Controls](#controls) |
+
+To test PCSX-ReARMed's default timing, press **Left** once from **Normal**
+on the PS1 CPU row. **PCSX 57%** charges 175 cycle units per instruction
+where Normal charges 100. This gives the game about 57% of the usual
+instruction budget between interrupts. It can help with timing-sensitive
+games. Some games will draw fewer frames.
+
+To compare the two settings, replay the same scene with **Debug Overlay**
+enabled. The **CPU** value shows the selected instruction rate after game
+overrides. **VBL** shows emulated vertical blanks per second (target 60
+for NTSC and 50 for PAL). **FPS** counts the frames the emulator presents.
+Check both values because a game can draw fewer frames at full VBL speed.
 
 ### Video
 
@@ -283,6 +301,9 @@ The emulator may also write small diagnostic logs beside `default.xbe`
   FLAC are).
 - `.pbp` files are listed but untested.
 - PGXP has no effect with the interpreter.
+- Final Fantasy II (Japan, `SLPS03502`) uses the PCSX-ReARMed default CPU
+  timing at every PS1 CPU setting. The faster Xbox presets can make the
+  game check its startup data before the disc read completes.
 - Scanlines can shimmer on interlaced output (480i, 1080i).
 - HW SPU is experimental; the software mixer is the stable default.
 
@@ -470,7 +491,7 @@ page and retried, so a stray access does not crash the console.
 
 **Idle-loop skipping.** Common busy-wait loops (waiting for the GPU, for vertical
 blank, or for the CD drive) are recognised and fast-forwarded to the next event.
-This is disabled for PGXP Memory/Full and for PS1 CPU overclocking.
+This requires Normal CPU timing and is disabled for PGXP Memory/Full.
 
 ### Timing
 

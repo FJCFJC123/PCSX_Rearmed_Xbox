@@ -40,7 +40,7 @@ typedef struct {
 	int video_mode;   /* output resolution: 0 = SD 480, 1 = 720p, 2 = 1080i.
 	                   * Applied at boot (device create) from the saved value; a change
 	                   * in the GUI takes effect via a soft reset. Forced to 0 on 64MB. */
-	int cpu_speed;    /* Launch only. 0 = normal, 1/2/3 = 1.25/1.5/1.67x dynarec. */
+	int cpu_speed;    /* Launch only, dynarec. 0 normal, 1/2/3 overclock, 4 PCSX 57%. */
 	int ftp_enabled;  /* menu only, off by default */
 	int scanlines;    /* Video > Scanlines: 0/1, drawn on the outgoing frame */
 	int show_fps;     /* Video > Show FPS: 0/1 small top-right counter */

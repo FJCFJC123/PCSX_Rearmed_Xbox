@@ -111,7 +111,7 @@ struct setrow {
 	const char *disp;                           /* ROW_ACTION display value */
 };
 
-static const char *speed_v[]  = { "Normal", "1.25x", "1.5x", "1.67x" };
+static const char *speed_v[]  = { "Normal", "1.25x", "1.5x", "1.67x", "PCSX 57%" };
 static const char *cpu_v[]    = { "Dynarec", "Interpreter" };
 static const char *bios_v[]   = { "Real BIOS", "HLE" };
 static const char *region_v[] = { "NTSC-U", "NTSC-J", "PAL" };
@@ -134,7 +134,7 @@ static setrow sys_rows[] = {
 	{ "BIOS",       ROW_CHOICE, bios_v,   2, 0, 0 },
 	{ "Region",     ROW_CHOICE, region_v, 3, 0, 0 },
 	{ "Fast Boot",  ROW_CHOICE, onoff_v,  2, 0, 0 },
-	{ "PS1 CPU",    ROW_CHOICE, speed_v,  4, 0, 0 },
+	{ "PS1 CPU",    ROW_CHOICE, speed_v, sizeof(speed_v)/sizeof(speed_v[0]), 0, 0 },
 	{ "Multitap",   ROW_CHOICE, tap_v,    3, 0, 0 },
 };
 static setrow vid_rows[] = {

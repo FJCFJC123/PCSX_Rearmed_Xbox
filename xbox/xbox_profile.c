@@ -758,8 +758,9 @@ void xp_init(const char *disc, unsigned pal, unsigned interpreter, unsigned hle,
 #endif
     text(XP_CSV_VERSION "," XP_STR(XP_BUILD));
     /* Preserve the CSV schema and file prefix. The build column records
-     * boosted captures even if files are subsequently renamed. */
+     * nonstandard CPU rates even if files are subsequently renamed. */
     if (xp_cpu_percent != 100 && strlen(XP_STR(XP_BUILD)) <= 9) {
+        if (xp_cpu_percent == 57) text("57");
         if (xp_cpu_percent == 125) text("125");
         if (xp_cpu_percent == 150) text("150");
         if (xp_cpu_percent == 167) text("167");

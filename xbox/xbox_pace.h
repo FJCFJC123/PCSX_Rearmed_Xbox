@@ -10,6 +10,7 @@ static __inline int xbox_cycle_cost(int interpreter, int speed)
     case 1: return 80;
     case 2: return 67;
     case 3: return 60;
+    case 4: return 175;  /* PCSX-ReARMed default, 100/175 of Normal's instruction rate */
     default: return 100;
     }
 }

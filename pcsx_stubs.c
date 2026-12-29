@@ -131,8 +131,7 @@ unsigned char McdFlag[2];
  * not the Xbox DVD drive; HAVE_CDROM and rcdrom_ paths are off). */
 int   CDR__getStatus(struct CdrStat *stat) { (void)stat; return -1; }
 
-/* Per-game hacks (we don't compile database.c -- applying ALL its hacks could
- * regress our tested games; replicate ONLY the one we need). GPU DMA linked-list
+/* Per-game fixes (we don't compile database.c). GPU DMA linked-list
  * "slow walking": these titles build the GPU command list with CPU<->DMA timing
  * dependencies that the all-at-once fast walk breaks (e.g. Crash Bash's pause-menu
  * text vanishes). Process the chain incrementally instead. SPEED-NEUTRAL: only
@@ -168,6 +167,15 @@ void  Apply_Hacks_Cdrom(void)
 		}
 	}
 #endif
+	/* Final Fantasy II (Japan) queues an asset read in its VBlank callback.
+	 * At the port's faster instruction rate the loader can test the empty
+	 * buffer before the transfer starts, fail startup and return to PC 0.
+	 * Use the core's normal timing for this disc, including when the menu
+	 * requested an overclock. CheckCdrom runs after the initial ApplyConfig. */
+	if (!strcmp(CdromId, "SLPS03502") && Config.cycle_multiplier != CYCLE_MULT_DEFAULT) {
+		Config.cycle_multiplier = CYCLE_MULT_DEFAULT;
+		psxCpu->ApplyConfig();
+	}
 }
 
 /* ---- gz, misc (PPF/SBI now provided by ppf.c) -------------------------- */

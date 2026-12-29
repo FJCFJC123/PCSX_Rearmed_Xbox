@@ -156,9 +156,6 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 	if (g_gui_settings.valid) {
 		Config.Cpu = g_gui_settings.cpu_interp ? CPU_INTERPRETER : CPU_DYNAREC;
 		Config.cycle_multiplier = xbox_cycle_cost(g_gui_settings.cpu_interp, g_gui_settings.cpu_speed);
-#ifdef XP_GENERAL
-		if (Config.cycle_multiplier != 100 && xp_run_mode == 2) xp_run_mode = 1;
-#endif
 		if (g_gui_settings.region == 2) {            /* PAL */
 			Config.PsxType = PSX_TYPE_PAL; Config.PsxRegion = PSX_REGION_EU;
 		} else if (g_gui_settings.region == 1) {     /* NTSC-J */
@@ -273,12 +270,18 @@ int run_pcsx_cd_boot_ex(const char *iso_path, int use_hle)
 		SysPrintf("real BIOS booting disc...\n");
 	}
 
+#ifdef XP_GENERAL
+	/* CheckCdrom can change the requested rate for a timing-sensitive
+	 * title. WAIT is calibrated only for the effective Normal rate. */
+	if (Config.cycle_multiplier != 100 && xp_run_mode == 2) xp_run_mode = 1;
+#endif
 #ifdef PSX_PROFILE
 	/* Do not arm automatic boot capture or keep a hidden recorder running
 	 * when the debug controls are disabled. CPU shortcuts are independent. */
 	if (xbox_debug_overlay_enabled()) {
 		extern char CdromId[];
-		xp_cpu_percent = Config.cycle_multiplier == 80 ? 125 :
+		xp_cpu_percent = Config.cycle_multiplier == CYCLE_MULT_DEFAULT ? 57 :
+		                 Config.cycle_multiplier == 80 ? 125 :
 		                 Config.cycle_multiplier == 67 ? 150 :
 		                 Config.cycle_multiplier == 60 ? 167 : 100;
 #ifdef XP_PROBE
