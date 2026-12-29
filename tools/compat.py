@@ -22,9 +22,8 @@ CSV_PATH = os.path.join(ROOT, "compatibility", "games.csv")
 MD_PATH = os.path.join(ROOT, "COMPATIBILITY.md")
 
 STATUSES = [
-    ("Playable", "Can be played. Any problems are minor."),
-    ("In-game", "Reaches gameplay, but with problems that get in the way."),
-    ("Boots", "Starts, but cannot really be played (no input, no picture, stuck in menus)."),
+    ("Playable", "Works with no known problems. A required setting may be noted."),
+    ("Boots", "Starts, but has problems, from small glitches to being unplayable. See the notes."),
     ("Broken", "Does not start, or freezes or crashes early."),
 ]
 TAGS = {

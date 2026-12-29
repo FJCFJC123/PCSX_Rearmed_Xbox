@@ -27,9 +27,8 @@ body:
     attributes:
       label: Status
       options:
-        - Playable - can be played, any problems are minor
-        - In-game - reaches gameplay, but with problems that get in the way
-        - Boots - starts, but cannot really be played
+        - Playable - works with no known problems
+        - Boots - starts, but has problems (describe them below)
         - Broken - does not start, or freezes or crashes early
     validations:
       required: true
