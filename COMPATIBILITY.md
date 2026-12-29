@@ -11,8 +11,8 @@ A searchable, sortable version is at
 
 | Status | Games | Meaning |
 |--------|------:|---------|
-| Playable | 43 | Works. At most small menu glitches or a required setting, as noted. |
-| Boots | 50 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
+| Playable | 47 | Works. At most small menu glitches or a required setting, as noted. |
+| Boots | 46 | Starts, but has problems, from small glitches to being unplayable. See the notes. |
 | Broken | 6 | Does not start, or freezes or crashes early. |
 | **Total tested** | **99** | |
 
@@ -20,8 +20,8 @@ Most common problems:
 
 | Tag | Games | Meaning |
 |-----|------:|---------|
-| `rendering` | 37 | wrong or missing graphics |
-| `menu-flicker` | 12 | menus flash or flicker |
+| `rendering` | 38 | wrong or missing graphics |
+| `menu-flicker` | 11 | menus flash or flicker |
 | `performance` | 9 | low or uneven frame rate |
 | `input` | 7 | controller input |
 | `freeze` | 4 | freezes the game or the console |
@@ -43,7 +43,7 @@ Most common problems:
 | Armored Core - Project Phantasma | SLUS-00670 | NTSC-U | Playable |  |  |  |
 | Army Men - Air Attack | SLUS-00913 | NTSC-U | Boots | `menu-flicker` | Menus flash |  |
 | Biohazard - Gun Survivor | SLPS-02553 | NTSC-J | Boots | `rendering` | Frames stop being shown while audio continues |  |
-| Biohazard 3 - Last Escape | SLPS-02300 | NTSC-J | Boots | `rendering` | Texture issues in the side bars |  |
+| Biohazard 3 - Last Escape | SLPS-02300 | NTSC-J | Playable | `rendering` | Small menu glitches |  |
 | Blade | SLUS-01215 | NTSC-U | Boots | `performance` | Low frame rate |  |
 | Board Game - Top Shop | SLUS-01333 | NTSC-U | Boots | `rendering` | Menu options do not render |  |
 | Breath of Fire III | SLPS-00990 | NTSC-J | Boots | `input` | No controller input |  |
@@ -56,9 +56,9 @@ Most common problems:
 | Crash Bandicoot - Warped | SCUS-94244 | NTSC-U | Playable |  |  |  |
 | Crash Bandicoot 2 - Cortex Strikes Back | SCES-00967 | PAL | Playable |  |  |  |
 | Crash Bash | SCUS-94570 | NTSC-U | Playable |  | Four players tested with a multitap in port 1 |  |
-| CTR - Crash Team Racing | SCUS-94426 | NTSC-U | Boots | `rendering` | Intro text flickers |  |
+| CTR - Crash Team Racing | SCUS-94426 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Delta Force Urban Warfare | SLUS-01429 | NTSC-U | Boots | `performance` | Frame rate on the low side |  |
-| Dino Crisis | SLPS-02180 | NTSC-J | Boots | `rendering` | Texture issues in the side bars |  |
+| Dino Crisis | SLPS-02180 | NTSC-J | Playable | `rendering` | Small menu glitches |  |
 | Dino Crisis 2 | SLPM-86627 | NTSC-J | Boots | `rendering` | Main menu texture issue. Texture issues in the side bars |  |
 | Disney's 102 Dalmatians - Puppies to the Rescue | SLUS-01152 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue! | SLUS-00893 | NTSC-U | Boots | `rendering` | Textures show in the side bars |  |
@@ -68,7 +68,7 @@ Most common problems:
 | Driver 2 | SLUS-01161 | NTSC-U | Playable |  |  |  |
 | Dune 2000 | SLUS-00973 | NTSC-U | Boots | `menu-flicker`, `rendering` | Main menu flickers, videos have texture issues in the side bars, and rendering is lost when gameplay loads |  |
 | Extreme 500 | SLES-02220 | PAL | Broken | `freeze`, `rendering`, `memory` | Freezes the console, including when idle at the main menu. The main menu shows only one quadrant and the region select background is split (out of memory) |  |
-| Final Fantasy Anthology - Final Fantasy V | SLUS-00879 | NTSC-U | Boots | `menu-flicker` | The memory card selection screen flashes |  |
+| Final Fantasy Anthology - Final Fantasy V | SLUS-00879 | NTSC-U | Playable | `rendering` | Small menu glitches |  |
 | Final Fantasy II | SLPS-03502 | NTSC-J | Playable |  |  |  |
 | Fluid | SCES-00985 | PAL | Boots | `rendering` | Flickers once a mission starts: a stale frame flashes over about 40% of the screen |  |
 | From TV Animation One Piece - Grand Battle! | SLPS-03164 | NTSC-J | Playable |  |  |  |
@@ -137,9 +137,9 @@ Most common problems:
 
 ## By status
 
-**Playable (43):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; Final Fantasy II; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Spyro - Year of the Dragon; Tekken; Tekken 3; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories
+**Playable (47):** Ace Combat 2; Ape Escape; Armored Core - Project Phantasma; Biohazard 3 - Last Escape; Crash Bandicoot; Crash Bandicoot - Warped; Crash Bandicoot 2 - Cortex Strikes Back; Crash Bash; CTR - Crash Team Racing; Dino Crisis; Disney's 102 Dalmatians - Puppies to the Rescue; Dragon Quest Monsters 1 & 2 - Hoshifuri no Yuusha to Bokujou no Nakama-tachi; Driver 2; Final Fantasy Anthology - Final Fantasy V; Final Fantasy II; From TV Animation One Piece - Grand Battle!; From TV Animation One Piece - Grand Battle! 2; G Darius; Gran Turismo; Grand Theft Auto 2; Harvest Moon - Back to Nature; J.League Jikkyou Winning Eleven 2000 2nd; Jim Henson's Bear in the Big Blue House; Kamen Rider Kuuga; Kamen Rider Ryuuki; King of Bowling 2 - Professional Hen; Langrisser IV & V - Final Edition; LEGO Racers; Magical Hoppers; Medal of Honor; Oda Nobunaga Den; Q-bert; Ridge Racer; SD Gundam Eiyuuden - Daikessen!! Knight vs. Musha; Silent Hill; Simple Character 2000 Series Vol. 08 - Kagaku Ninjatai Gatchaman - The Shooting; Spyro - Year of the Dragon; Tekken; Tekken 3; Test Drive Off-Road; The King of Fighters '96; Tony Hawk's Pro Skater 4; Twisted Metal III; Vagrant Story; WipEout; World Soccer Jikkyou Winning Eleven 4; Yu-Gi-Oh! Forbidden Memories
 
-**Boots (50):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Biohazard 3 - Last Escape; Blade; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; CTR - Crash Team Racing; Delta Force Urban Warfare; Dino Crisis; Dino Crisis 2; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Final Fantasy Anthology - Final Fantasy V; Fluid; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Soeldnerschild Special; Soul Edge; Street Fighter Collection; Street Fighter EX Plus Alpha; Suikoden II; Super Robot Taisen F; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Syphon Filter 3; Tekken 2; Tenchu - Stealth Assassins; Tom and Jerry in House Trap; Twisted Metal 2; Ultraman - Fighting Evolution; Zanac x Zanac
+**Boots (46):** Akumajou Dracula X - Gekka no Yasoukyoku; Alundra; Arkanoid R 2000; Army Men - Air Attack; Biohazard - Gun Survivor; Blade; Board Game - Top Shop; Breath of Fire III; Calcolo!; Chocobo Racing - Genkai e no Road; Chrono Trigger; Command & Conquer - Red Alert; Delta Force Urban Warfare; Dino Crisis 2; Disney-Pixar Toy Story 2 - Buzz Lightyear to the Rescue!; Dragon Ball GT - Final Bout; Driver - You Are the Wheelman; Dune 2000; Fluid; Groove Adventure Rave - Yuukyuu no Kizuna; Gundam Battle Assault 2; Houshin Engi - Aizouban; Hunter x Hunter - Maboroshi no Greed Island; Hyakujuu Sentai GaoRanger; Initial D; Kaze no Klonoa - Door to Phantomile; Mortal Kombat Trilogy; Pac-Man World 20th Anniversary; Pepsiman; Poitter's Point 2 - Sodom no Inbou; R4 - Ridge Racer Type 4; Soeldnerschild Special; Soul Edge; Street Fighter Collection; Street Fighter EX Plus Alpha; Suikoden II; Super Robot Taisen F; SuperLite 1500 Series - Cyber Daisenryaku - Shutsugeki! Haruka Tai; SuperLite 1500 Series - Maerchen Adventure - Cotton 100%; Syphon Filter 3; Tekken 2; Tenchu - Stealth Assassins; Tom and Jerry in House Trap; Twisted Metal 2; Ultraman - Fighting Evolution; Zanac x Zanac
 
 **Broken (6):** Chou Jikuu Yousai Macross - Ai Oboete Imasu ka; Extreme 500; London Racer; Madden NFL 2005; Medal of Honor - Underground; Need for Speed III - Hot Pursuit
 
