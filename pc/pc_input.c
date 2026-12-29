@@ -17,6 +17,9 @@
 #include <windows.h>
 #define XINPUT_USE_9_1_0          /* link the always-present XInput9_1_0.dll (Win7+) */
 #include <xinput.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "psxcommon.h"
 #include "plugins.h"          /* PadDataS, PAD*_readPort, PSE_PAD_TYPE_* */
@@ -55,10 +58,63 @@ static unsigned char stick(short v, int invert)
 	return (unsigned char)u;
 }
 
+/* Scripted input for unattended runs: PS1_KEYS="start:600-620,cross:900-905,..."
+ * presses each named button from the first frame to the last (pc_frame_tick,
+ * see pc_frontend.c). With PS1_KEYS or PS1_HIDE set, the real keyboard and
+ * gamepad are ignored so nothing typed elsewhere reaches the game. */
+extern unsigned int pc_frame_tick;
+static int g_scripted = -1;
+static struct { int dkey; unsigned int from, to; } g_keys[256];
+static int g_nkeys;
+
+static void script_init(void)
+{
+	static const struct { const char *name; int dkey; } names[] = {
+		{ "up", DKEY_UP }, { "down", DKEY_DOWN }, { "left", DKEY_LEFT }, { "right", DKEY_RIGHT },
+		{ "start", DKEY_START }, { "select", DKEY_SELECT }, { "cross", DKEY_CROSS },
+		{ "circle", DKEY_CIRCLE }, { "square", DKEY_SQUARE }, { "triangle", DKEY_TRIANGLE },
+		{ "l1", DKEY_L1 }, { "r1", DKEY_R1 }, { "l2", DKEY_L2 }, { "r2", DKEY_R2 },
+	};
+	const char *s = getenv("PS1_KEYS");
+	g_scripted = (s || getenv("PS1_HIDE")) ? 1 : 0;
+	while (s && *s && g_nkeys < 256) {
+		size_t n = strcspn(s, ":,"), i;
+		for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+			if (strlen(names[i].name) == n && !strncmp(s, names[i].name, n)) break;
+		if (s[n] == ':' && i < sizeof(names) / sizeof(names[0])) {
+			unsigned int a = 0, b = 0;
+			if (sscanf(s + n + 1, "%u-%u", &a, &b) >= 1) {
+				if (b < a) b = a;
+				g_keys[g_nkeys].dkey = names[i].dkey;
+				g_keys[g_nkeys].from = a; g_keys[g_nkeys].to = b;
+				g_nkeys++;
+			}
+		}
+		s = strchr(s, ',');
+		if (s) s++;
+	}
+}
+
 void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
 {
 	XINPUT_STATE xs;
-	unsigned short b = read_keyboard();   /* keyboard fallback (active-low) */
+	unsigned short b;
+
+	if (g_scripted < 0) script_init();
+	if (g_scripted) {
+		int i;
+		b = 0xffff;
+		for (i = 0; i < g_nkeys; i++)
+			if (pc_frame_tick >= g_keys[i].from && pc_frame_tick <= g_keys[i].to)
+				b &= ~(1u << g_keys[i].dkey);
+		pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;
+		pad->leftJoyX = pad->leftJoyY = 0x80;
+		pad->rightJoyX = pad->rightJoyY = 0x80;
+		pad->buttonStatus = b;
+		if (is_multitap) *is_multitap = 0;
+		return;
+	}
+	b = read_keyboard();   /* keyboard fallback (active-low) */
 
 	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;   /* DualShock */
 	pad->leftJoyX = pad->leftJoyY = 0x80;

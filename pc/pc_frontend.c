@@ -353,7 +353,7 @@ static void create_window(void)
 	                      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
 	                      r.right - r.left, r.bottom - r.top,
 	                      NULL, NULL, wc.hInstance, NULL);
-	ShowWindow(g_hwnd, SW_SHOW);
+	ShowWindow(g_hwnd, getenv("PS1_HIDE") ? SW_HIDE : SW_SHOW);   /* PS1_HIDE: unattended runs */
 	UpdateWindow(g_hwnd);
 	pump_messages();
 }
@@ -371,7 +371,22 @@ void xbox_hwspu_ram_written(unsigned int a, unsigned int l) { (void)a; (void)l; 
 /* DX8/D3D9 build: the glue's vout_update doesn't pump Win32 messages (the software
  * vout_update did), so pump here. EmuUpdate->xbox_frame_limit is called per-frame
  * from psxcounters on the main thread -> keeps the window responsive. Still unpaced. */
-void xbox_frame_limit(void) { pump_messages(); }
+/* Unattended test runs (tools/pc_harness.py). pc_frame_tick counts emulated
+ * frames; PS1_STOP_AT=<frame> ends the run there. PS1_SHOTS (pc_gpu_d3d9.cpp)
+ * and PS1_KEYS (pc_input.c) are timed against the same counter. */
+unsigned int pc_frame_tick;
+void xbox_frame_limit(void)
+{
+	static int stop = -1;
+	pump_messages();
+	if (stop < 0) { const char *e = getenv("PS1_STOP_AT"); stop = e ? atoi(e) : 0; }
+	if (stop > 0 && ++pc_frame_tick >= (unsigned int)stop) {
+		printf("stop at frame %u (pc=%08x)\n", pc_frame_tick, psxRegs.pc);
+		fflush(stdout);
+		exit(0);
+	}
+	if (stop <= 0) pc_frame_tick++;
+}
 #else
 void xbox_frame_limit(void) {}  /* PC build runs unpaced; pacing not needed for debug */
 #endif
@@ -423,7 +438,7 @@ int main(int argc, char **argv)
 		printf("D3D9 device creation failed\n");
 		return 1;
 	}
-	xbox_dx8_overlay(1);
+	xbox_dx8_overlay(getenv("PS1_NO_OVERLAY") ? 0 : 1);
 	printf("D3D9 HW renderer initialized (%dx%d)\n", WIN_W, WIN_H);
 #endif
 
@@ -444,7 +459,13 @@ int main(int argc, char **argv)
 		Config.SlowBoot = 1;                  /* let the BIOS intro play (DuckStation does the same); ruled out as the hang cause */
 		Config.PsxType = PSX_TYPE_NTSC;       /* USA disc + US BIOS */
 		Config.PsxRegion = PSX_REGION_US;
-		Config.hacks.dualshock_init_analog = 1;
+		/* PS1_REGION mirrors the Xbox menu's Region: 1 = NTSC-J, 2 = PAL */
+		{ const char *rg = getenv("PS1_REGION");
+		  if (rg && atoi(rg) == 1) Config.PsxRegion = PSX_REGION_JP;
+		  if (rg && atoi(rg) == 2) { Config.PsxType = PSX_TYPE_PAL; Config.PsxRegion = PSX_REGION_EU; } }
+		/* Pads start in digital mode, as on the Xbox build. PS1_ANALOG=1 forces
+		 * analog from the start (the old behaviour here). */
+		Config.hacks.dualshock_init_analog = getenv("PS1_ANALOG") ? 1 : 0;
 		snprintf(Config.BiosDir, sizeof(Config.BiosDir), "%s", ".");
 		snprintf(Config.Bios[PSX_REGION_US], sizeof(Config.Bios[0]), "%s", "SCPH1001.BIN");
 
@@ -460,7 +481,7 @@ int main(int argc, char **argv)
 		CreateThread(NULL, 0, watchdog_thread, NULL, 0, NULL);
 
 		psxReset();                           /* real BIOS loads + boots the CD */
-		padToggleAnalog(0);                   /* force pad 1 analog mode */
+		if (getenv("PS1_ANALOG")) padToggleAnalog(0);   /* force pad 1 analog mode */
 		CheckCdrom();
 		printf(Config.HLE ? "WARN: BIOS not loaded (HLE)\n" : "real BIOS booting disc...\n");
 	} else {
@@ -494,7 +515,11 @@ int main(int argc, char **argv)
 		extern unsigned char McdDisable[2];
 		snprintf(Config.Mcd1, sizeof(Config.Mcd1), "%s", "td_card1.mcd");
 		LoadMcd(1, Config.Mcd1);     /* formatted card in slot 1 */
-		LoadMcd(2, "none");          /* slot 2 unplugged */
+		if (getenv("PS1_HIDE")) {    /* test runs: a card in each slot, as on the Xbox build */
+			snprintf(Config.Mcd2, sizeof(Config.Mcd2), "%s", "td_card2.mcd");
+			LoadMcd(2, Config.Mcd2);
+		} else
+			LoadMcd(2, "none");          /* slot 2 unplugged */
 		printf("[mcd] slot1='%s' (disable=%d) slot2=none (disable=%d)\n",
 		       Config.Mcd1, McdDisable[0], McdDisable[1]);
 	}

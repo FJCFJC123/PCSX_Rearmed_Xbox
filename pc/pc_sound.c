@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <dsound.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "out.h"
 
@@ -125,5 +126,8 @@ struct out_driver *out_current;
 void SetupSound(void)
 {
 	out_current = &g_dsound_driver;
+	/* PS1_MUTE: no device, so feed() returns at once. Silent, and the run is
+	 * no longer paced by audio, so unattended tests go as fast as the PC can. */
+	if (getenv("PS1_MUTE")) return;
 	out_current->init();
 }
