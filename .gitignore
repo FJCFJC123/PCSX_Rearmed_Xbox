@@ -85,7 +85,10 @@ Thumbs.db
 desktop.ini
 
 # ---- Development-only material kept out of the repository ----
-/docs/
+/docs/*
+# the compatibility web page served by GitHub Pages is the exception
+!/docs/index.html
+!/docs/.nojekyll
 /research/
 /tests/
 /host_test/

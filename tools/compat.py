@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check compatibility/games.csv and rebuild COMPATIBILITY.md from it.
 
-    python tools/compat.py           rebuild COMPATIBILITY.md
+    python tools/compat.py           rebuild COMPATIBILITY.md and docs/index.html
     python tools/compat.py --check   only check the CSV; exit 1 on problems
 
 games.csv columns:
@@ -13,6 +13,7 @@ games.csv columns:
     tested   emulator build the result is from (release name or commit), if known
 """
 import csv
+import json
 import os
 import re
 import sys
@@ -20,6 +21,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV_PATH = os.path.join(ROOT, "compatibility", "games.csv")
 MD_PATH = os.path.join(ROOT, "COMPATIBILITY.md")
+HTML_PATH = os.path.join(ROOT, "docs", "index.html")
+TEMPLATE_PATH = os.path.join(ROOT, "tools", "compat_page.html")
+REPO_URL = "https://github.com/FJCFJC123/PCSX_Rearmed_Xbox"
 
 STATUSES = [
     ("Playable", "Works. At most small menu glitches or a required setting, as noted."),
@@ -82,6 +86,9 @@ def render(rows):
     out.append("Results reported so far for PCSX-ReARMed on the original Xbox. This page is")
     out.append("generated from [`compatibility/games.csv`](compatibility/games.csv); do not edit")
     out.append("it by hand. See [Reporting a game](#reporting-a-game) to add a result.")
+    out.append("")
+    out.append("A searchable, sortable version is at")
+    out.append("<https://fjcfjc123.github.io/PCSX_Rearmed_Xbox/>.")
     out += ["", "## Summary", "", "| Status | Games | Meaning |", "|--------|------:|---------|"]
     for s, meaning in STATUSES:
         out.append("| %s | %d | %s |" % (s, sum(1 for r in rows if r["status"] == s), meaning))
@@ -121,6 +128,23 @@ def render(rows):
     return "\n".join(out)
 
 
+def render_html(rows):
+    """Fill tools/compat_page.html with the data. The page is self-contained."""
+    data = {
+        "repo": REPO_URL,
+        "statuses": [{"name": s, "meaning": m} for s, m in STATUSES],
+        "tags": TAGS,
+        "games": [{
+            "serial": r["serial"], "title": r["title"],
+            "region": REGIONS.get(r["serial"][:4], "?"), "status": r["status"],
+            "tags": r["taglist"], "notes": r["notes"], "tested": r["tested"],
+        } for r in sorted(rows, key=lambda r: (r["title"].lower(), r["serial"]))],
+    }
+    blob = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    with open(TEMPLATE_PATH, encoding="utf-8") as f:
+        return f.read().replace("/*__DATA__*/null", blob)
+
+
 def main():
     rows, errors = load()
     if errors:
@@ -133,7 +157,10 @@ def main():
         return 0
     with open(MD_PATH, "w", newline="\n", encoding="utf-8") as f:
         f.write(render(rows))
-    print("wrote COMPATIBILITY.md (%d games)" % len(rows))
+    os.makedirs(os.path.dirname(HTML_PATH), exist_ok=True)
+    with open(HTML_PATH, "w", newline="\n", encoding="utf-8") as f:
+        f.write(render_html(rows))
+    print("wrote COMPATIBILITY.md and docs/index.html (%d games)" % len(rows))
     return 0
 
 

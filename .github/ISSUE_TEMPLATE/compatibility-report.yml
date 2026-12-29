@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for testing. One game per report, please. Reports for games already on the list are welcome too.
   - type: input
-    id: title
+    id: game
     attributes:
       label: Game title
       placeholder: Dragon Ball GT - Final Bout
