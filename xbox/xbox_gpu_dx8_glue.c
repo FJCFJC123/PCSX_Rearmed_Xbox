@@ -103,13 +103,13 @@ static int inset_window(int h, int y, int nominal)
 	       h + 2 * y == nominal && 2 * y >= nominal / OVERSCAN_CROP_DIV;
 }
 
-static int mode_height(int h, int inset)
+static int mode_height(int h, int exact)
 {
-	static int stable_h, was_inset;
+	static int stable_h, was_exact;
 	int dh = h - stable_h;
-	if (!stable_h || dh < -32 || dh > 32 || inset || was_inset)
+	if (!stable_h || dh < -32 || dh > 32 || exact || was_exact)
 		stable_h = h;
-	was_inset = inset;
+	was_exact = exact;
 	return stable_h;
 }
 
@@ -1252,6 +1252,19 @@ static void blit_uploaded_page(int x, int y)
 static dx8_area pending_uploads[PENDING_LIMIT];
 static unsigned pending_count;
 
+/* An unblanked mode change can also start with a complete new image
+ * (Extreme 500's region selector and interlaced menu). Until the next
+ * draw, gpulib already has the final pixels, including GP0(80) edits.
+ * Do not clip them to the previous mode or read the old band back. */
+static int pending_screen(void)
+{
+	const dx8_area *r = pending_uploads;
+	return pending_count == 1 && !(gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) &&
+	       (gpu.screen.w != g_flip_mode_w || gpu.screen.h != g_flip_mode_h) &&
+	       r->left == gpu.screen.src_x && r->top == gpu.screen.src_y &&
+	       r->right == r->left + gpu.screen.w && r->bottom == r->top + gpu.screen.h;
+}
+
 static void present_uploads(int ox, int oy, int width, int height)
 {
 	unsigned i;
@@ -1282,12 +1295,20 @@ static void present_uploads(int ox, int oy, int width, int height)
 static int defer_upload(int x, int y, int w, int h)
 {
 	dx8_area *r;
-	if (!(gpu.status & PSX_GPU_STATUS_BLANKING) || (gpu.status & PSX_GPU_STATUS_RGB24) ||
+	if ((gpu.status & PSX_GPU_STATUS_RGB24) ||
 	    g_flip_mode_w <= 0 ||
 	    (gpu.screen.w == g_flip_mode_w && gpu.screen.h == g_flip_mode_h &&
 	     gpu.screen.src_x == g_disp_x && gpu.screen.src_y == g_disp_y) ||
 	    x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1024 || y + h > 512)
 		return 0;
+	if (!(gpu.status & PSX_GPU_STATUS_BLANKING)) {
+		if (pending_count || (gpu.ex_regs[6] & 3) ||
+		    (w == g_flip_mode_w && h == g_flip_mode_h) ||
+		    x != gpu.screen.src_x || y != gpu.screen.src_y ||
+		    w != gpu.screen.w || h != gpu.screen.h)
+			return 0;
+		uploaded_display = 1;
+	}
 	if (pending_count == PENDING_LIMIT)
 		present_uploads(gpu.screen.src_x, gpu.screen.src_y, gpu.screen.w, gpu.screen.h);
 	r = &pending_uploads[pending_count++];
@@ -1486,6 +1507,18 @@ static int drawing_display_page(void)
 	       g_disp_y + g_disp_h <= 512;
 }
 
+/* When a tall menu gives way to a smaller image at the same origin,
+ * scratch space just below it is no longer part of the display. The
+ * first copy may save a loading banner before the new mode flips. */
+static int shrinking_display(void)
+{
+	return g_disp_h > 256 && gpu.screen.h <= 256 && gpu.screen.h > 0 &&
+	       g_scale_refreshed && g_scr_w == gpu.screen.w && g_scr_h + 2*g_crop == gpu.screen.h &&
+	       g_disp_x == gpu.screen.src_x && g_disp_y == gpu.screen.src_y &&
+	       geo_base_x() == g_disp_x && geo_base_y() == g_disp_y &&
+	       !(gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24));
+}
+
 /* Approach B (recovered from main 7a5e99c): gpulib calls this from do_vram_copy on a
  * VRAM->VRAM copy. Games that SAVE an on-screen region into an off-screen scratch and
  * RESTORE it (Driver 2's menu highlight: copy row -> scratch, draw highlight, copy
@@ -1513,7 +1546,8 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	              (dx + w <= gpu.screen.src_x || dx >= gpu.screen.src_x + g_scr_w ||
 	               dy + h <= gpu.screen.src_y || dy >= gpu.screen.src_y + gpu.screen.h);
 	int addressed = current || drawing_display_page();
-	int live = sole_scanout() && g_scr_w == gpu.screen.w && g_scr_h == gpu.screen.h - 2*g_crop;
+	int live = shrinking_display() ||
+	           (sole_scanout() && g_scr_w == gpu.screen.w && g_scr_h == gpu.screen.h - 2*g_crop);
 	int originX = current ? geo_base_x() : (live ? gpu.screen.src_x : g_disp_x);
 	int originY = current ? g_clip_page : (live ? gpu.screen.src_y : g_disp_y);
 	int dispR = originX + ((current || live) ? gpu.screen.w : g_disp_w);
@@ -1524,6 +1558,10 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	int mapH = (current || live) ? g_scr_h : g_flip_scr_h;
 	int src_on  =  (sx < dispR && sx + w > originX && sy < dispB && sy + h > originY);
 	int dst_off = !(dx < dispR && dx + w > originX && dy < dispB && dy + h > originY);
+	if (pending_screen()) {
+		update_vram(dx, dy, w, h, sx, sy);
+		return;
+	}
 	/* gpulib has copied CPU words, but the source may have newer GPU
 	 * geometry. Synchronize the destination before any upload. A normal
 	 * display upload here could also overwrite the source draw target. */
@@ -1604,7 +1642,12 @@ void renderer_update_caches(int x, int y, int w, int h, int sc)
 static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 {
 	int x2 = x + w, y2 = y + h;
+	int right = g_disp_x + g_disp_w, bottom = g_disp_y + g_disp_h;
 	int first_y = -1;
+	if (shrinking_display()) {
+		right = g_disp_x + gpu.screen.w;
+		bottom = g_disp_y + gpu.screen.h;
+	}
 	if (source_x < 0) {
 		if (page_upload.rows == g_disp_h) first_y = page_upload.y;
 		note_page_upload(x, y, w, h);
@@ -1634,8 +1677,7 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 		 * what we're hunting -> always log them; the F11 toggle adds the verbose
 		 * per-frame spam (all writes, FLIP geometry). */
 		int hit = (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
-		           x < g_disp_x + g_disp_w && x2 > g_disp_x &&
-		           y < g_disp_y + g_disp_h && y2 > g_disp_y);
+		           x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y);
 		if (g_feedlog || hit) {
 			printf("[feed] upd wr=(%d,%d %dx%d) disp=(%d,%d %dx%d) hit=%d\n",
 			       x, y, w, h, g_disp_x, g_disp_y, g_disp_w, g_disp_h, hit);
@@ -1644,10 +1686,9 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 	}
 #endif
 	if (source_x < 0 && !(gpu.status & PSX_GPU_STATUS_RGB24) &&
-	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
-	    y < g_disp_y + g_disp_h && y2 > g_disp_y)
+	    x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y)
 		uploaded_display = 1;
-	if (source_x < 0 && defer_upload(x, y, w, h)) {
+	if (pending_screen() || (source_x < 0 && defer_upload(x, y, w, h))) {
 		invalidate_texture_pages(x, y, w, h);
 		XP_END(vram);
 		return;
@@ -1673,13 +1714,12 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 	 * scanout rect?), not a 2D-vs-3D guess -> no feed switch, no stale-VRAM bleed. */
 	if (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
 	    !(gpu.status & PSX_GPU_STATUS_RGB24) &&   /* 24-bit FMV: handled wholesale in vout_update, not per-write (this path reads BGR555 -> garbage) */
-	    x < g_disp_x + g_disp_w && x2 > g_disp_x &&
-	    y < g_disp_y + g_disp_h && y2 > g_disp_y) {
+	    x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y) {
 		const unsigned short *vram = gpu.vram;
 		int ix0 = x  > g_disp_x ? x  : g_disp_x;
 		int iy0 = y  > g_disp_y ? y  : g_disp_y;
-		int ix1 = x2 < g_disp_x + g_disp_w ? x2 : g_disp_x + g_disp_w;
-		int iy1 = y2 < g_disp_y + g_disp_h ? y2 : g_disp_y + g_disp_h;
+		int ix1 = x2 < right ? x2 : right;
+		int iy1 = y2 < bottom ? y2 : bottom;
 		int sw = ix1 - ix0, sh = iy1 - iy0, row, col;
 		if (sw > 0 && sh > 0) {
 			/* SCALE from THIS FRAME's live display mode (gpu.screen), not the g_ox/g_scr_*
@@ -1954,7 +1994,9 @@ static int refresh_scale(int w, int h)
 	int crop, inset;
 	if (w <= 0 || h <= 0) return h;
 	inset = inset_window(h, gpu.screen.y, gpu.screen.vres);
-	h = mode_height(h, inset);
+	/* A complete image in a new mode confirms the new height, even
+	 * for a 240 to 256 line change inside the normal jitter range. */
+	h = mode_height(h, inset || pending_screen());
 	crop = overscan_crop(h, inset);
 	if (h - 2 * crop <= 0) return h;   /* degenerate mode: leave scale as-is */
 	draw_area_valid = 0;
@@ -2027,15 +2069,11 @@ static void mask_tile_triangle(const uint32_t *p)
  * playback, keep GP0(02) clears there too, including letterbox rows
  * that will never receive a decoded slice. Leave ordinary 3D frame
  * clears on the GPU. The transfer ignores the polygon drawing area. */
-static void video_fill(int x, int y, int w, int h, uint32_t color)
+static void fill_vram_words(int x, int y, int w, int h, uint32_t color)
 {
 	int row, col;
 	unsigned short value = (unsigned short)(((color >> 3) & 31) |
 	                       ((color >> 6) & 0x3e0) | ((color >> 9) & 0x7c00));
-	x &= 0x3f0;
-	y &= 511;
-	w = ((w & 1023) + 15) & ~15;
-	h &= 511;
 	if (!gpu.vram || !w || !h) return;
 	for (row = 0; row < h; row++) {
 		unsigned short *line = gpu.vram + ((y + row) & 511) * 1024;
@@ -2126,6 +2164,16 @@ next_packet:
 			/* E3/E4 may change without a new E5. List entry and E5
 			 * have already resolved the base for other runs. */
 			if (area_dirty == 2) refresh_geo_base(ex_regs);
+			/* Extreme 500 draws the legal screen while blanked, before
+			 * restoring the wide display mode. Its full-width sprite
+			 * area still matches the previous interlaced page. */
+			if ((gpu.status & PSX_GPU_STATUS_BLANKING) && cmd >= 0x64 && cmd <= 0x67 &&
+			    g_flip_mode_h > 256 && g_flip_mode_w > gpu.screen.w && gpu.screen.h <= 256 &&
+			    !(ex_regs[3] & 0x7ffff) && (int)(ex_regs[4] & 1023) + 1 == g_flip_mode_w &&
+			    ((ex_regs[4] >> 10) & 511) == 255 && !g_off_x && !g_off_y) {
+				refresh_scale(g_flip_mode_w, gpu.screen.h);
+				g_geo_x = g_geo_y = 0;
+			}
 			if (g_clip_page >= 0) {
 				extern void xbox_dx8_set_draw_band(int);
 				xbox_dx8_set_draw_band(g_clip_page >= 128);
@@ -2151,7 +2199,7 @@ next_packet:
 			int erase = uploaded_display && covers_scanout(fx, fy, fw, fh);
 			g_mask_tile_run = mask_tile_clear(fx, fy, fw, fh, c, ex_regs);
 			if (g_mask_tile_run || erase || (gpu.status & (PSX_GPU_STATUS_BLANKING | PSX_GPU_STATUS_RGB24)) || gpu.state.blanked)
-				video_fill(fx, fy, fw, fh, c);
+				fill_vram_words(fx & 0x3f0, fy, ((fw & 1023) + 15) & ~15, fh, c);
 			if (erase) uploaded_display = 0;
 			{ extern void xbox_dx8_rt_fill(int, int, int, int, unsigned long);
 			  xbox_dx8_rt_fill(fx, fy, fw, fh, col(c)); }   /* mirror the fill into the VRAM-RT (shared) */
@@ -2159,8 +2207,14 @@ next_packet:
 			 * draw-band -- the fill often precedes the E5 offset, and clearing the wrong band
 			 * wipes the persistent background of the displayed front. Map relative to that
 			 * band's own base so it lands aligned with the geometry. (Shared PC + NV2A.) */
-			{ int fdbx = disp_base_of(g_base_x, g_nbase_x, fx);
-			  int fdby = disp_base_of(g_base_y, g_nbase_y, fy);
+			{ /* A tall, wide scanout has only one page. Extreme 500 clears
+			   * its 640x512 menu as 511 rows plus one. An old movie base
+			   * at Y=256 must not send row 511 to a second render target. */
+			  int single = sole_scanout() && fx >= gpu.screen.src_x && fy >= gpu.screen.src_y &&
+			               fx + fw <= gpu.screen.src_x + gpu.screen.w &&
+			               fy + fh <= gpu.screen.src_y + gpu.screen.h;
+			  int fdbx = single ? gpu.screen.src_x : disp_base_of(g_base_x, g_nbase_x, fx);
+			  int fdby = single ? gpu.screen.src_y : disp_base_of(g_base_y, g_nbase_y, fy);
 			  extern void xbox_dx8_set_draw_band(int);
 			  xbox_dx8_set_draw_band(fdby >= 128 ? 1 : 0);
 			  xbox_dx8_clear_rect((fx - fdbx) * g_img_w_px / g_scr_w + g_px_off,
@@ -2259,6 +2313,15 @@ next_packet:
 
 		/* mono rectangles (flat color) */
 		case 0x60: case 0x61: case 0x62: case 0x63:  /* variable */
+			/* Extreme 500 erases both movie pages with a maximum-size
+			 * opaque tile before enabling RGB24. Mirror the exact tile,
+			 * without the width rounding of a GP0(02) fill. */
+			if (c == 0x60000000 && p[1] == 0 && p[2] == 0x01ff03ff &&
+			    !g_off_x && !g_off_y && !(ex_regs[3] & 0x7ffff) &&
+			    (ex_regs[4] & 0x7ffff) == 0x7ffff && !(ex_regs[6] & 3)) {
+				fill_vram_words(0, 0, 1023, 511, 0);
+				uploaded_display = 0;
+			}
 			quad_rect(sext11(p[1]), sext11(p[1] >> 16), p[2] & 0xffff, (p[2] >> 16) & 0xffff, col(c));
 			break;
 		case 0x68: case 0x69: case 0x6a: case 0x6b:  /* 1x1 */
