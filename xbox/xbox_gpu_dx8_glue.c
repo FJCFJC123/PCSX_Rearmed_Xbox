@@ -98,6 +98,24 @@ static float g_sx = 2.0f, g_sy = 2.0f;   /* img_w/w, img_h/h  (default 320x240) 
 static int   g_px_off = 0;               /* pillarbox X offset baked into every vertex */
 static int   g_py_off = 0;               /* letterbox Y offset (16:9 on a 4:3 backbuffer); 0 otherwise */
 static int   g_img_w_px = 640, g_img_h_px = 480; /* output image area (pixels) */
+/* A game can start its scanout a few rows below the top of each
+ * drawing buffer: Medal of Honor Underground draws 512 by 256 pages at
+ * Y 0 and 256 and shows 240 rows of each from Y 8 and 264. A region
+ * that starts just above a learned scanout base and reaches past that
+ * scanout's last row is its buffer. bottom < 0: exact match only. */
+#define PAGE_LEAD 16
+static int g_page_rows = 240;
+static int page_base_y(int off, int bottom)
+{
+	int exact = -1, lead = -1, i;
+	for (i = 0; i < g_nbase_y; i++) {
+		int b = g_base_y[i];
+		if (b <= off) { if (b > exact) exact = b; }
+		else if (b <= off + PAGE_LEAD && bottom >= b + g_page_rows - 1 && b > lead) lead = b;
+	}
+	if (lead >= 0) return lead;
+	return exact < 0 ? 0 : exact;
+}
 static int   g_ox = 0,    g_oy = 0;      /* visible-region origin in VRAM (display) */
 static int   g_crop = 0;                 /* overscan crop (screen-relative rows hidden top & bottom) */
 /* Some progressive modes already remove overscan in GP1(07). A
@@ -293,8 +311,12 @@ static int area_page_y(const uint32_t *regs)
 	    (gpu.status & PSX_GPU_STATUS_RGB24)) return -1;
 	top = (regs[3] >> 10) & 511;
 	bottom = (regs[4] >> 10) & 511;
-	y = page_y[top >= page_y[1]];
-	if (bottom < top || top < y || bottom >= y + g_disp_h ||
+	y = page_y[top >= page_y[1] ||
+	           (top + PAGE_LEAD >= page_y[1] && bottom >= page_y[1] + g_disp_h - 1)];
+	if (top < y) {   /* buffer starts a few rows above its scanout and contains it */
+		if (top < y - PAGE_LEAD || bottom < y + g_disp_h - 1 || bottom >= y + g_disp_h + PAGE_LEAD) return -1;
+	} else if (bottom >= y + g_disp_h) return -1;
+	if (bottom < top ||
 	    (int)(regs[3] & 1023) < g_disp_x || (int)(regs[4] & 1023) >= g_disp_x + g_disp_w ||
 	    (regs[3] & 1023) > (regs[4] & 1023)) return -1;
 	return y;
@@ -332,7 +354,7 @@ static void refresh_geo_base(const uint32_t *regs)
     } else {
         g_geo_x=disp_base_of(g_base_x,g_nbase_x,g_off_x);
         g_geo_y=g_clip_page=area_page_y(regs);
-        if (g_geo_y < 0) g_geo_y=disp_base_of(g_base_y,g_nbase_y,g_off_y);
+        if (g_geo_y < 0) g_geo_y=page_base_y(g_off_y, (int)((gpu.ex_regs[3] >> 10) & 511) == g_off_y ? (int)((gpu.ex_regs[4] >> 10) & 511) : -1);
     }
 }
 static __inline int geo_base_x(void) { return g_geo_x; }
@@ -1664,7 +1686,7 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	if (vram && w > 0 && h > 0 && g_disp_w > 0 && g_disp_h > 0 && g_scr_w > 0 && g_scr_h > 0 &&
 	    w >= g_disp_w / 2 && h >= g_disp_h / 2 && sx >= 0 && sy >= 0 && sx + w <= 1024 && sy + h <= 512) {
 		int ddbx = disp_base_of(g_base_x, g_nbase_x, dx);
-		int ddby = disp_base_of(g_base_y, g_nbase_y, dy);
+		int ddby = page_base_y(dy, -1);
 		int dband = (ddby >= 128) ? 1 : 0;
 		int scx = (dx - ddbx) * g_img_w_px / g_scr_w + g_px_off;
 		int scy = (dy - ddby - g_crop) * g_img_h_px / g_scr_h + g_py_off;
@@ -1821,7 +1843,7 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 			int lcrop = overscan_crop(lsh, inset_window(lsh, gpu.screen.y, gpu.screen.vres));
 			int lscr_w = lsw, lscr_h = lsh - 2 * lcrop;
 			int bx = disp_base_of(g_base_x, g_nbase_x, ix0);
-			int by = disp_base_of(g_base_y, g_nbase_y, iy0);
+			int by = page_base_y(iy0, -1);
 			int dx, dy, dx2, dy2;
 			int rgb_offset = 0;
 			/* Origin convention: on a mode-change frame use the self-consistent disp_base_of +
@@ -2303,7 +2325,7 @@ next_packet:
 			               fx + fw <= gpu.screen.src_x + gpu.screen.w &&
 			               fy + fh <= gpu.screen.src_y + gpu.screen.h;
 			  int fdbx = single ? gpu.screen.src_x : disp_base_of(g_base_x, g_nbase_x, fx);
-			  int fdby = single ? gpu.screen.src_y : disp_base_of(g_base_y, g_nbase_y, fy);
+			  int fdby = single ? gpu.screen.src_y : page_base_y(fy, fy + fh - 1);
 			  extern void xbox_dx8_set_draw_band(int);
 			  xbox_dx8_set_draw_band(fdby >= 128 ? 1 : 0);
 			  xbox_dx8_clear_rect((fx - fdbx) * g_img_w_px / g_scr_w + g_px_off,
@@ -2463,7 +2485,7 @@ next_packet:
 			 * band = the buffer base vy() uses) so the back buffer builds independently of
 			 * the displayed front -> double-buffered games stop strobing. (Shared PC + NV2A.) */
 			{ extern void xbox_dx8_set_draw_band(int);
-			  int by = g_clip_page >= 0 ? g_clip_page : disp_base_of(g_base_y, g_nbase_y, g_off_y);
+			  int by = g_clip_page >= 0 ? g_clip_page : page_base_y(g_off_y, (int)((gpu.ex_regs[3] >> 10) & 511) == g_off_y ? (int)((gpu.ex_regs[4] >> 10) & 511) : -1);
 			  xbox_dx8_set_draw_band(by >= 128); }
 			break;
 		case 0xe1:  /* texpage (used by textured sprites) */
@@ -2682,6 +2704,7 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	if (pending_count) present_uploads(src_x, src_y, w, h);
 	observe_page(src_x, src_y, w, h, is_fmv);
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
+	g_page_rows = h;
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
 	disp_base_add(g_base_y, &g_nbase_y, src_y);
 	/* Single-buffer detection: if the display source Y holds steady for a few frames the game
