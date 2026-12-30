@@ -2888,6 +2888,16 @@ static void rec_meta_MOV(struct lightrec_cstate *state,
 	_jit_name(block->_jit, __func__);
 	jit_note(__FILE__, __LINE__);
 
+	/* A move of a register onto itself does nothing. The optimizer makes
+	 * one out of a variable shift whose count is known to be zero, e.g.
+	 * "sllv a2, a2, s3" with s3 = 0. The early-unload path below would
+	 * discard the register's cached value, which may not have been stored
+	 * yet, and then load the stale one from memory: "addiu a2, zero, 0x10"
+	 * followed by that shift left a2 with its old contents (Alien
+	 * Resurrection's button prompt was drawn with a garbage width). */
+	if (c.m.rs == c.m.rd)
+		return;
+
 	unload_rs = OPT_EARLY_UNLOAD
 		&& LIGHTREC_FLAGS_GET_RS(op->flags) == LIGHTREC_REG_UNLOAD;
 	discard_rs = OPT_EARLY_UNLOAD
