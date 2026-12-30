@@ -264,6 +264,9 @@
       <CompileAs>CompileAsC</CompileAs>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="xbox\xbox_disc.c">
+      <CompileAs>CompileAsC</CompileAs>
+    </ClCompile>
     <ClCompile Include="xbox\xbox_mcd.c">
       <CompileAs>CompileAsC</CompileAs>
       <ForcedIncludeFiles>$(ProjectDir)third_party\lightning_compat\xbox_lightning_compat.h;$(ProjectDir)xbox\xbox_fileio.h</ForcedIncludeFiles>

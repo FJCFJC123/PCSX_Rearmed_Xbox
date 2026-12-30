@@ -413,6 +413,36 @@ void xbox_frame_limit(void)
 	pump_messages();
 	ram_dump_tick();
 	if (stop < 0) { const char *e = getenv("PS1_STOP_AT"); stop = e ? atoi(e) : 0; }
+	/* PS1_SWAP="<frame>=<image>;<frame>=<image>": change the disc at those frames. */
+	{
+		extern int xbox_disc_change(const char *path);
+		extern char CdromId[];
+		static const char *next; static int init;
+		if (!init) { init = 1; next = getenv("PS1_SWAP"); }
+		if (next && pc_frame_tick + 1 >= (unsigned int)atoi(next)) {
+			char path[1024]; const char *p = strchr(next, '='), *e; size_t n;
+			if (p) {
+				e = strchr(++p, ';'); n = e ? (size_t)(e - p) : strlen(p);
+				if (n >= sizeof(path)) n = sizeof(path) - 1;
+				memcpy(path, p, n); path[n] = 0;
+				printf("disc change at frame %u, from disc id '%s' to %s\n", pc_frame_tick + 1, CdromId, path);
+				if (xbox_disc_change(path) != 0) printf("disc change FAILED\n");
+				fflush(stdout);
+				next = e ? e + 1 : NULL;
+			} else next = NULL;
+		}
+	}
+	/* PS1_DISCLOG: print the disc id whenever it changes (after a lid-close rescan). */
+	{
+		extern char CdromId[];
+		static char last[12]; static int on = -1;
+		if (on < 0) on = getenv("PS1_DISCLOG") ? 1 : 0;
+		if (on && strncmp(last, CdromId, 9)) {
+			strncpy(last, CdromId, 9);
+			printf("disc id at frame %u: '%s'\n", pc_frame_tick + 1, last);
+			fflush(stdout);
+		}
+	}
 	if (stop > 0 && ++pc_frame_tick >= (unsigned int)stop) {
 		printf("stop at frame %u (pc=%08x)\n", pc_frame_tick, psxRegs.pc);
 		fflush(stdout);

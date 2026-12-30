@@ -201,6 +201,9 @@ void EmuUpdate(void)
 	extern void xbox_profile_poll_pad(void);
 	xbox_profile_poll_pad();
 #endif
+#ifdef _XBOX
+	{ extern void xbox_disc_poll(void); xbox_disc_poll(); }   /* a disc change asked for on the pad */
+#endif
 	XP_BEGIN(limiter);
 	xbox_frame_limit();
 	XP_END(limiter);

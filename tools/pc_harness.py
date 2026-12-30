@@ -91,6 +91,9 @@ def run_one(disc, out_root, args, serial=None):
         env["PS1_TRACE"] = args.trace
     if args.wav:
         env["PS1_WAV"] = "sound.wav"
+    if args.swap:
+        env["PS1_SWAP"] = args.swap
+        env["PS1_DISCLOG"] = "1"
     t0 = time.time()
     status = "ok"
     with open(out / "run.log", "w") as log:
@@ -185,6 +188,7 @@ def main():
     ap.add_argument("--cycmult", type=int, default=0)
     ap.add_argument("--timeout", type=int, default=240)
     ap.add_argument("--trace", help="'from-to': log flips and primitives for those frames into run.log")
+    ap.add_argument("--swap", help="'frame=image;frame=image': change the disc at those frames")
     ap.add_argument("--wav", action="store_true", help="save the mixed sound of the run as sound.wav")
     ap.add_argument("--vram", action="store_true", help="also save PS1 VRAM with each timed shot")
     ap.add_argument("--serials", help="text file of 'SERIAL|file name without extension' lines, for region")

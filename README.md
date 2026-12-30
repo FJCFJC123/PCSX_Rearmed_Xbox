@@ -129,7 +129,20 @@ multitap in (usually Port 1). Leave it Off for games that do not support one.
 |-------------|--------|
 | Hold both triggers + White + Black for 1 second (player 1) | Save settings and return to the menu |
 | Back + White + Black (player 1) | Open the fan override panel |
+| Hold both triggers + Back for 1 second, White and Black released (player 1) | Change to the next disc of a multi-disc game |
 | Hold both stick clicks for about a second | The DualShock's Analog button: toggles analog mode for that controller |
+
+### Multi-disc games
+
+Keep all discs of a game in the same folder, with the same file type and the
+same name apart from the disc number, for example `Final Fantasy VII (Disc 1).chd`
+and `Final Fantasy VII (Disc 2).chd` ("Disc", "Disk" or "CD" followed by the
+number). When the game asks for the next disc, hold **both triggers + Back** for
+one second. The emulator opens the next disc of the set, shows **DISC n** and
+reports the lid as opened and closed, as a real console would. Repeating the
+combination steps through the discs and wraps round to the first. Saves need
+nothing special: these games save to the ordinary memory card. To start from a
+later disc, pick that disc in the menu.
 
 ### In the menu
 
@@ -555,7 +568,8 @@ xbox/                   Xbox platform layer
   xbox_sound.c            DirectSound output
   xbox_spu_wire.c         Software SPU hookup
   xbox_hwspu.c            Experimental hardware SPU voices
-  xbox_cdra.c             Disc image read layer
+  xbox_cdra.c             Disc image read layer, disc change
+  xbox_disc.c             Finds the other discs of a multi-disc game
   xbox_chd.c              CHD support
   xbox_file.c, xbox_mcd.c File access and memory card
   xbox_paths.c            Data folder detection, config, reset and exit

@@ -41,6 +41,8 @@
  * frame counter) so it's robust to the game's pad-poll rate. */
 #define RESET_COMBO_HOLD_MS 1000
 extern void xbox_soft_reset(void);        /* xbox_paths.c */
+#define DISC_COMBO_HOLD_MS 1000
+extern void xbox_disc_request_next(void); /* xbox_disc.c */
 extern void xbox_dx8_overlay_cycle(void);     /* xbox_gpu_dx8.cpp: off->perf->memory */
 int g_reset_hold_ms;                 /* DIAG: ms the reset combo has been held (0 = not held); shown in the corner overlay */
 unsigned g_pad_reads;                /* DIAG: PAD1_readPort calls this frame (overlay PAD row); reset by present */
@@ -126,6 +128,27 @@ static int handle_menu(const XINPUT_STATE *st)
 		} else {
 			reset_started = 0;
 			g_reset_hold_ms = 0;
+		}
+	}
+
+	/* next disc of a multi-disc game: L-trig + R-trig + Back, held ~1s, with
+	 * White and Black up (those four together are the reset above) */
+	{
+		static DWORD t0;
+		static int fired;
+		int combo = a[XINPUT_GAMEPAD_LEFT_TRIGGER]  > ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_RIGHT_TRIGGER] > ANALOG_THRESH
+		         && (w & XINPUT_GAMEPAD_BACK)
+		         && a[XINPUT_GAMEPAD_WHITE] <= ANALOG_THRESH
+		         && a[XINPUT_GAMEPAD_BLACK] <= ANALOG_THRESH;
+		if (!combo) { t0 = 0; fired = 0; }
+		else {
+			DWORD now = GetTickCount();
+			if (!t0) t0 = now ? now : 1;
+			else if (!fired && now - t0 >= DISC_COMBO_HOLD_MS) {
+				fired = 1;
+				xbox_disc_request_next();
+			}
 		}
 	}
 

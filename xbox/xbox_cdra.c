@@ -71,8 +71,65 @@ int cdra_getTD(int track, unsigned char *rt)
 	return 0;
 }
 
+/* ---- disc change ---------------------------------------------------------
+ * A PS1 game that spans several discs keeps running while the player opens
+ * the lid, swaps the disc and closes the lid. The game sees the lid-open bit
+ * in the drive status, waits for it to clear, then reads the new disc and
+ * checks it is the one it asked for. Nothing else carries state across the
+ * change: the game is still in memory.
+ *
+ * xbox_disc_change() does the same thing with image files: close the current
+ * image, open the new one, and report the lid as open for LID_OPEN_CYCLES of
+ * emulated time so the game notices. Call it between frames on the
+ * emulation thread. Returns 0 on success; on failure the previous image is
+ * reopened and -1 is returned. */
+#include "r3000a.h"           /* psxRegs */
+#include "cdrom.h"            /* LidInterrupt */
+#include "misc.h"             /* CdromId, CdromLabel */
+
+#define LID_OPEN_CYCLES (PSXCLK * 2u)   /* about two seconds */
+static int s_lid_open;
+static u32 s_lid_close_at;
+
+static int lid_is_open(void)
+{
+	if (s_lid_open && (s32)(psxRegs.cycle - s_lid_close_at) >= 0)
+		s_lid_open = 0;
+	return s_lid_open;
+}
+
+int xbox_disc_change(const char *path)
+{
+	char previous[sizeof(s_iso_path)];
+	int result = 0;
+
+	if (!path || !path[0]) return -1;
+	strcpy(previous, s_iso_path);
+
+	cdra_close();
+	SetIsoFile(path);
+	if (cdra_open() != 0) {
+		result = -1;
+		SetIsoFile(previous);
+		cdra_open();
+	}
+	/* cleared so the lid-close rescan (CheckCdrom) reads the new disc's id */
+	CdromId[0] = 0;
+	CdromLabel[0] = 0;
+
+	s_lid_open = 1;
+	s_lid_close_at = psxRegs.cycle + LID_OPEN_CYCLES;
+	LidInterrupt();
+	return result;
+}
+
 int cdra_getStatus(struct CdrStat *stat)
 {
+	if (lid_is_open()) {
+		stat->Type = 0;
+		stat->Status = STATUS_SHELLOPEN;
+		return 0;
+	}
 	if (s_disc_open) {
 		ISOgetStatus(stat);              /* fills Type */
 		stat->Status = STATUS_ROTATING;  /* disc present, lid closed */
