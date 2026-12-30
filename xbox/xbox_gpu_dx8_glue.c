@@ -139,9 +139,16 @@ static int mode_height(int h, int exact)
 	return stable_h;
 }
 
+/* Rows hidden at the top and at the bottom of the picture. This used to be
+ * h / OVERSCAN_CROP_DIV, imitating a TV's overscan: 13 of 240 rows each side,
+ * with the rest stretched to fill the screen. That zoomed every game in by
+ * 12% vertically only, and cut off anything a game draws near the edge (the
+ * status bars in Alien Trilogy and Alien Resurrection). The whole display
+ * area is shown now. */
+static int g_overscan_rows_per = 0;   /* 0 = show everything; n = hide h/n rows each side */
 static int overscan_crop(int h, int inset)
 {
-	return inset || h <= 0 ? 0 : h / OVERSCAN_CROP_DIV;
+	return inset || h <= 0 || !g_overscan_rows_per ? 0 : h / g_overscan_rows_per;
 }
 
 static int   g_draw_x = 0, g_draw_y = 0; /* GP0(E3) drawing-area top-left = the buffer
