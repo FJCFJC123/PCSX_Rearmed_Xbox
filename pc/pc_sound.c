@@ -79,10 +79,31 @@ static int dsound_busy(void)
 	return 0;                              /* iTempo off -> not consulted */
 }
 
+/* PS1_WAV=<file>: also write everything the SPU mixes to a WAV file, so a test
+ * run's sound can be examined afterwards (works with PS1_MUTE). */
+static FILE *g_wav;
+static unsigned g_wav_bytes;
+static void wav_header(void)
+{
+	unsigned v; unsigned short w;
+	fseek(g_wav, 0, SEEK_SET);
+	fwrite("RIFF", 1, 4, g_wav); v = 36 + g_wav_bytes; fwrite(&v, 4, 1, g_wav);
+	fwrite("WAVEfmt ", 1, 8, g_wav); v = 16; fwrite(&v, 4, 1, g_wav);
+	w = 1; fwrite(&w, 2, 1, g_wav); w = SPU_CH; fwrite(&w, 2, 1, g_wav);
+	v = SPU_RATE; fwrite(&v, 4, 1, g_wav); v = SPU_RATE * SPU_CH * SPU_BPS; fwrite(&v, 4, 1, g_wav);
+	w = SPU_CH * SPU_BPS; fwrite(&w, 2, 1, g_wav); w = SPU_BPS * 8; fwrite(&w, 2, 1, g_wav);
+	fwrite("data", 1, 4, g_wav); fwrite(&g_wav_bytes, 4, 1, g_wav);
+}
+static void wav_close(void)
+{
+	if (g_wav) { wav_header(); fclose(g_wav); g_wav = NULL; }
+}
+
 static void dsound_feed(void *data, int bytes)
 {
 	void *p1, *p2; DWORD b1, b2, play;
 	int spin;
+	if (g_wav && bytes > 0) { fwrite(data, 1, bytes, g_wav); g_wav_bytes += bytes; }
 	if (!g_buf || bytes <= 0)
 		return;
 	if (bytes > BUF_BYTES)
@@ -126,6 +147,10 @@ struct out_driver *out_current;
 void SetupSound(void)
 {
 	out_current = &g_dsound_driver;
+	if (getenv("PS1_WAV") && (g_wav = fopen(getenv("PS1_WAV"), "wb")) != NULL) {
+		wav_header();
+		atexit(wav_close);
+	}
 	/* PS1_MUTE: no device, so feed() returns at once. Silent, and the run is
 	 * no longer paced by audio, so unattended tests go as fast as the PC can. */
 	if (getenv("PS1_MUTE")) return;

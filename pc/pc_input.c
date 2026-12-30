@@ -64,6 +64,7 @@ static unsigned char stick(short v, int invert)
  * gamepad are ignored so nothing typed elsewhere reaches the game. */
 extern unsigned int pc_frame_tick;
 static int g_scripted = -1;
+#define STICK_KEY 100
 static struct { int dkey; unsigned int from, to; } g_keys[256];
 static int g_nkeys;
 
@@ -74,6 +75,9 @@ static void script_init(void)
 		{ "start", DKEY_START }, { "select", DKEY_SELECT }, { "cross", DKEY_CROSS },
 		{ "circle", DKEY_CIRCLE }, { "square", DKEY_SQUARE }, { "triangle", DKEY_TRIANGLE },
 		{ "l1", DKEY_L1 }, { "r1", DKEY_R1 }, { "l2", DKEY_L2 }, { "r2", DKEY_R2 },
+		/* analog sticks pushed fully one way (needs analog mode: PS1_ANALOG=1) */
+		{ "lleft", STICK_KEY + 0 }, { "lright", STICK_KEY + 1 }, { "lup", STICK_KEY + 2 }, { "ldown", STICK_KEY + 3 },
+		{ "rleft", STICK_KEY + 4 }, { "rright", STICK_KEY + 5 }, { "rup", STICK_KEY + 6 }, { "rdown", STICK_KEY + 7 },
 	};
 	const char *s = getenv("PS1_KEYS");
 	g_scripted = (s || getenv("PS1_HIDE")) ? 1 : 0;
@@ -95,7 +99,82 @@ static void script_init(void)
 	}
 }
 
+/* Recording and replaying a played session.
+ *   PS1_REC=<file>   play normally (keyboard / gamepad); the pad state of every
+ *                    emulated frame is written to the file.
+ *   PS1_PLAY=<file>  feed that file back, frame for frame. Past its end the pad
+ *                    is idle, or PS1_KEYS takes over if given.
+ * One sample is taken per emulated frame and used for every pad read in that
+ * frame, so a replay gives the game exactly what the recording gave it. The
+ * run must start from the same state (same disc, BIOS, memory card files,
+ * PS1_ANALOG and PS1_REGION). Six bytes a frame: buttons (2), then the left
+ * and right stick X and Y. */
+static FILE *g_rec, *g_play;
+static int g_recplay = -1;
+static unsigned int g_rp_frame = 0xffffffffu;
+static unsigned char g_rp_state[6] = { 0xff, 0xff, 0x80, 0x80, 0x80, 0x80 };   /* nothing pressed */
+
+static void recplay_init(void)
+{
+	const char *r = getenv("PS1_REC"), *p = getenv("PS1_PLAY");
+	g_recplay = 0;
+	if (p && (g_play = fopen(p, "rb")) != NULL) g_recplay = 2;
+	else if (r && (g_rec = fopen(r, "wb")) != NULL) g_recplay = 1;
+}
+
+static void pad_from_state(struct PadDataS *pad, const unsigned char *st)
+{
+	pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;
+	pad->buttonStatus = (unsigned short)(st[0] | (st[1] << 8));
+	pad->leftJoyX = st[2]; pad->leftJoyY = st[3];
+	pad->rightJoyX = st[4]; pad->rightJoyY = st[5];
+}
+
+static void pad1_live(struct PadDataS *pad, int *is_multitap);
+
 void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
+{
+	if (g_recplay < 0) recplay_init();
+	if (g_recplay == 2) {                      /* replay */
+		if (g_rp_frame != pc_frame_tick) {
+			unsigned char st[6];
+			long at = (long)pc_frame_tick * 6;
+			g_rp_frame = pc_frame_tick;
+			if (g_play && fseek(g_play, at, SEEK_SET) == 0 && fread(st, 1, 6, g_play) == 6)
+				memcpy(g_rp_state, st, 6);
+			else if (g_play) {
+				printf("replay ended at frame %u\n", pc_frame_tick); fflush(stdout);
+				fclose(g_play); g_play = NULL;
+			}
+		}
+		if (g_play) {
+			pad_from_state(pad, g_rp_state);
+			if (is_multitap) *is_multitap = 0;
+			return;
+		}
+	}
+	if (g_recplay == 1) {                      /* record */
+		if (g_rp_frame != pc_frame_tick) {
+			static unsigned int written;
+			pad1_live(pad, is_multitap);
+			/* frames without a pad read repeat the previous sample */
+			while (written < pc_frame_tick) { fwrite(g_rp_state, 1, 6, g_rec); written++; }
+			g_rp_state[0] = (unsigned char)pad->buttonStatus;
+			g_rp_state[1] = (unsigned char)(pad->buttonStatus >> 8);
+			g_rp_state[2] = pad->leftJoyX;  g_rp_state[3] = pad->leftJoyY;
+			g_rp_state[4] = pad->rightJoyX; g_rp_state[5] = pad->rightJoyY;
+			fwrite(g_rp_state, 1, 6, g_rec); written++;
+			fflush(g_rec);
+			g_rp_frame = pc_frame_tick;
+		}
+		pad_from_state(pad, g_rp_state);
+		if (is_multitap) *is_multitap = 0;
+		return;
+	}
+	pad1_live(pad, is_multitap);
+}
+
+static void pad1_live(struct PadDataS *pad, int *is_multitap)
 {
 	XINPUT_STATE xs;
 	unsigned short b;
@@ -104,12 +183,23 @@ void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
 	if (g_scripted) {
 		int i;
 		b = 0xffff;
-		for (i = 0; i < g_nkeys; i++)
-			if (pc_frame_tick >= g_keys[i].from && pc_frame_tick <= g_keys[i].to)
-				b &= ~(1u << g_keys[i].dkey);
 		pad->controllerType = PSE_PAD_TYPE_ANALOGPAD;
 		pad->leftJoyX = pad->leftJoyY = 0x80;
 		pad->rightJoyX = pad->rightJoyY = 0x80;
+		for (i = 0; i < g_nkeys; i++) {
+			if (pc_frame_tick < g_keys[i].from || pc_frame_tick > g_keys[i].to) continue;
+			switch (g_keys[i].dkey) {
+			case STICK_KEY + 0: pad->leftJoyX = 0x00; break;
+			case STICK_KEY + 1: pad->leftJoyX = 0xff; break;
+			case STICK_KEY + 2: pad->leftJoyY = 0x00; break;
+			case STICK_KEY + 3: pad->leftJoyY = 0xff; break;
+			case STICK_KEY + 4: pad->rightJoyX = 0x00; break;
+			case STICK_KEY + 5: pad->rightJoyX = 0xff; break;
+			case STICK_KEY + 6: pad->rightJoyY = 0x00; break;
+			case STICK_KEY + 7: pad->rightJoyY = 0xff; break;
+			default: b &= ~(1u << g_keys[i].dkey);
+			}
+		}
 		pad->buttonStatus = b;
 		if (is_multitap) *is_multitap = 0;
 		return;
@@ -143,6 +233,15 @@ void PAD1_readPort(struct PadDataS *pad, int *is_multitap)
 		pad->rightJoyX = stick(xs.Gamepad.sThumbRX, 0);
 		pad->rightJoyY = stick(xs.Gamepad.sThumbRY, 1);
 	}
+
+	/* keyboard sticks, for playing without a gamepad: I J K L = left stick,
+	 * T F G H = right stick (up, left, down, right) */
+#define HELD(vk) (GetAsyncKeyState(vk) & 0x8000)
+	if (HELD('J')) pad->leftJoyX = 0x00;  if (HELD('L')) pad->leftJoyX = 0xff;
+	if (HELD('I')) pad->leftJoyY = 0x00;  if (HELD('K')) pad->leftJoyY = 0xff;
+	if (HELD('F')) pad->rightJoyX = 0x00; if (HELD('H')) pad->rightJoyX = 0xff;
+	if (HELD('T')) pad->rightJoyY = 0x00; if (HELD('G')) pad->rightJoyY = 0xff;
+#undef HELD
 
 	pad->buttonStatus = b;
 	if (is_multitap) *is_multitap = 0;

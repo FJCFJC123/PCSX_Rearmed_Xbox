@@ -375,10 +375,43 @@ void xbox_hwspu_ram_written(unsigned int a, unsigned int l) { (void)a; (void)l; 
  * frames; PS1_STOP_AT=<frame> ends the run there. PS1_SHOTS (pc_gpu_d3d9.cpp)
  * and PS1_KEYS (pc_input.c) are timed against the same counter. */
 unsigned int pc_frame_tick;
+
+/* ---- debugging aids for test runs (PC build only) ----
+ * pc_dbg_callstack: print the guest pc, ra and every word on the guest stack
+ * that looks like a return address. Use with PS1_INTERP=1 so pc is exact.
+ * PS1_RAMDUMP="f,f,...": write the 2 MB of guest RAM to ram_<frame>.bin at
+ * those frames. */
+void pc_dbg_callstack(const char *tag)
+{
+	unsigned int sp = psxRegs.GPR.n.sp & 0x1ffffc, i, n = 0;
+	const unsigned char *m = (const unsigned char *)psxRegs.ptrs.psxM;
+	printf("[stack f%u] %s pc=%08x ra=%08x sp=%08x :", pc_frame_tick, tag, psxRegs.pc, psxRegs.GPR.n.ra, psxRegs.GPR.n.sp);
+	for (i = 0; i < 0x400 && sp + i < 0x200000 && n < 16; i += 4) {
+		unsigned int w = *(const unsigned int *)(m + sp + i);
+		if (w >= 0x80010000u && w < 0x80200000u && !(w & 3)) { printf(" %08x", w); n++; }
+	}
+	printf("\n");
+}
+static void ram_dump_tick(void)
+{
+	static const char *next; static int init;
+	if (!init) { init = 1; next = getenv("PS1_RAMDUMP"); }
+	while (next && *next && (unsigned int)atoi(next) <= pc_frame_tick + 1) {
+		if ((unsigned int)atoi(next) == pc_frame_tick + 1) {
+			char name[64]; FILE *f;
+			sprintf(name, "ram_%06u.bin", pc_frame_tick + 1);
+			f = fopen(name, "wb");
+			if (f) { fwrite(psxRegs.ptrs.psxM, 1, 0x200000, f); fclose(f); }
+		}
+		next = strchr(next, ',');
+		if (next) next++;
+	}
+}
 void xbox_frame_limit(void)
 {
 	static int stop = -1;
 	pump_messages();
+	ram_dump_tick();
 	if (stop < 0) { const char *e = getenv("PS1_STOP_AT"); stop = e ? atoi(e) : 0; }
 	if (stop > 0 && ++pc_frame_tick >= (unsigned int)stop) {
 		printf("stop at frame %u (pc=%08x)\n", pc_frame_tick, psxRegs.pc);
