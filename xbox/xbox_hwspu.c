@@ -80,6 +80,11 @@ unsigned int xbox_hwspu_diag_keyons  = 0;
 static LPDIRECTSOUNDBUFFER g_vbuf[NVOICE];   /* one hardware voice per PS1 voice */
 static unsigned int        g_start[NVOICE];  /* voice source range in SPU RAM (bytes) */
 static unsigned int        g_end[NVOICE];
+/* A PS1 voice whose pitch is set to 0 stops where it is and stays keyed on;
+ * games pause sounds this way (Alien Resurrection's pause menu). The hardware
+ * voice has no 0 Hz, so it is paused instead and resumed when the pitch
+ * comes back. */
+static unsigned char       g_frozen[NVOICE];
 static short               g_pcm[MAX_PCM];   /* scratch decode buffer */
 
 /* PS1-ADPCM block filter table (matches dfsound decode_block_data). */
@@ -196,6 +201,7 @@ static void release_voice(int ch)
    IDirectSoundBuffer_Release(g_vbuf[ch]);
    g_vbuf[ch] = NULL;
   }
+ g_frozen[ch] = 0;
 }
 
 /* Apply ADSR envelope * voice L/R volume to the hardware voice's L/R mixbins. */
@@ -430,8 +436,22 @@ void xbox_hwspu_frame(void)
      release_voice(ch);
      continue;
     }
+   if (!(spu.s_chan[ch].iRawPitch & 0x3fff))
+    {
+     if (!g_frozen[ch])
+      {
+       IDirectSoundBuffer_Pause(g_vbuf[ch], DSBPAUSE_PAUSE);
+       g_frozen[ch] = 1;
+      }
+     continue;
+    }
    IDirectSoundBuffer_SetFrequency(g_vbuf[ch], pitch_to_freq(spu.s_chan[ch].iRawPitch));
    voice_update_volume(ch);
+   if (g_frozen[ch])
+    {
+     IDirectSoundBuffer_Pause(g_vbuf[ch], DSBPAUSE_RESUME);
+     g_frozen[ch] = 0;
+    }
   }
 
  update_reverb_env();                            /* track PS1 reverb changes (DSP) */

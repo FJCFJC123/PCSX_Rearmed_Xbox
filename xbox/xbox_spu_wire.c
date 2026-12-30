@@ -28,6 +28,10 @@ extern void           SPUsetCDvol(unsigned char, unsigned char, unsigned char,
                                   unsigned char, unsigned int);
 extern long           SPUinit(void);
 extern long           SPUopen(void);
+extern void           SPUregisterCallback(void (*)(int));
+extern void           SPUregisterScheduleCb(void (*)(unsigned int));
+extern void           xbox_spu_irq(int);               /* pcsx_stubs.c */
+extern void           xbox_spu_schedule(unsigned int); /* pcsx_stubs.c */
 
 extern SPUConfig spu_config;
 
@@ -68,4 +72,7 @@ void xbox_spu_wire(void)
 
 	SPUinit();
 	SPUopen();                              /* calls SetupSound() -> out_current */
+	/* SPU interrupt -> CPU, and SPU-requested updates between frames */
+	SPUregisterCallback(xbox_spu_irq);
+	SPUregisterScheduleCb(xbox_spu_schedule);
 }

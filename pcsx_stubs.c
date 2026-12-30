@@ -22,6 +22,8 @@
 #include "sio.h"
 #include "spu.h"
 #include "psxdma.h"
+#include "psxevents.h"
+#include "psxhw.h"
 #include "database.h"
 #include "lightrec/mem.h"
 
@@ -220,5 +222,34 @@ void EmuUpdate(void)
 	}
 #endif
 }
-void spuUpdate(void)                  { }
-void spuDelayedIrq(void)              { }
+/* ---- SPU <-> CPU -------------------------------------------------------
+ * The core's own spu.c is not compiled here, so its two callbacks live in
+ * this file. xbox_spu_wire.c registers them with dfsound.
+ *   xbox_spu_irq:      the SPU reached its interrupt address. Raise the SPU
+ *                      line in the interrupt status register, now or after a
+ *                      delay (a DMA block that crosses the address).
+ *   xbox_spu_schedule: dfsound predicts a voice will reach the interrupt
+ *                      address before the next frame and asks to be run at
+ *                      that time, so the interrupt is not up to a frame late.
+ * Games that stream speech or music through SPU memory refill the stream
+ * from this interrupt; without it the same buffer plays round and round. */
+void xbox_spu_irq(int cycles_after)
+{
+	if (cycles_after > 0) {
+		set_event(PSXINT_SPU_IRQ, cycles_after);
+		return;
+	}
+	psxHu32ref(0x1070) |= SWAPu32(0x200);
+}
+void spuDelayedIrq(void)
+{
+	psxHu32ref(0x1070) |= SWAPu32(0x200);
+}
+void xbox_spu_schedule(unsigned int cycles_after)
+{
+	set_event(PSXINT_SPU_UPDATE, cycles_after);
+}
+void spuUpdate(void)
+{
+	SPU_async(psxRegs.cycle, 0);
+}
