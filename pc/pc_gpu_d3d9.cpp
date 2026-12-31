@@ -135,7 +135,7 @@ static void clear_pillarbox_bars(void)
 /* 16bpp texture pool (A1R5G5B5). On PC this is the ONLY pool: the glue's paletted
  * (P8) path is disabled here (idx/pal slots == 0), so it routes everything through
  * 16bpp expansion. D3DPOOL_MANAGED so LockRect works and survives device loss. */
-#define TEX_POOL_N 256
+#define TEX_POOL_N 512   /* same as the Xbox pool: with no palette path here, 256 ran out in Extreme 500 */
 static IDirect3DTexture9 *g_texpool[TEX_POOL_N];
 static int g_texpool_n;
 static IDirect3DTexture9 *g_strip_tex;

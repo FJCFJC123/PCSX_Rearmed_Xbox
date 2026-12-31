@@ -1129,6 +1129,33 @@ static void sprite_packet(uint32_t page, uint32_t clut, uint32_t mc, int x, int 
 	}
 }
 
+/* The same rule for textured polygons: with semi-transparency on, only
+ * texels whose colour has bit 15 set are blended and the rest are drawn
+ * solid. Alien Trilogy draws its gun and hand as a semi-transparent quad
+ * with an all-solid palette, which must come out opaque. A palette with
+ * both kinds is drawn in two passes, solid part first. */
+struct poly_pass { int n, tex[2], blend[2]; };
+static void poly_passes(struct poly_pass *pp, uint32_t c, uint32_t page, uint32_t clut)
+{
+	int blend = blend_of(c, page);
+	uint32_t parts = blend && gpu.vram && !(page & 256u) ?
+	                 mask_palette_parts(page, clut) : 0;
+	pp->n = 1;
+	if (parts == CLUT_PARTS) {
+		pp->n = 2;
+		pp->tex[0] = get_texture(page, clut | CLUT_SOLID); pp->blend[0] = 0;
+		pp->tex[1] = get_texture(page, clut | CLUT_BLEND); pp->blend[1] = blend;
+		/* texture pool full this frame: draw it the old way, all blended */
+		if (pp->tex[0] < 0 || pp->tex[1] < 0) {
+			pp->n = 1;
+			pp->tex[0] = get_texture(page, clut); pp->blend[0] = blend;
+		}
+	} else {
+		pp->tex[0] = get_texture(page, clut);
+		pp->blend[0] = parts == CLUT_SOLID ? 0 : blend;
+	}
+}
+
 /* ------------------------------- renderer API --------------------------- */
 
 /* Preserve one reversible display -> scratch -> display transfer. Reusing
@@ -2356,13 +2383,16 @@ next_packet:
 			tri(c, p[1], c, p[2], c, p[3]);
 			break;
 		case 0x24: case 0x25: case 0x26: case 0x27: {  /* textured 3pt */
-			int tex = get_texture(p[4] >> 16, p[2] >> 16);
-			g_cur_blend = blend_of(c, p[4] >> 16);
+			struct poly_pass pp; int i;
+			poly_passes(&pp, c, p[4] >> 16, p[2] >> 16);
 			polygon_page(ex_regs, p[4] >> 16);
-			tri_tex(tex, cmd, c, p[1], UVU(p[2]), UVV(p[2]),
-			             c, p[3], UVU(p[4]), UVV(p[4]),
-			             c, p[5], UVU(p[6]), UVV(p[6]),
-			             pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
+			for (i = 0; i < pp.n; i++) {
+				g_cur_blend = pp.blend[i];
+				tri_tex(pp.tex[i], cmd, c, p[1], UVU(p[2]), UVV(p[2]),
+				             c, p[3], UVU(p[4]), UVV(p[4]),
+				             c, p[5], UVU(p[6]), UVV(p[6]),
+				             pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
+			}
 		} break;
 		/* flat quad (4pt) */
 		case 0x28: case 0x29: case 0x2a: case 0x2b:
@@ -2370,14 +2400,18 @@ next_packet:
 			tri(c, p[2], c, p[3], c, p[4]);
 			break;
 		case 0x2c: case 0x2d: case 0x2e: case 0x2f: {  /* textured quad */
-			int tex = get_texture(p[4] >> 16, p[2] >> 16);
+			struct poly_pass pp; int i;
 			int inset = palette_edge(p);
-			g_cur_blend = blend_of(c, p[4] >> 16);
+			poly_passes(&pp, c, p[4] >> 16, p[2] >> 16);
 			polygon_page(ex_regs, p[4] >> 16);
-			tri_tex(tex, cmd, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset,
-			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
-			tri_tex(tex, cmd, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset, c, p[7], UVU(p[8]), UVV(p[8]) - inset,
-			        pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]), pgxp_addr_of(&p[7]));
+			for (i = 0; i < pp.n; i++) {
+				int tex = pp.tex[i];
+				g_cur_blend = pp.blend[i];
+				tri_tex(tex, cmd, c, p[1], UVU(p[2]), UVV(p[2]), c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset,
+				        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]));
+				tri_tex(tex, cmd, c, p[3], UVU(p[4]), UVV(p[4]), c, p[5], UVU(p[6]), UVV(p[6]) - inset, c, p[7], UVU(p[8]), UVV(p[8]) - inset,
+				        pgxp_addr_of(&p[3]), pgxp_addr_of(&p[5]), pgxp_addr_of(&p[7]));
+			}
 		} break;
 
 		/* gouraud poly (3pt): c0,v0, c1,v1, c2,v2 */
@@ -2385,11 +2419,14 @@ next_packet:
 			tri(p[0], p[1], p[2], p[3], p[4], p[5]);
 			break;
 		case 0x34: case 0x35: case 0x36: case 0x37: {  /* gouraud-textured 3pt */
-			int tex = get_texture(p[5] >> 16, p[2] >> 16);
-			g_cur_blend = blend_of(c, p[5] >> 16);
+			struct poly_pass pp; int i;
+			poly_passes(&pp, c, p[5] >> 16, p[2] >> 16);
 			polygon_page(ex_regs, p[5] >> 16);
-			tri_tex(tex, cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
-			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
+			for (i = 0; i < pp.n; i++) {
+				g_cur_blend = pp.blend[i];
+				tri_tex(pp.tex[i], cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+				        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
+			}
 		} break;
 		/* gouraud quad (4pt): c0,v0,c1,v1,c2,v2,c3,v3 */
 		case 0x38: case 0x39: case 0x3a: case 0x3b:
@@ -2397,13 +2434,17 @@ next_packet:
 			tri(p[2], p[3], p[4], p[5], p[6], p[7]);
 			break;
 		case 0x3c: case 0x3d: case 0x3e: case 0x3f: {  /* gouraud-textured quad */
-			int tex = get_texture(p[5] >> 16, p[2] >> 16);
-			g_cur_blend = blend_of(c, p[5] >> 16);
+			struct poly_pass pp; int i;
+			poly_passes(&pp, c, p[5] >> 16, p[2] >> 16);
 			polygon_page(ex_regs, p[5] >> 16);
-			tri_tex(tex, cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
-			        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
-			tri_tex(tex, cmd, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
-			        pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]), pgxp_addr_of(&p[10]));
+			for (i = 0; i < pp.n; i++) {
+				int tex = pp.tex[i];
+				g_cur_blend = pp.blend[i];
+				tri_tex(tex, cmd, p[0], p[1], UVU(p[2]), UVV(p[2]), p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]),
+				        pgxp_addr_of(&p[1]), pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]));
+				tri_tex(tex, cmd, p[3], p[4], UVU(p[5]), UVV(p[5]), p[6], p[7], UVU(p[8]), UVV(p[8]), p[9], p[10], UVU(p[11]), UVV(p[11]),
+				        pgxp_addr_of(&p[4]), pgxp_addr_of(&p[7]), pgxp_addr_of(&p[10]));
+			}
 		} break;
 
 		/* Lines and polylines. Verify a whole variable-length packet
