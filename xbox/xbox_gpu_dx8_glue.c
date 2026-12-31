@@ -129,12 +129,30 @@ static int inset_window(int h, int y, int nominal)
 	       h + 2 * y == nominal && 2 * y >= nominal / OVERSCAN_CROP_DIV;
 }
 
+/* The hold is for a height that jitters from frame to frame, or drifts by a
+ * few lines while an unchanged picture stays on screen (the BIOS logo, 478
+ * to 472: rescaling would draw new text beside the old). A height at least
+ * HEIGHT_STEP lines taller that stays is a real mode change: London Racer
+ * and Autobahn Raser II go from 240-line menus to a 256-line PAL race, and
+ * held at 240 the bottom 16 lines, the HUD, were scaled off the screen.
+ * Only growth is taken this way. It can only show more of the picture; a
+ * shorter height zooms in, and cut the last menu line in Medal of Honor
+ * Underground. This is called twice a frame, so HEIGHT_SETTLE calls is a
+ * few frames. */
+#define HEIGHT_SETTLE 8
+#define HEIGHT_STEP 16
 static int mode_height(int h, int exact)
 {
-	static int stable_h, was_exact;
+	static int stable_h, was_exact, new_h, new_run;
 	int dh = h - stable_h;
-	if (!stable_h || dh < -32 || dh > 32 || exact || was_exact)
+	if (h == stable_h) new_run = 0;
+	else if (h == new_h) new_run++;
+	else { new_h = h; new_run = 1; }
+	if (!stable_h || dh < -32 || dh > 32 || exact || was_exact ||
+	    (new_run >= HEIGHT_SETTLE && dh >= HEIGHT_STEP)) {
 		stable_h = h;
+		new_run = 0;
+	}
 	was_exact = exact;
 	return stable_h;
 }
