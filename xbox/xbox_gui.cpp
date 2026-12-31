@@ -86,7 +86,7 @@ extern "C" void xbox_profile_take_pad(HANDLE pad);
  * (transparent center). Loaded from D:\gui\*.dds; flat-quad fallback if absent. */
 struct guitex { IDirect3DTexture8 *t; int w, h; };
 static guitex g_tx_outer, g_tx_filter, g_tx_cover, g_tx_dir, g_tx_title, g_tx_btn[3];
-#define XBOX_EMU_VERSION "PCSXRearmedXbox V0.3 BETA 2"
+#define XBOX_EMU_VERSION "PCSXRearmedXbox V0.3 BETA 3"
 static guitex g_tx_filter_h, g_tx_dir_h;   /* on-hover (focused) versions of filter + list */
 static int    g_tex_loaded;
 
