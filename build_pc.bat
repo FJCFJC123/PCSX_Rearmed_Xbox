@@ -15,6 +15,8 @@ del /q "%OUT%\*.obj" >nul 2>&1
 set INC=/I "%PR%\libpcsxcore" /I "%PR%\libpcsxcore\new_dynarec" /I "%PR%\include" /I "%PR%" /I "%PR%\plugins\gpulib" /I "%PR%\plugins\gpu_unai" /I "%PR%\plugins\dfsound" /I "%PR%\frontend" /I "%ROOT%\xbox" /I "%ROOT%\third_party\zlib" /I "%ROOT%\third_party\lightning\include" /I "%ROOT%\third_party\lightrec" /I "%ROOT%\third_party\lightrec\tlsf" /I "%ROOT%\third_party\xbox_shim"
 set DEFS=-DNDEBUG -DPS1_DEBUG -DP_HAVE_MMAP=0 -DP_HAVE_POSIX_MEMALIGN=0 -DLIGHTREC -DLIGHTREC_STATIC -DLIGHTREC_CUSTOM_MAP=0 -DLIGHTREC_CODE_INV=1 -DLIGHTREC_ENABLE_THREADED_COMPILER=0 -DLIGHTREC_ENABLE_DISASSEMBLER=0 -DLIGHTREC_NO_DEBUG=1
 set GPUDEFS=-DGPU_UNAI -DREARMED -DUSE_GPULIB=1 -DGPU_UNAI_NO_OLD
+REM CHD support: libchdr + LZMA SDK + zstd shim (zlib already in %INC%).
+set CHDINC=/I "%ROOT%\third_party\libchdr\include" /I "%ROOT%\third_party\lzma\include" /I "%ROOT%\third_party\zstd_shim"
 set FI=/FI "%ROOT%\third_party\lightning_compat\xbox_lightning_compat.h"
 set CC=cl /nologo /c /arch:SSE /Zi /O2 /D_CRT_SECURE_NO_WARNINGS %DEFS% %FI% %INC% /Fo"%OUT%\\"
 
@@ -24,7 +26,9 @@ echo === lightrec ===
 for %%f in (blockcache constprop emitter interpreter lightrec memmanager optimizer regcache) do %CC% /TC "%ROOT%\third_party\lightrec\%%f.c" || goto :err
 %CC% /TC "%ROOT%\third_party\lightrec\tlsf\tlsf.c" || goto :err
 echo === pcsx core ===
-for %%f in (gte gte_divider r3000a psxmem psxhw psxdma psxcounters psxevents mdec psxbios psxinterpreter misc cdrom sio decode_xa pad cdriso ppf) do %CC% /TC "%PR%\libpcsxcore\%%f.c" || goto :err
+for %%f in (gte gte_divider r3000a psxmem psxhw psxdma psxcounters psxevents mdec psxbios psxinterpreter misc cdrom sio decode_xa pad ppf) do %CC% /TC "%PR%\libpcsxcore\%%f.c" || goto :err
+REM cdriso built separately with HAVE_CHD so it reads .chd via libchdr (xbox_chd_open_win32)
+%CC% -DHAVE_CHD %CHDINC% /TC "%PR%\libpcsxcore\cdriso.c" || goto :err
 %CC% /TC "%PR%\libpcsxcore\lightrec\plugin.c" || goto :err
 %CC% /TC "%PR%\libpcsxcore\new_dynarec\emu_if.c" || goto :err
 echo === gpu (gpulib + gpu_unai) ===
@@ -35,6 +39,11 @@ echo === dfsound (software SPU) ===
 for %%f in (spu dma freeze registers) do %CC% /TC "%PR%\plugins\dfsound\%%f.c" || goto :err
 echo === zlib (inflate for compressed CD) ===
 for %%f in (adler32 crc32 inffast inflate inftrees zutil) do %CC% /TC "%ROOT%\third_party\zlib\%%f.c" || goto :err
+echo === chd (libchdr + LZMA + zstd shim) ===
+for %%f in (LzmaDec LzmaEnc LzFind Alloc xbox_compat) do %CC% -D_7ZIP_ST -DZ7_ST -DZ7_NO_LARGE_PAGES %CHDINC% /TC "%ROOT%\third_party\lzma\src\%%f.c" || goto :err
+%CC% %CHDINC% /TC "%ROOT%\third_party\zstd_shim\zstd_shim.c" || goto :err
+for %%f in (libchdr_bitstream libchdr_huffman libchdr_cdrom libchdr_flac libchdr_chd) do %CC% %CHDINC% /TC "%ROOT%\third_party\libchdr\src\%%f.c" || goto :err
+%CC% -DPC_DX8 %CHDINC% /TC "%ROOT%\xbox\xbox_chd.c" || goto :err
 echo === portable glue (shared with Xbox) ===
 for %%f in (pcsx_stubs lightrec_stubs) do %CC% /TC "%ROOT%\%%f.c" || goto :err
 for %%f in (xbox_gpu_funcs xbox_gpu_glue xbox_cdra xbox_spu_wire xbox_pgxp) do %CC% /TC "%ROOT%\xbox\%%f.c" || goto :err

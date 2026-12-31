@@ -451,7 +451,54 @@ void xbox_frame_limit(void)
 	if (stop <= 0) pc_frame_tick++;
 }
 #else
-void xbox_frame_limit(void) {}  /* PC build runs unpaced; pacing not needed for debug */
+/* Software-renderer build (build_pc.bat): the reference picture. gpu_unai draws
+ * into PS1 VRAM exactly, so what this build shows is what the game drew.
+ * PS1_STOP_AT=<frame> ends the run; PS1_SOFTSHOTS="f,f,..." saves the displayed
+ * area of VRAM as soft_<frame>.bmp at those frames. */
+unsigned int pc_frame_tick;
+void renderer_read_display(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
+{ (void)sx; (void)sy; (void)dx; (void)dy; (void)w; (void)h; }
+static void soft_shot(unsigned int frame)
+{
+	const unsigned short *vram = (const unsigned short *)gpu.vram;
+	int w = gpu.screen.w, h = gpu.screen.h, sx = gpu.screen.src_x, sy = gpu.screen.src_y, x, y;
+	unsigned char hdr[54] = { 'B', 'M' };
+	char name[64]; FILE *f;
+	if (!vram || w <= 0 || h <= 0 || w > 1024 || h > 512) return;
+	sprintf(name, "soft_%06u.bmp", frame);
+	f = fopen(name, "wb");
+	if (!f) return;
+	*(unsigned int *)(hdr + 2) = 54 + w * h * 4; *(unsigned int *)(hdr + 10) = 54;
+	*(unsigned int *)(hdr + 14) = 40; *(int *)(hdr + 18) = w; *(int *)(hdr + 22) = -h;
+	*(unsigned short *)(hdr + 26) = 1; *(unsigned short *)(hdr + 28) = 32;
+	fwrite(hdr, 1, 54, f);
+	for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+		unsigned short p = vram[((sy + y) & 511) * 1024 + ((sx + x) & 1023)];
+		unsigned char px[4];
+		px[2] = (unsigned char)((p & 31) << 3); px[1] = (unsigned char)(((p >> 5) & 31) << 3);
+		px[0] = (unsigned char)(((p >> 10) & 31) << 3); px[3] = 255;
+		fwrite(px, 1, 4, f);
+	}
+	fclose(f);
+}
+void xbox_frame_limit(void)
+{
+	static int stop = -1; static const char *next; static int init;
+	if (stop < 0) { const char *e = getenv("PS1_STOP_AT"); stop = e ? atoi(e) : 0; }
+	if (!init) { init = 1; next = getenv("PS1_SOFTSHOTS"); }
+	pc_frame_tick++;
+	while (next && *next && (unsigned int)atoi(next) <= pc_frame_tick) {
+		if ((unsigned int)atoi(next) == pc_frame_tick) soft_shot(pc_frame_tick);
+		next = strchr(next, ',');
+		if (next) next++;
+	}
+	if (stop > 0 && pc_frame_tick >= (unsigned int)stop) {
+		printf("stop at frame %u (pc=%08x)\n", pc_frame_tick, psxRegs.pc);
+		fflush(stdout);
+		ExitProcess(0);
+	}
+}
 #endif
 
 /* loader-debug globals the misc.c/cdriso.c probes reference (Xbox defines these in

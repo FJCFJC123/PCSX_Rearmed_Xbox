@@ -1644,6 +1644,10 @@ static int copy_display_page(int sx, int sy, int dx, int dy, int w, int h)
 	int uploaded = whole &&
 	               gpu.vram && w == g_disp_w && gpu.screen.w == w && gpu.screen.h == h &&
 	               g_flip_scr_w == w && g_flip_scr_h > 0 && g_flip_scr_h + 2*g_flip_crop == h;
+#ifdef PC_DX8
+	if (g_feedlog) { printf("[feed]   PAGECOPY whole=%d uploaded=%d pair=%d page_y=(%d,%d) disp=(%d,%d %dx%d) scr=%dx%d flip=%dx%d crop=%d cells=%d\n", whole, uploaded,
+	    display_pair(sx, sy, dx, dy, w, h, uploaded), page_y[0], page_y[1], g_disp_x, g_disp_y, g_disp_w, g_disp_h, gpu.screen.w, gpu.screen.h, g_flip_scr_w, g_flip_scr_h, g_flip_crop, tile_upload.cells); fflush(stdout); }
+#endif
 	page_upload.rows = 0;
 	forget_tile_uploads();
 	if (!display_pair(sx, sy, dx, dy, w, h, uploaded)) return 0;
@@ -1783,6 +1787,10 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h)
 	int mapH = (current || live) ? g_scr_h : g_flip_scr_h;
 	int src_on  =  (sx < dispR && sx + w > originX && sy < dispB && sy + h > originY);
 	int dst_off = !(dx < dispR && dx + w > originX && dy < dispB && dy + h > originY);
+#ifdef PC_DX8
+	if (g_feedlog) { printf("[feed] COPY src=(%d,%d) -> dst=(%d,%d) %dx%d disp=(%d,%d %dx%d) pending=%d\n",
+	                        sx, sy, dx, dy, w, h, g_disp_x, g_disp_y, g_disp_w, g_disp_h, pending_screen()); fflush(stdout); }
+#endif
 	if (pending_screen()) {
 		update_vram(dx, dy, w, h, sx, sy);
 		return;
@@ -1907,8 +1915,8 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 		int hit = (gpu.vram && g_scr_w > 0 && g_scr_h > 0 &&
 		           x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y);
 		if (g_feedlog || hit) {
-			printf("[feed] upd wr=(%d,%d %dx%d) disp=(%d,%d %dx%d) hit=%d\n",
-			       x, y, w, h, g_disp_x, g_disp_y, g_disp_w, g_disp_h, hit);
+			printf("[feed] upd wr=(%d,%d %dx%d) disp=(%d,%d %dx%d) hit=%d cells=%d st=%08x e6=%x\n",
+			       x, y, w, h, g_disp_x, g_disp_y, g_disp_w, g_disp_h, hit, tile_upload.cells, (unsigned)gpu.status, (unsigned)gpu.ex_regs[6]);
 			fflush(stdout);
 		}
 	}
@@ -2929,8 +2937,8 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 		static int psx = -1, psy = -1, pw = -1, ph = -1; static unsigned pst = 0;
 		int changed = (src_x != psx || src_y != psy || w != pw || h != ph || gpu->status != pst);
 		if (g_feedlog || changed) {
-			printf("[feed] FLIP src=(%d,%d) %dx%d status=%08x prims=%d crop=%d sy=%.3f img=%dx%d off=(%d,%d) upl=%d%s\n",
-			       src_x, src_y, w, h, gpu->status, prims, crop, g_sy, g_img_w_px, g_img_h_px, g_px_off, g_py_off, g_upl_count,
+			printf("[feed] FLIP src=(%d,%d) %dx%d status=%08x prims=%d crop=%d sy=%.3f img=%dx%d off=(%d,%d) upl=%d raw_h=%d y=%d vres=%d y1=%d y2=%d%s\n",
+			       src_x, src_y, w, h, gpu->status, prims, crop, g_sy, g_img_w_px, g_img_h_px, g_px_off, g_py_off, g_upl_count, gpu->screen.h, gpu->screen.y, gpu->screen.vres, gpu->screen.y1, gpu->screen.y2,
 			       changed ? "  <== MODE CHANGE" : "");
 			fflush(stdout);
 			psx = src_x; psy = src_y; pw = w; ph = h; pst = gpu->status;
