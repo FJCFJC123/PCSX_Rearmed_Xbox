@@ -1009,12 +1009,22 @@ static void tri_tex(int tex, int cmd, uint32_t c0, uint32_t v0, int u0, int t0,
 	slot   = paletted ? (tex & 0x3ff) : tex;
 	palslot = (tex >> 10) & 0x3ff;
 	sc = paletted ? (1.0f / 256.0f) : 1.0f;
-	/* +0.5 texel: the PS1 UV is the texel INDEX; sample texel CENTERS so GPU point-
-	 * filtering can't round to the neighbour at edges (atlas bleed -- Crash font). */
+	/* The PS1 UV is the texel INDEX of the first pixel. Output pixel i of a 1:1
+	 * mapped edge samples u + bias + i / scale, so the bias must be half an OUTPUT
+	 * pixel: 0.5 texel at native size, 0.25 at 2x. It keeps point filtering from
+	 * rounding to the neighbour at the first edge (atlas bleed -- Crash font). A
+	 * full half texel at 2x put the last pixel exactly on the next texel, which
+	 * showed a line of the neighbouring glyph (Alien Trilogy menu text). */
 	{
-		int p0 = tvert(&t[0], v0, col(c0), texel_center[u0] * sc, texel_center[t0] * sc, a0, hit[0]);
-		int p1 = tvert(&t[1], v1, col(c1), texel_center[u1] * sc, texel_center[t1] * sc, a1, hit[1]);
-		int p2 = tvert(&t[2], v2, col(c2), texel_center[u2] * sc, texel_center[t2] * sc, a2, hit[2]);
+		static float for_sx, for_sy, cut_u, cut_v;   /* 0.5 - bias, in texels */
+		float du, dv;
+		int p0, p1, p2;
+		if (g_sx != for_sx) { for_sx = g_sx; cut_u = g_sx > 1.0f ? 0.5f - 0.5f / g_sx : 0.0f; }
+		if (g_sy != for_sy) { for_sy = g_sy; cut_v = g_sy > 1.0f ? 0.5f - 0.5f / g_sy : 0.0f; }
+		du = cut_u * sc; dv = cut_v * sc;
+		p0 = tvert(&t[0], v0, col(c0), texel_center[u0] * sc - du, texel_center[t0] * sc - dv, a0, hit[0]);
+		p1 = tvert(&t[1], v1, col(c1), texel_center[u1] * sc - du, texel_center[t1] * sc - dv, a1, hit[1]);
+		p2 = tvert(&t[2], v2, col(c2), texel_center[u2] * sc - du, texel_center[t2] * sc - dv, a2, hit[2]);
 		/* perspective-correct texturing needs consistent W -> all-or-nothing per tri */
 		if (!(p0 && p1 && p2)) { t[0].w = t[1].w = t[2].w = 1.0f; }
 	}
