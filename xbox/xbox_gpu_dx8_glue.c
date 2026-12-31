@@ -1309,11 +1309,50 @@ static void note_page_upload(int x, int y, int w, int h)
 	page_upload.rows += h;
 }
 
+/* The same for a page built from small blocks in any order: Alien Trilogy
+ * decodes its briefing background into the displayed page as 300 blocks of
+ * 16 by 16, column by column, then copies the page to the other buffer.
+ * One flag per 8 by 8 cell of VRAM that a CPU upload has covered completely
+ * since the last primitive. */
+static struct { int cells; unsigned char cell[64][128]; } tile_upload;
+
+static void forget_tile_uploads(void)
+{
+	if (!tile_upload.cells) return;
+	memset(tile_upload.cell, 0, sizeof(tile_upload.cell));
+	tile_upload.cells = 0;
+}
+
+static void note_tile_upload(int x, int y, int w, int h)
+{
+	int cx, cy;
+	if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > 1024 || y + h > 512 ||
+	    (gpu.status & PSX_GPU_STATUS_RGB24) || (gpu.ex_regs[6] & 3)) {
+		forget_tile_uploads();
+		return;
+	}
+	for (cy = (y + 7) >> 3; cy < ((y + h) >> 3); cy++)
+		for (cx = (x + 7) >> 3; cx < ((x + w) >> 3); cx++)
+			if (!tile_upload.cell[cy][cx]) { tile_upload.cell[cy][cx] = 1; tile_upload.cells++; }
+}
+
+static int tile_uploads_cover(int x, int y, int w, int h)
+{
+	int cx, cy;
+	if (!tile_upload.cells || ((x | y | w | h) & 7) || w <= 0 || h <= 0 ||
+	    x < 0 || y < 0 || x + w > 1024 || y + h > 512) return 0;
+	for (cy = y >> 3; cy < ((y + h) >> 3); cy++)
+		for (cx = x >> 3; cx < ((x + w) >> 3); cx++)
+			if (!tile_upload.cell[cy][cx]) return 0;
+	return 1;
+}
+
 static void observe_page(int x, int y, int w, int h, int rgb24)
 {
 	if (rgb24 || x != g_disp_x || w != g_disp_w || h != g_disp_h) {
 		page_y[0] = page_y[1] = -1;
 		page_upload.rows = 0;
+		forget_tile_uploads();
 	}
 	if (!rgb24) page_y[y >= 128] = y;
 }
@@ -1462,6 +1501,7 @@ int  renderer_init(void)
 	xbox_gpu_mask_mode = 0;
 	g_mask_tile_run = 0;
 	page_upload.rows = 0;
+	forget_tile_uploads();
 	uploaded_display = 0;
 	memset(written_cols, 0, sizeof(written_cols));
 	pending_count = 0;
@@ -1568,11 +1608,17 @@ static int copy_display_page(int sx, int sy, int dx, int dy, int w, int h)
 	extern void xbox_dx8_rt_upload(int, int, int, int, const unsigned short *);
 	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
 	int captured, copied = 0;
-	int uploaded = page_upload.rows == h && page_upload.y == sy &&
+	/* Strips are only trusted with the display on. A page built from
+	 * blocks is complete by construction, and Alien Trilogy builds and
+	 * copies it with the display off. */
+	int whole = (page_upload.rows == h && page_upload.y == sy &&
+	             !(gpu.status & PSX_GPU_STATUS_BLANKING)) ||
+	            tile_uploads_cover(sx, sy, w, h);
+	int uploaded = whole &&
 	               gpu.vram && w == g_disp_w && gpu.screen.w == w && gpu.screen.h == h &&
-	               g_flip_scr_w == w && g_flip_scr_h > 0 && g_flip_scr_h + 2*g_flip_crop == h &&
-	               !(gpu.status & PSX_GPU_STATUS_BLANKING);
+	               g_flip_scr_w == w && g_flip_scr_h > 0 && g_flip_scr_h + 2*g_flip_crop == h;
 	page_upload.rows = 0;
+	forget_tile_uploads();
 	if (!display_pair(sx, sy, dx, dy, w, h, uploaded)) return 0;
 	/* gpulib already copied the complete image. Use that copy for
 	 * both targets, even on the first flip to the new source page. */
@@ -1803,6 +1849,7 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 	if (source_x < 0) {
 		if (page_upload.rows == g_disp_h) first_y = page_upload.y;
 		note_page_upload(x, y, w, h);
+		note_tile_upload(x, y, w, h);
 	}
 	XP_BEGIN(vram);
 	note_written(x, y, w, h);
@@ -2308,9 +2355,10 @@ next_packet:
 		g_cur_blend = blend_of(c, ex_regs[1]);
 		if (xbox_gpu_mask_mode || (ex_regs[6] & 3))
 			xbox_gpu_mask_mode = DX8_MASK_ACTIVE | (ex_regs[6] & 3);
-		if ((row_copy.valid || page_upload.rows) && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80))) {
+		if ((row_copy.valid || page_upload.rows || tile_upload.cells) && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80))) {
 			row_copy.valid = 0;
 			page_upload.rows = 0;
+			forget_tile_uploads();
 		}
 		if (pending_count && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80)))
 			present_uploads(gpu.screen.src_x, gpu.screen.src_y, gpu.screen.w, gpu.screen.h);
