@@ -1385,6 +1385,14 @@ static int upload_pair(int first_y, int x, int y, int w, int h)
 	       gpu.screen.src_x == x && gpu.screen.src_y == g_disp_y;
 }
 
+/* A whole screen uploaded to a page that is not on screen, with the game
+ * then pointing the display at it: Alien Resurrection's level loading
+ * picture goes to (0,0) while (512,0) is shown, and is displayed next. An
+ * upload that misses the display is otherwise taken for texture data and
+ * never drawn. Remember the last such upload until a primitive or fill
+ * comes, and draw it when the display moves exactly onto it. */
+static struct { int valid, x, y, w, h; } hidden_page;
+
 static void blit_uploaded_page(int x, int y)
 {
 	extern void xbox_dx8_vram_blit_band(const unsigned short *, int, int, int, int, int, int, int, int, int);
@@ -1502,6 +1510,7 @@ int  renderer_init(void)
 	g_mask_tile_run = 0;
 	page_upload.rows = 0;
 	forget_tile_uploads();
+	hidden_page.valid = 0;
 	uploaded_display = 0;
 	memset(written_cols, 0, sizeof(written_cols));
 	pending_count = 0;
@@ -1889,6 +1898,12 @@ static void update_vram(int x, int y, int w, int h, int source_x, int source_y)
 	if (source_x < 0 && !(gpu.status & PSX_GPU_STATUS_RGB24) &&
 	    x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y)
 		uploaded_display = 1;
+	if (source_x < 0 && gpu.vram && !(gpu.status & PSX_GPU_STATUS_RGB24) && !(gpu.ex_regs[6] & 3) &&
+	    w == gpu.screen.w && h == gpu.screen.h && x >= 0 && y >= 0 && x + w <= 1024 && y + h <= 512 &&
+	    !(x < right && x2 > g_disp_x && y < bottom && y2 > g_disp_y)) {
+		hidden_page.valid = 1;
+		hidden_page.x = x; hidden_page.y = y; hidden_page.w = w; hidden_page.h = h;
+	}
 	if (pending_screen() || (source_x < 0 && defer_upload(x, y, w, h))) {
 		invalidate_texture_pages(x, y, w, h);
 		XP_END(vram);
@@ -2355,8 +2370,9 @@ next_packet:
 		g_cur_blend = blend_of(c, ex_regs[1]);
 		if (xbox_gpu_mask_mode || (ex_regs[6] & 3))
 			xbox_gpu_mask_mode = DX8_MASK_ACTIVE | (ex_regs[6] & 3);
-		if ((row_copy.valid || page_upload.rows || tile_upload.cells) && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80))) {
+		if ((row_copy.valid || page_upload.rows || tile_upload.cells || hidden_page.valid) && (cmd == 2 || (cmd >= 0x20 && cmd < 0x80))) {
 			row_copy.valid = 0;
+			hidden_page.valid = 0;
 			page_upload.rows = 0;
 			forget_tile_uploads();
 		}
@@ -2811,6 +2827,14 @@ int vout_update(struct psx_gpu *gpu, int src_x, int src_y)
 	observe_page(src_x, src_y, w, h, is_fmv);
 	g_disp_x = src_x; g_disp_y = src_y; g_disp_w = w; g_disp_h = h;
 	g_page_rows = h;
+	if (hidden_page.valid) {
+		if (!is_fmv && hidden_page.x == src_x && hidden_page.y == src_y &&
+		    hidden_page.w == w && hidden_page.h == gpu->screen.h && gpu->vram) {
+			blit_uploaded_page(src_x, src_y);
+			hidden_page.valid = 0;
+		} else if (is_fmv || hidden_page.w != w || hidden_page.h != gpu->screen.h)
+			hidden_page.valid = 0;
+	}
 	disp_base_add(g_base_x, &g_nbase_x, src_x);   /* learn the framebuffer bases for the screen origin */
 	disp_base_add(g_base_y, &g_nbase_y, src_y);
 	/* Single-buffer detection: if the display source Y holds steady for a few frames the game
